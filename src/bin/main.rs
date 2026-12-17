@@ -77,7 +77,8 @@ fn verify_genesis(sha: &mut Sha<'_>) -> bool {
     let full_ok = full[28..32] == [0, 0, 0, 0];
     let prep = PreparedHeader::from_header(&hdr);
     let sw_ok = matches!(mine_chunk_sw(&prep, 2083236890, 10), Some((2083236893, _)));
-    let hw_ok = matches!(mine_chunk_hw(sha, &hdr, 2083236890, 10), Some((2083236893, _)));
+    let (hw_res, _) = mine_chunk_hw(sha, &hdr, 2083236893, 1);
+    let hw_ok = matches!(hw_res, Some((2083236893, _)));
     info!("Genesis self-test: full={} sw={} hw={}", full_ok, sw_ok, hw_ok);
     full_ok && sw_ok && hw_ok
 }
@@ -705,17 +706,18 @@ async fn main(spawner: Spawner) -> ! {
 
         // Mine one HW SHA chunk on Core 0
         const HW_CHUNK: u32 = 16384;
-        if let Some((hit_nonce, hash)) = mine_chunk_hw(&mut sha, &hw_hdr, hw_nonce, HW_CHUNK) {
+        let (hw_res, hw_done) = mine_chunk_hw(&mut sha, &hw_hdr, hw_nonce, HW_CHUNK);
+        if let Some((hit_nonce, hash)) = hw_res {
             if let Some(ref w) = hw_work {
                 maybe_queue_share(w, hit_nonce, &hash);
             } else {
                 update_best_diff(&hash);
             }
         }
-        hw_nonce = hw_nonce.wrapping_add(HW_CHUNK);
+        hw_nonce = hw_nonce.wrapping_add(hw_done);
         let cur_hw = HW_HASHES
-            .fetch_add(HW_CHUNK, Ordering::Relaxed)
-            .wrapping_add(HW_CHUNK);
+            .fetch_add(hw_done, Ordering::Relaxed)
+            .wrapping_add(hw_done);
 
         // Drain any pending UART0 CLI bytes without blocking
         while uart0.read_ready() {

@@ -1,4 +1,5 @@
 #![no_std]
+#![feature(asm_experimental_arch)]
 
 pub mod config;
 pub mod sha256_miner;

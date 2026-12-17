@@ -5,7 +5,8 @@
 //! - Midstate-cached SW miner with 16-bit early prefilter on final `H[7]`
 //! - Pure-Rust ESP32 HW SHA-256 pipelined driver (using the on-chip SHA engine)
 
-use core::ptr::{read_volatile, write_volatile};
+use core::arch::global_asm;
+use core::ptr::read_volatile;
 
 /// Standard SHA-256 initial hash values (H0..H7).
 pub const IV: [u32; 8] = [
@@ -179,12 +180,12 @@ pub fn sha256d(data: &[u8]) -> [u8; 32] {
 #[derive(Clone, Copy)]
 pub struct PreparedHeader {
     pub midstate: [u32; 8],
-    /// Words 0, 1, 2 of the second 64-byte block (bytes 64..76 of header).
-    pub tail_w: [u32; 3],
+    pub header: [u8; 80],
+    pub bake: [u32; 15],
 }
 
 impl PreparedHeader {
-    /// Prepare midstate and tail words from an 80-byte block header.
+    /// Prepare midstate and baked constants from an 80-byte block header.
     pub fn from_header(header: &[u8; 80]) -> Self {
         let mut midstate = IV;
         let mut w0 = [0u32; 16];
@@ -199,363 +200,92 @@ impl PreparedHeader {
         }
         sha256_compress(&mut midstate, &w0);
 
-        let tail_w = [
-            u32::from_be_bytes([header[64], header[65], header[66], header[67]]),
-            u32::from_be_bytes([header[68], header[69], header[70], header[71]]),
-            u32::from_be_bytes([header[72], header[73], header[74], header[75]]),
-        ];
-        Self { midstate, tail_w }
+        let b0 = u32::from_be_bytes([header[64], header[65], header[66], header[67]]);
+        let b1 = u32::from_be_bytes([header[68], header[69], header[70], header[71]]);
+        let b2 = u32::from_be_bytes([header[72], header[73], header[74], header[75]]);
+
+        let mut bake = [0u32; 15];
+        bake[0] = b0;
+        bake[1] = b1;
+        bake[2] = b2;
+        bake[3] = ssig0(b1).wrapping_add(b0);
+        bake[4] = ssig1(640).wrapping_add(ssig0(b2)).wrapping_add(b1);
+
+        let mut a = midstate;
+        macro_rules! p_round {
+            ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr, $g:expr, $h:expr, $x:expr, $k:expr) => {{
+                let t1 = $h
+                    .wrapping_add(bsig1($e))
+                    .wrapping_add(ch($e, $f, $g))
+                    .wrapping_add($k)
+                    .wrapping_add($x);
+                let t2 = bsig0($a).wrapping_add(maj($a, $b, $c));
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(t2);
+            }};
+        }
+        p_round!(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b0, K[0]);
+        p_round!(a[7], a[0], a[1], a[2], a[3], a[4], a[5], a[6], b1, K[1]);
+        p_round!(a[6], a[7], a[0], a[1], a[2], a[3], a[4], a[5], b2, K[2]);
+
+        bake[5..13].copy_from_slice(&a);
+        bake[13] = a[4]
+            .wrapping_add(bsig1(a[1]))
+            .wrapping_add(ch(a[1], a[2], a[3]))
+            .wrapping_add(K[3]);
+        bake[14] = bsig0(a[5]).wrapping_add(maj(a[5], a[6], a[7]));
+
+        Self {
+            midstate,
+            header: *header,
+            bake,
+        }
     }
 }
 
-/// Pure-Rust SW miner: hashes `count` consecutive nonces starting at `start_nonce`.
-/// Returns `Some((nonce, hash))` for the first candidate whose top 16 bits of
-/// the Bitcoin little-endian hash (bytes `[30..32]`) are zero, so the caller can
-/// evaluate full target / best difficulty.
+global_asm!(include_str!("sw_sha256d_prefilter.inc"));
+
+unsafe extern "C" {
+    fn nerd_sha256d_prefilter(
+        midstate: *const u32,
+        tail16: *const u8,
+        bake: *const u32,
+    ) -> bool;
+}
+
+/// Xtensa-scheduled SW miner (`core::arch::global_asm!` `nerd_sha256d_prefilter`).
+/// Hashes `count` consecutive nonces starting at `start_nonce`, verifying any
+/// 16-bit prefilter candidate with full `sha256d`.
 #[esp_hal::ram]
 pub fn mine_chunk_sw(
     job: &PreparedHeader,
     start_nonce: u32,
     count: u32,
 ) -> Option<(u32, [u8; 32])> {
-    macro_rules! sw_round {
-        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:expr) => {{
-            let t1 = $h
-                .wrapping_add(bsig1($e))
-                .wrapping_add(ch($e, $f, $g))
-                .wrapping_add($k)
-                .wrapping_add($w);
-            let t2 = bsig0($a).wrapping_add(maj($a, $b, $c));
-            $h = $g;
-            $g = $f;
-            $f = $e;
-            $e = $d.wrapping_add(t1);
-            $d = $c;
-            $c = $b;
-            $b = $a;
-            $a = t1.wrapping_add(t2);
-        }};
-    }
-
-    macro_rules! sw_expand {
-        ($w0:ident, $w1:ident, $w9:ident, $w14:ident) => {{
-            $w0 = ssig1($w14)
-                .wrapping_add($w9)
-                .wrapping_add(ssig0($w1))
-                .wrapping_add($w0);
-        }};
-    }
-
-    let tail0 = job.tail_w[0];
-    let tail1 = job.tail_w[1];
-    let tail2 = job.tail_w[2];
-    let w16_const = ssig0(tail1).wrapping_add(tail0);
-    let w17_const = ssig1(640).wrapping_add(ssig0(tail2)).wrapping_add(tail1);
-
-    let [m0, m1, m2, m3, m4, m5, m6, m7] = job.midstate;
+    let mut tail16 = [0u8; 16];
+    tail16[0..12].copy_from_slice(&job.header[64..76]);
 
     let end = start_nonce.wrapping_add(count);
     let mut nonce = start_nonce;
     while nonce != end {
-        let mut w0 = tail0;
-        let mut w1 = tail1;
-        let mut w2 = tail2;
-        let mut w3 = nonce.swap_bytes();
-        let mut w4 = 0x8000_0000u32;
-        let mut w5 = 0u32;
-        let mut w6 = 0u32;
-        let mut w7 = 0u32;
-        let mut w8 = 0u32;
-        let mut w9 = 0u32;
-        let mut w10 = 0u32;
-        let mut w11 = 0u32;
-        let mut w12 = 0u32;
-        let mut w13 = 0u32;
-        let mut w14 = 0u32;
-        let mut w15 = 640u32;
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] =
-            [m0, m1, m2, m3, m4, m5, m6, m7];
-
-        // Pass 1 Rounds 0..15
-        sw_round!(a, b, c, d, e, f, g, h, K[0], w0);
-        sw_round!(a, b, c, d, e, f, g, h, K[1], w1);
-        sw_round!(a, b, c, d, e, f, g, h, K[2], w2);
-        sw_round!(a, b, c, d, e, f, g, h, K[3], w3);
-        sw_round!(a, b, c, d, e, f, g, h, K[4], w4);
-        sw_round!(a, b, c, d, e, f, g, h, K[5], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[6], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[7], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[8], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[9], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[10], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[11], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[12], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[13], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[14], 0);
-        sw_round!(a, b, c, d, e, f, g, h, K[15], 640);
-
-        // Pass 1 Rounds 16..63 (fully unrolled)
-        w0 = w16_const;
-        sw_round!(a, b, c, d, e, f, g, h, K[16], w0);
-        w1 = w17_const;
-        sw_round!(a, b, c, d, e, f, g, h, K[17], w1);
-        sw_expand!(w2, w3, w11, w0);
-        sw_round!(a, b, c, d, e, f, g, h, K[18], w2);
-        sw_expand!(w3, w4, w12, w1);
-        sw_round!(a, b, c, d, e, f, g, h, K[19], w3);
-        sw_expand!(w4, w5, w13, w2);
-        sw_round!(a, b, c, d, e, f, g, h, K[20], w4);
-        sw_expand!(w5, w6, w14, w3);
-        sw_round!(a, b, c, d, e, f, g, h, K[21], w5);
-        sw_expand!(w6, w7, w15, w4);
-        sw_round!(a, b, c, d, e, f, g, h, K[22], w6);
-        sw_expand!(w7, w8, w0, w5);
-        sw_round!(a, b, c, d, e, f, g, h, K[23], w7);
-        sw_expand!(w8, w9, w1, w6);
-        sw_round!(a, b, c, d, e, f, g, h, K[24], w8);
-        sw_expand!(w9, w10, w2, w7);
-        sw_round!(a, b, c, d, e, f, g, h, K[25], w9);
-        sw_expand!(w10, w11, w3, w8);
-        sw_round!(a, b, c, d, e, f, g, h, K[26], w10);
-        sw_expand!(w11, w12, w4, w9);
-        sw_round!(a, b, c, d, e, f, g, h, K[27], w11);
-        sw_expand!(w12, w13, w5, w10);
-        sw_round!(a, b, c, d, e, f, g, h, K[28], w12);
-        sw_expand!(w13, w14, w6, w11);
-        sw_round!(a, b, c, d, e, f, g, h, K[29], w13);
-        sw_expand!(w14, w15, w7, w12);
-        sw_round!(a, b, c, d, e, f, g, h, K[30], w14);
-        sw_expand!(w15, w0, w8, w13);
-        sw_round!(a, b, c, d, e, f, g, h, K[31], w15);
-
-        sw_expand!(w0, w1, w9, w14);
-        sw_round!(a, b, c, d, e, f, g, h, K[32], w0);
-        sw_expand!(w1, w2, w10, w15);
-        sw_round!(a, b, c, d, e, f, g, h, K[33], w1);
-        sw_expand!(w2, w3, w11, w0);
-        sw_round!(a, b, c, d, e, f, g, h, K[34], w2);
-        sw_expand!(w3, w4, w12, w1);
-        sw_round!(a, b, c, d, e, f, g, h, K[35], w3);
-        sw_expand!(w4, w5, w13, w2);
-        sw_round!(a, b, c, d, e, f, g, h, K[36], w4);
-        sw_expand!(w5, w6, w14, w3);
-        sw_round!(a, b, c, d, e, f, g, h, K[37], w5);
-        sw_expand!(w6, w7, w15, w4);
-        sw_round!(a, b, c, d, e, f, g, h, K[38], w6);
-        sw_expand!(w7, w8, w0, w5);
-        sw_round!(a, b, c, d, e, f, g, h, K[39], w7);
-        sw_expand!(w8, w9, w1, w6);
-        sw_round!(a, b, c, d, e, f, g, h, K[40], w8);
-        sw_expand!(w9, w10, w2, w7);
-        sw_round!(a, b, c, d, e, f, g, h, K[41], w9);
-        sw_expand!(w10, w11, w3, w8);
-        sw_round!(a, b, c, d, e, f, g, h, K[42], w10);
-        sw_expand!(w11, w12, w4, w9);
-        sw_round!(a, b, c, d, e, f, g, h, K[43], w11);
-        sw_expand!(w12, w13, w5, w10);
-        sw_round!(a, b, c, d, e, f, g, h, K[44], w12);
-        sw_expand!(w13, w14, w6, w11);
-        sw_round!(a, b, c, d, e, f, g, h, K[45], w13);
-        sw_expand!(w14, w15, w7, w12);
-        sw_round!(a, b, c, d, e, f, g, h, K[46], w14);
-        sw_expand!(w15, w0, w8, w13);
-        sw_round!(a, b, c, d, e, f, g, h, K[47], w15);
-
-        sw_expand!(w0, w1, w9, w14);
-        sw_round!(a, b, c, d, e, f, g, h, K[48], w0);
-        sw_expand!(w1, w2, w10, w15);
-        sw_round!(a, b, c, d, e, f, g, h, K[49], w1);
-        sw_expand!(w2, w3, w11, w0);
-        sw_round!(a, b, c, d, e, f, g, h, K[50], w2);
-        sw_expand!(w3, w4, w12, w1);
-        sw_round!(a, b, c, d, e, f, g, h, K[51], w3);
-        sw_expand!(w4, w5, w13, w2);
-        sw_round!(a, b, c, d, e, f, g, h, K[52], w4);
-        sw_expand!(w5, w6, w14, w3);
-        sw_round!(a, b, c, d, e, f, g, h, K[53], w5);
-        sw_expand!(w6, w7, w15, w4);
-        sw_round!(a, b, c, d, e, f, g, h, K[54], w6);
-        sw_expand!(w7, w8, w0, w5);
-        sw_round!(a, b, c, d, e, f, g, h, K[55], w7);
-        sw_expand!(w8, w9, w1, w6);
-        sw_round!(a, b, c, d, e, f, g, h, K[56], w8);
-        sw_expand!(w9, w10, w2, w7);
-        sw_round!(a, b, c, d, e, f, g, h, K[57], w9);
-        sw_expand!(w10, w11, w3, w8);
-        sw_round!(a, b, c, d, e, f, g, h, K[58], w10);
-        sw_expand!(w11, w12, w4, w9);
-        sw_round!(a, b, c, d, e, f, g, h, K[59], w11);
-        sw_expand!(w12, w13, w5, w10);
-        sw_round!(a, b, c, d, e, f, g, h, K[60], w12);
-        sw_expand!(w13, w14, w6, w11);
-        sw_round!(a, b, c, d, e, f, g, h, K[61], w13);
-        sw_expand!(w14, w15, w7, w12);
-        sw_round!(a, b, c, d, e, f, g, h, K[62], w14);
-        sw_expand!(w15, w0, w8, w13);
-        sw_round!(a, b, c, d, e, f, g, h, K[63], w15);
-
-        // Pass 2: W[0..8] = pass 1 result, W[8] = 0x8000_0000, W[9..15] = 0, W[15] = 256
-        w0 = m0.wrapping_add(a);
-        w1 = m1.wrapping_add(b);
-        w2 = m2.wrapping_add(c);
-        w3 = m3.wrapping_add(d);
-        w4 = m4.wrapping_add(e);
-        w5 = m5.wrapping_add(f);
-        w6 = m6.wrapping_add(g);
-        w7 = m7.wrapping_add(h);
-        w8 = 0x8000_0000;
-        w9 = 0;
-        w10 = 0;
-        w11 = 0;
-        w12 = 0;
-        w13 = 0;
-        w14 = 0;
-        w15 = 256;
-
-        let [mut a2, mut b2, mut c2, mut d2, mut e2, mut f2, mut g2, mut h2] = IV;
-
-        // Pass 2 Rounds 0..15
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[0], w0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[1], w1);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[2], w2);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[3], w3);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[4], w4);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[5], w5);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[6], w6);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[7], w7);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[8], w8);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[9], 0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[10], 0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[11], 0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[12], 0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[13], 0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[14], 0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[15], 256);
-
-        // Pass 2 Rounds 16..60 (unrolled, stopping at round 60 to check final H[7])
-        sw_expand!(w0, w1, w9, w14);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[16], w0);
-        sw_expand!(w1, w2, w10, w15);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[17], w1);
-        sw_expand!(w2, w3, w11, w0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[18], w2);
-        sw_expand!(w3, w4, w12, w1);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[19], w3);
-        sw_expand!(w4, w5, w13, w2);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[20], w4);
-        sw_expand!(w5, w6, w14, w3);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[21], w5);
-        sw_expand!(w6, w7, w15, w4);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[22], w6);
-        sw_expand!(w7, w8, w0, w5);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[23], w7);
-        sw_expand!(w8, w9, w1, w6);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[24], w8);
-        sw_expand!(w9, w10, w2, w7);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[25], w9);
-        sw_expand!(w10, w11, w3, w8);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[26], w10);
-        sw_expand!(w11, w12, w4, w9);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[27], w11);
-        sw_expand!(w12, w13, w5, w10);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[28], w12);
-        sw_expand!(w13, w14, w6, w11);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[29], w13);
-        sw_expand!(w14, w15, w7, w12);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[30], w14);
-        sw_expand!(w15, w0, w8, w13);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[31], w15);
-
-        sw_expand!(w0, w1, w9, w14);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[32], w0);
-        sw_expand!(w1, w2, w10, w15);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[33], w1);
-        sw_expand!(w2, w3, w11, w0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[34], w2);
-        sw_expand!(w3, w4, w12, w1);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[35], w3);
-        sw_expand!(w4, w5, w13, w2);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[36], w4);
-        sw_expand!(w5, w6, w14, w3);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[37], w5);
-        sw_expand!(w6, w7, w15, w4);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[38], w6);
-        sw_expand!(w7, w8, w0, w5);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[39], w7);
-        sw_expand!(w8, w9, w1, w6);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[40], w8);
-        sw_expand!(w9, w10, w2, w7);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[41], w9);
-        sw_expand!(w10, w11, w3, w8);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[42], w10);
-        sw_expand!(w11, w12, w4, w9);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[43], w11);
-        sw_expand!(w12, w13, w5, w10);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[44], w12);
-        sw_expand!(w13, w14, w6, w11);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[45], w13);
-        sw_expand!(w14, w15, w7, w12);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[46], w14);
-        sw_expand!(w15, w0, w8, w13);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[47], w15);
-
-        sw_expand!(w0, w1, w9, w14);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[48], w0);
-        sw_expand!(w1, w2, w10, w15);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[49], w1);
-        sw_expand!(w2, w3, w11, w0);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[50], w2);
-        sw_expand!(w3, w4, w12, w1);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[51], w3);
-        sw_expand!(w4, w5, w13, w2);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[52], w4);
-        sw_expand!(w5, w6, w14, w3);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[53], w5);
-        sw_expand!(w6, w7, w15, w4);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[54], w6);
-        sw_expand!(w7, w8, w0, w5);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[55], w7);
-        sw_expand!(w8, w9, w1, w6);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[56], w8);
-        sw_expand!(w9, w10, w2, w7);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[57], w9);
-        sw_expand!(w10, w11, w3, w8);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[58], w10);
-        sw_expand!(w11, w12, w4, w9);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[59], w11);
-        sw_expand!(w12, w13, w5, w10);
-        sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[60], w12);
-
-        let final_h7 = IV[7].wrapping_add(e2);
-        if (final_h7 & 0x0000_FFFF) == 0 {
-            sw_expand!(w13, w14, w6, w11);
-            sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[61], w13);
-            sw_expand!(w14, w15, w7, w12);
-            sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[62], w14);
-            sw_expand!(w15, w0, w8, w13);
-            sw_round!(a2, b2, c2, d2, e2, f2, g2, h2, K[63], w15);
-
-            let words = [
-                IV[0].wrapping_add(a2),
-                IV[1].wrapping_add(b2),
-                IV[2].wrapping_add(c2),
-                IV[3].wrapping_add(d2),
-                IV[4].wrapping_add(e2),
-                IV[5].wrapping_add(f2),
-                IV[6].wrapping_add(g2),
-                IV[7].wrapping_add(h2),
-            ];
-            let mut hash = [0u8; 32];
-            for (idx, word) in words.iter().enumerate() {
-                hash[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        tail16[12..16].copy_from_slice(&nonce.to_le_bytes());
+        let hit = unsafe {
+            nerd_sha256d_prefilter(
+                job.midstate.as_ptr(),
+                tail16.as_ptr(),
+                job.bake.as_ptr(),
+            )
+        };
+        if hit {
+            let mut verify_hdr = job.header;
+            verify_hdr[76..80].copy_from_slice(&nonce.to_le_bytes());
+            let hash = sha256d(&verify_hdr);
+            if hash[30] == 0 && hash[31] == 0 {
+                return Some((nonce, hash));
             }
-            return Some((nonce, hash));
         }
-
         nonce = nonce.wrapping_add(1);
     }
-
     None
 }
 
@@ -564,118 +294,227 @@ pub fn mine_chunk_sw(
 // ---------------------------------------------------------------------------
 // Classic ESP32 SHA peripheral base: 0x3FF0_3000
 const SHA_TEXT_BASE: usize = 0x3FF0_3000;
-const SHA_SHA256_START_REG: *mut u32 = 0x3FF0_3090 as *mut u32;
-const SHA_SHA256_CONTINUE_REG: *mut u32 = 0x3FF0_3094 as *mut u32;
-const SHA_SHA256_LOAD_REG: *mut u32 = 0x3FF0_3098 as *mut u32;
 const SHA_SHA256_BUSY_REG: *const u32 = 0x3FF0_309C as *const u32;
 
 /// Pure-Rust HW SHA-256d miner using the ESP32's hardware SHA engine.
 ///
 /// Caller must keep the `esp_hal::sha::Sha<'d>` peripheral alive (which enables
 /// the SHA peripheral clock via `esp-hal`).
+/// `#[repr(C)]` context matching the exact field offsets of `cyd_hw_mine_v2`.
+#[repr(C)]
+struct PlCtx {
+    /// Header words 0..15 (big-endian u32s) + words 16..18 (bytes 64..76).
+    hdr: [u32; 19],
+    /// Padding/unused alignment word (offset 76) -> wait:
+    /// offset 64 = hdr[16..19] (12 bytes: 64..76), offset 76 = pad, offset 80 = nonce!
+    _pad0: u32,
+    nonce: u32,
+    budget: u32,
+    run: u32,
+    pad80: u32,
+    chk: u32,
+}
+
+global_asm!(
+    r#"
+    .macro NOPS n
+    .rept \n
+    nop.n
+    .endr
+    .endm
+
+    .macro ENGINE_SETTLE
+    movi.n  a7, 28
+1:  addi.n  a7, a7, -1
+    bnez    a7, 1b
+    .endm
+
+    .macro COPY src, dst, wgap
+    l32i    a7, a3, \src
+    s32i.n  a7, a2, \dst
+    NOPS    \wgap
+    .endm
+
+    .macro ZERO dst, wgap
+    s32i.n  a8, a2, \dst
+    nop.n
+    NOPS    \wgap
+    .endm
+
+    .macro HDRW k, lpos, wgap
+    COPY    \k * 4, \k * 4, \wgap
+    .if \lpos == \k + 1
+    l16ui   a6, a2, 28
+    .endif
+    .endm
+
+    .macro PL_MINE name, p1, d2, p2, pl1, d3, p3, pl2, lpos, wgap
+    .section .rwtext, "ax"
+    .global \name
+    .type   \name, @function
+    .balign 4
+\name:
+    entry   a1, 32
+    l32i    a4, a3, 80
+    l32i    a5, a3, 84
+    movi.n  a8, 0
+    ENGINE_SETTLE
+    COPY    0, 0, \wgap
+    COPY    4, 4, \wgap
+    COPY    8, 8, \wgap
+    COPY    12, 12, \wgap
+    COPY    16, 16, \wgap
+    COPY    20, 20, \wgap
+    COPY    24, 24, \wgap
+    COPY    28, 28, \wgap
+    COPY    32, 32, \wgap
+    COPY    36, 36, \wgap
+    COPY    40, 40, \wgap
+    COPY    44, 44, \wgap
+    COPY    48, 48, \wgap
+    COPY    52, 52, \wgap
+    COPY    56, 56, \wgap
+    COPY    60, 60, \wgap
+    movi.n  a6, 1
+    s32i    a6, a2, 0x90
+    j       .Lhead_\name
+
+    .balign 4
+.Lw2b_\name:
+    NOPS    \p2
+    s32i    a6, a2, 0x98
+    NOPS    \pl1
+    s32i    a6, a2, 0x90
+    NOPS    \d3
+    COPY    32, 32, \wgap
+    COPY    36, 36, \wgap
+    COPY    40, 40, \wgap
+    COPY    44, 44, \wgap
+    COPY    48, 48, \wgap
+    COPY    52, 52, \wgap
+    COPY    56, 56, \wgap
+    COPY    60, 60, \wgap
+    NOPS    \p3
+    s32i    a6, a2, 0x98
+    NOPS    \pl2
+    HDRW    0, \lpos, \wgap
+    HDRW    1, \lpos, \wgap
+    HDRW    2, \lpos, \wgap
+    HDRW    3, \lpos, \wgap
+    HDRW    4, \lpos, \wgap
+    HDRW    5, \lpos, \wgap
+    HDRW    6, \lpos, \wgap
+    HDRW    7, \lpos, \wgap
+    movi.n  a7, 1
+    s32i    a7, a2, 0x90
+
+.Lhead_\name:
+    NOPS    5
+    beqz    a6, .Lhit_\name
+    beqz    a5, .Lstop_\name
+    l32i    a7, a3, 88
+    beqz    a7, .Lstop_\name
+    addi.n  a5, a5, -1
+    movi.n  a6, 1
+
+    COPY    64, 0, \wgap
+    COPY    68, 4, \wgap
+    COPY    72, 8, \wgap
+    l32i    a7, a3, 92
+    s32i.n  a4, a2, 12
+    addi.n  a4, a4, 1
+    NOPS    \wgap
+    s32i.n  a7, a2, 16
+    nop.n
+    NOPS    \wgap
+    ZERO    20, \wgap
+    ZERO    24, \wgap
+    ZERO    28, \wgap
+    ZERO    32, \wgap
+    ZERO    36, \wgap
+    ZERO    40, \wgap
+    ZERO    44, \wgap
+    ZERO    48, \wgap
+    ZERO    52, \wgap
+    ZERO    56, \wgap
+    movi    a7, 640
+    s32i.n  a7, a2, 60
+    NOPS    \p1
+    s32i    a6, a2, 0x94
+
+    NOPS    \d2
+    COPY    92, 32, \wgap
+    movi    a7, 256
+    s32i.n  a7, a2, 60
+    j       .Lw2b_\name
+
+.Lhit_\name:
+    movi.n  a6, 1
+    j       .Lout_\name
+.Lstop_\name:
+    movi.n  a6, 0
+.Lout_\name:
+    ENGINE_SETTLE
+    s32i    a4, a3, 80
+    s32i    a5, a3, 84
+    mov.n   a2, a6
+    retw.n
+    .size   \name, . - \name
+    .endm
+
+    PL_MINE cyd_hw_mine_v2, 6, 16, 42, 12, 14, 29, 12, 2, 1
+    "#
+);
+
+unsafe extern "C" {
+    fn cyd_hw_mine_v2(sha_text_base: *mut u32, ctx: *mut PlCtx) -> u32;
+}
+
+/// Pipelined HW SHA-256d miner using `core::arch::global_asm!` (`cyd_hw_mine_v2`).
+///
+/// Returns `(Option<(hit_nonce, hash)>, actual_hashes_done)`.
+/// Caller must keep `esp_hal::sha::Sha<'_>` alive so the SHA peripheral clock stays enabled.
 #[esp_hal::ram]
 pub fn mine_chunk_hw(
     _sha_guard: &mut esp_hal::sha::Sha<'_>,
     header: &[u8; 80],
     start_nonce: u32,
     count: u32,
-) -> Option<(u32, [u8; 32])> {
-    let b0 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-    let b1 = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-    let b2 = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
-    let b3 = u32::from_be_bytes([header[12], header[13], header[14], header[15]]);
-    let b4 = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
-    let b5 = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
-    let b6 = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
-    let b7 = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
-    let b8 = u32::from_be_bytes([header[32], header[33], header[34], header[35]]);
-    let b9 = u32::from_be_bytes([header[36], header[37], header[38], header[39]]);
-    let b10 = u32::from_be_bytes([header[40], header[41], header[42], header[43]]);
-    let b11 = u32::from_be_bytes([header[44], header[45], header[46], header[47]]);
-    let b12 = u32::from_be_bytes([header[48], header[49], header[50], header[51]]);
-    let b13 = u32::from_be_bytes([header[52], header[53], header[54], header[55]]);
-    let b14 = u32::from_be_bytes([header[56], header[57], header[58], header[59]]);
-    let b15 = u32::from_be_bytes([header[60], header[61], header[62], header[63]]);
-    let tail0 = u32::from_be_bytes([header[64], header[65], header[66], header[67]]);
-    let tail1 = u32::from_be_bytes([header[68], header[69], header[70], header[71]]);
-    let tail2 = u32::from_be_bytes([header[72], header[73], header[74], header[75]]);
-
-    let text = SHA_TEXT_BASE as *mut u32;
-    let end = start_nonce.wrapping_add(count);
-    let mut nonce = start_nonce;
+) -> (Option<(u32, [u8; 32])>, u32) {
+    let mut ctx = PlCtx {
+        hdr: [0u32; 19],
+        _pad0: 0,
+        nonce: start_nonce.swap_bytes(),
+        budget: count,
+        run: 1,
+        pad80: 0x8000_0000,
+        chk: 0,
+    };
+    for i in 0..19 {
+        let off = i * 4;
+        ctx.hdr[i] = u32::from_be_bytes([
+            header[off],
+            header[off + 1],
+            header[off + 2],
+            header[off + 3],
+        ]);
+    }
 
     unsafe {
         while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
-        while nonce != end {
-            let w3 = nonce.swap_bytes();
-
-            // 1. Load block 0 (first 64 bytes) and START
-            write_volatile(text.add(0), b0);
-            write_volatile(text.add(1), b1);
-            write_volatile(text.add(2), b2);
-            write_volatile(text.add(3), b3);
-            write_volatile(text.add(4), b4);
-            write_volatile(text.add(5), b5);
-            write_volatile(text.add(6), b6);
-            write_volatile(text.add(7), b7);
-            write_volatile(text.add(8), b8);
-            write_volatile(text.add(9), b9);
-            write_volatile(text.add(10), b10);
-            write_volatile(text.add(11), b11);
-            write_volatile(text.add(12), b12);
-            write_volatile(text.add(13), b13);
-            write_volatile(text.add(14), b14);
-            write_volatile(text.add(15), b15);
-            write_volatile(SHA_SHA256_START_REG, 1);
-
-            // 2. Wait for block 0, load block 1 (bytes 64..80 + padding), CONTINUE
-            while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
-            write_volatile(text.add(0), tail0);
-            write_volatile(text.add(1), tail1);
-            write_volatile(text.add(2), tail2);
-            write_volatile(text.add(3), w3);
-            write_volatile(text.add(4), 0x8000_0000);
-            write_volatile(text.add(5), 0);
-            write_volatile(text.add(6), 0);
-            write_volatile(text.add(7), 0);
-            write_volatile(text.add(8), 0);
-            write_volatile(text.add(9), 0);
-            write_volatile(text.add(10), 0);
-            write_volatile(text.add(11), 0);
-            write_volatile(text.add(12), 0);
-            write_volatile(text.add(13), 0);
-            write_volatile(text.add(14), 0);
-            write_volatile(text.add(15), 640);
-            write_volatile(SHA_SHA256_CONTINUE_REG, 1);
-
-            // 3. LOAD intermediate hash into SHA_TEXT[0..8]; SHA_TEXT[9..14] are still 0
-            while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
-            write_volatile(SHA_SHA256_LOAD_REG, 1);
-            while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
-            write_volatile(text.add(8), 0x8000_0000);
-            write_volatile(text.add(15), 256);
-            write_volatile(SHA_SHA256_START_REG, 1);
-
-            // 4. LOAD final hash and inspect H[7]
-            while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
-            write_volatile(SHA_SHA256_LOAD_REG, 1);
-            while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
-
-            let h7 = read_volatile(text.add(7));
-            if (h7 & 0x0000_FFFF) == 0 {
-                let mut hash = [0u8; 32];
-                for i in 0..8 {
-                    let w = read_volatile(text.add(i));
-                    hash[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
-                }
-                return Some((nonce, hash));
+        let hit = cyd_hw_mine_v2(SHA_TEXT_BASE as *mut u32, &mut ctx as *mut PlCtx);
+        let done = count.saturating_sub(ctx.budget);
+        if hit != 0 {
+            let hit_nonce = ctx.nonce.wrapping_sub(1).swap_bytes();
+            let mut verify_hdr = *header;
+            verify_hdr[76..80].copy_from_slice(&hit_nonce.to_le_bytes());
+            let hash = sha256d(&verify_hdr);
+            if hash[30] == 0 && hash[31] == 0 {
+                return (Some((hit_nonce, hash)), done);
             }
-
-            nonce = nonce.wrapping_add(1);
         }
+        (None, done)
     }
-
-    None
 }
 
 /// Convert a 32-byte SHA-256d hash (little-endian 256-bit integer as used by Bitcoin)
