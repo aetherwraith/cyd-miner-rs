@@ -21,6 +21,7 @@ use cyd_miner_rs::ui::{ScreenTab, UiSnapshot, draw_full, draw_update};
 use embassy_executor::Spawner;
 use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::TcpSocket;
+use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{Config as NetConfig, IpAddress, Runner, Stack, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -99,9 +100,15 @@ struct ShareSubmit {
 static SW_HASHES: AtomicU32 = AtomicU32::new(0);
 static HW_HASHES: AtomicU32 = AtomicU32::new(0);
 static BEST_DIFF_MILLI: AtomicU32 = AtomicU32::new(0);
+static SESSION_BEST_MILLI: AtomicU32 = AtomicU32::new(0);
 static SHARES_OK: AtomicU32 = AtomicU32::new(0);
 static SHARES_REJ: AtomicU32 = AtomicU32::new(0);
 static POOL_DIFF_MILLI: AtomicU32 = AtomicU32::new(1000);
+static POOL_PING_MS: AtomicU32 = AtomicU32::new(0);
+static USING_BACKUP: AtomicBool = AtomicBool::new(false);
+static SHARE_FLASH: AtomicBool = AtomicBool::new(false);
+static NTP_EPOCH_SECS: AtomicU32 = AtomicU32::new(0);
+static NTP_SYNC_UPTIME: AtomicU32 = AtomicU32::new(0);
 static JOBS_RECV: AtomicU32 = AtomicU32::new(0);
 static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
 static POOL_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -130,6 +137,20 @@ static NET_RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
 fn update_best_diff(hash: &[u8; 32]) -> f64 {
     let diff = hash_to_difficulty(hash);
     let milli = (diff * 1000.0).min(u32::MAX as f64) as u32;
+
+    let mut sprev = SESSION_BEST_MILLI.load(Ordering::Relaxed);
+    while milli > sprev {
+        match SESSION_BEST_MILLI.compare_exchange_weak(
+            sprev,
+            milli,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(cur) => sprev = cur,
+        }
+    }
+
     let mut prev = BEST_DIFF_MILLI.load(Ordering::Relaxed);
     while milli > prev {
         match BEST_DIFF_MILLI.compare_exchange_weak(
@@ -274,6 +295,60 @@ async fn wifi_task(mut controller: WifiController<'static>) {
 }
 
 #[embassy_executor::task]
+async fn sntp_task(stack: Stack<'static>) {
+    let mut rx_meta = [PacketMetadata::EMPTY; 2];
+    let mut rx_buf = [0u8; 128];
+    let mut tx_meta = [PacketMetadata::EMPTY; 2];
+    let mut tx_buf = [0u8; 128];
+
+    loop {
+        if !WIFI_CONNECTED.load(Ordering::Relaxed) || !stack.is_link_up() {
+            Timer::after(Duration::from_secs(2)).await;
+            continue;
+        }
+        stack.wait_config_up().await;
+
+        let addr = match stack.dns_query("pool.ntp.org", DnsQueryType::A).await {
+            Ok(addrs) if !addrs.is_empty() => addrs[0],
+            _ => {
+                Timer::after(Duration::from_secs(30)).await;
+                continue;
+            }
+        };
+
+        let mut sock = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+        if sock.bind(0).is_err() {
+            Timer::after(Duration::from_secs(30)).await;
+            continue;
+        }
+
+        let mut pkt = [0u8; 48];
+        pkt[0] = 0x1B; // LI=0, VN=3, Mode=3 (client)
+        if sock.send_to(&pkt, (addr, 123)).await.is_ok() {
+            let mut resp = [0u8; 48];
+            if let Ok(Ok((n, _))) =
+                embassy_time::with_timeout(Duration::from_secs(4), sock.recv_from(&mut resp)).await
+            {
+                if n >= 48 {
+                    let ntp_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]);
+                    const NTP_UNIX_DELTA: u32 = 2_208_988_800;
+                    if ntp_secs > NTP_UNIX_DELTA {
+                        let unix = ntp_secs - NTP_UNIX_DELTA;
+                        NTP_EPOCH_SECS.store(unix, Ordering::Relaxed);
+                        NTP_SYNC_UPTIME
+                            .store(Instant::now().as_secs() as u32, Ordering::Relaxed);
+                        info!("SNTP synced (unix={})", unix);
+                        Timer::after(Duration::from_secs(6 * 3600)).await;
+                        continue;
+                    }
+                }
+            }
+        }
+        Timer::after(Duration::from_secs(30)).await;
+    }
+}
+
+#[embassy_executor::task]
 async fn stratum_task(stack: Stack<'static>) {
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 1024];
@@ -281,10 +356,14 @@ async fn stratum_task(stack: Stack<'static>) {
     let mut line_buf: String<1536> = String::new();
     let mut tx_msg: String<256> = String::new();
     let mut en2_counter = 1u32;
+    let mut primary_fails = 0u8;
+    let mut use_backup = false;
+    let mut backup_started_at = Instant::now();
 
     loop {
         if !WIFI_CONNECTED.load(Ordering::Relaxed) || !stack.is_link_up() {
             POOL_CONNECTED.store(false, Ordering::Relaxed);
+            USING_BACKUP.store(false, Ordering::Relaxed);
             Timer::after(Duration::from_millis(500)).await;
             continue;
         }
@@ -295,12 +374,36 @@ async fn stratum_task(stack: Stack<'static>) {
             guard.as_ref().unwrap().clone()
         };
 
-        let remote_ip: IpAddress = match cfg.pool_host.parse() {
+        if use_backup && backup_started_at.elapsed() >= Duration::from_secs(600) {
+            use_backup = false;
+            primary_fails = 0;
+        }
+        let has_backup = !cfg.backup_pool_host.is_empty();
+        let (active_host, active_port, active_wallet) = if use_backup && has_backup {
+            let w = if cfg.backup_wallet.is_empty() {
+                cfg.wallet.as_str()
+            } else {
+                cfg.backup_wallet.as_str()
+            };
+            (cfg.backup_pool_host.as_str(), cfg.backup_pool_port, w)
+        } else {
+            use_backup = false;
+            (cfg.pool_host.as_str(), cfg.pool_port, cfg.wallet.as_str())
+        };
+        USING_BACKUP.store(use_backup, Ordering::Relaxed);
+
+        let remote_ip: IpAddress = match active_host.parse() {
             Ok(ip) => ip,
-            Err(_) => match stack.dns_query(cfg.pool_host.as_str(), DnsQueryType::A).await {
+            Err(_) => match stack.dns_query(active_host, DnsQueryType::A).await {
                 Ok(addrs) if !addrs.is_empty() => addrs[0],
                 _ => {
-                    warn!("DNS lookup failed for {}", cfg.pool_host);
+                    warn!("DNS lookup failed for {}", active_host);
+                    primary_fails = primary_fails.saturating_add(1);
+                    if !use_backup && has_backup && primary_fails >= 3 {
+                        use_backup = true;
+                        backup_started_at = Instant::now();
+                        warn!("Switching to backup pool {}:{}", cfg.backup_pool_host, cfg.backup_pool_port);
+                    }
                     Timer::after(Duration::from_secs(5)).await;
                     continue;
                 }
@@ -309,20 +412,27 @@ async fn stratum_task(stack: Stack<'static>) {
 
         let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         socket.set_timeout(Some(Duration::from_secs(30)));
-        if let Err(e) = socket.connect((remote_ip, cfg.pool_port)).await {
-            warn!("Stratum TCP connect failed: {:?}", e);
+        if let Err(e) = socket.connect((remote_ip, active_port)).await {
+            warn!("Stratum TCP connect failed ({}): {:?}", active_host, e);
+            primary_fails = primary_fails.saturating_add(1);
+            if !use_backup && has_backup && primary_fails >= 3 {
+                use_backup = true;
+                backup_started_at = Instant::now();
+                warn!("Switching to backup pool {}:{}", cfg.backup_pool_host, cfg.backup_pool_port);
+            }
             Timer::after(Duration::from_secs(5)).await;
             continue;
         }
 
-        info!("Stratum connected to {}:{}", cfg.pool_host, cfg.pool_port);
+        primary_fails = 0;
+        info!("Stratum connected to {}:{}", active_host, active_port);
         let mut msg_id = 1u32;
         format_subscribe(msg_id, &mut tx_msg);
         if socket.write_all(tx_msg.as_bytes()).await.is_err() {
             continue;
         }
         msg_id += 1;
-        format_authorize(msg_id, &cfg.wallet, &cfg.worker, &cfg.pool_pw, &mut tx_msg);
+        format_authorize(msg_id, active_wallet, &cfg.worker, &cfg.pool_pw, &mut tx_msg);
         if socket.write_all(tx_msg.as_bytes()).await.is_err() {
             continue;
         }
@@ -330,6 +440,7 @@ async fn stratum_task(stack: Stack<'static>) {
 
         let mut sub_info = None;
         let mut pool_diff = 1.0_f64;
+        let mut share_sent_at: Option<Instant> = None;
         line_buf.clear();
         POOL_CONNECTED.store(true, Ordering::Relaxed);
 
@@ -346,7 +457,7 @@ async fn stratum_task(stack: Stack<'static>) {
             if let Some(sh) = pending_share {
                 format_submit(
                     msg_id,
-                    &cfg.wallet,
+                    active_wallet,
                     &cfg.worker,
                     &sh.job_id,
                     &sh.en2_hex,
@@ -355,6 +466,7 @@ async fn stratum_task(stack: Stack<'static>) {
                     &mut tx_msg,
                 );
                 msg_id += 1;
+                share_sent_at = Some(Instant::now());
                 if socket.write_all(tx_msg.as_bytes()).await.is_err() {
                     break;
                 }
@@ -418,12 +530,21 @@ async fn stratum_task(stack: Stack<'static>) {
                                         } else {
                                             warn!("Stratum authorize failed!");
                                         }
-                                    } else if accepted {
-                                        SHARES_OK.fetch_add(1, Ordering::Relaxed);
-                                        info!("Share #{} ACCEPTED!", id);
                                     } else {
-                                        SHARES_REJ.fetch_add(1, Ordering::Relaxed);
-                                        warn!("Share #{} rejected", id);
+                                        if let Some(t) = share_sent_at.take() {
+                                            POOL_PING_MS.store(
+                                                t.elapsed().as_millis().min(9999) as u32,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        if accepted {
+                                            SHARES_OK.fetch_add(1, Ordering::Relaxed);
+                                            SHARE_FLASH.store(true, Ordering::Relaxed);
+                                            info!("Share #{} ACCEPTED!", id);
+                                        } else {
+                                            SHARES_REJ.fetch_add(1, Ordering::Relaxed);
+                                            warn!("Share #{} rejected", id);
+                                        }
                                     }
                                 }
                                 StratumEvent::Unknown => {}
@@ -434,7 +555,7 @@ async fn stratum_task(stack: Stack<'static>) {
                         }
                     }
                 }
-                Err(_) => {} // 50ms read timeout so we can check SHARE_QUEUE
+                Err(_) => {}
             }
         }
 
@@ -455,7 +576,11 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
             esp_println::println!("  status");
             esp_println::println!("  set wifi <ssid> <password>");
             esp_println::println!("  set pool <host> <port> <wallet> [worker]");
+            esp_println::println!("  set backup <host> <port> [wallet]");
             esp_println::println!("  set brightness <0-100>");
+            esp_println::println!("  set tz <hours>");
+            esp_println::println!("  set timeout <mins>");
+            esp_println::println!("  set led <on|off>");
             esp_println::println!("  save");
             esp_println::println!("  reboot");
         }
@@ -529,7 +654,61 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
                     esp_println::println!("ERR: usage: set brightness <0-100>");
                 }
             }
-            _ => esp_println::println!("ERR: unknown set target (wifi|pool|brightness)"),
+            Some("backup") => {
+                if let (Some(host), Some(port_s)) = (parts.next(), parts.next()) {
+                    if let Ok(port) = port_s.parse::<u16>() {
+                        cfg.backup_pool_host.clear();
+                        let _ = cfg.backup_pool_host.push_str(host);
+                        cfg.backup_pool_port = port;
+                        if let Some(w) = parts.next() {
+                            cfg.backup_wallet.clear();
+                            let _ = cfg.backup_wallet.push_str(w);
+                        }
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                        esp_println::println!("OK: Backup pool {}:{}", cfg.backup_pool_host, port);
+                    } else {
+                        esp_println::println!("ERR: invalid port");
+                    }
+                } else {
+                    esp_println::println!("ERR: usage: set backup <host> <port> [wallet]");
+                }
+            }
+            Some("tz") => {
+                if let Some(h_s) = parts.next() {
+                    if let Ok(hrs) = h_s.parse::<i16>() {
+                        cfg.tz_offset_mins = hrs.clamp(-12, 14) * 60;
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                        esp_println::println!("OK: Timezone UTC{:+}", hrs.clamp(-12, 14));
+                    } else {
+                        esp_println::println!("ERR: usage: set tz <hours>");
+                    }
+                } else {
+                    esp_println::println!("ERR: usage: set tz <hours>");
+                }
+            }
+            Some("timeout") => {
+                if let Some(m_s) = parts.next() {
+                    if let Ok(mins) = m_s.parse::<u8>() {
+                        cfg.screen_timeout_mins = mins;
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                        esp_println::println!("OK: Screen timeout {} min(s)", mins);
+                    } else {
+                        esp_println::println!("ERR: usage: set timeout <mins>");
+                    }
+                } else {
+                    esp_println::println!("ERR: usage: set timeout <mins>");
+                }
+            }
+            Some("led") => {
+                if let Some(v) = parts.next() {
+                    cfg.led_enabled = v == "on" || v == "1" || v == "true";
+                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                    esp_println::println!("OK: RGB LED {}", if cfg.led_enabled { "ON" } else { "OFF" });
+                } else {
+                    esp_println::println!("ERR: usage: set led <on|off>");
+                }
+            }
+            _ => esp_println::println!("ERR: unknown set target (wifi|pool|backup|brightness|tz|timeout|led)"),
         },
         "save" => {
             CONFIG_DIRTY.store(true, Ordering::Relaxed);
@@ -644,6 +823,8 @@ async fn main(spawner: Spawner) -> ! {
     let mut adc1 = Adc::new(peripherals.ADC1, adc1_cfg).expect("ADC1 init");
     let mut ldr_smooth: u32 = 1500;
 
+    let boot_btn = Input::new(peripherals.GPIO0, InputConfig::default().with_pull(Pull::Up));
+
     let mut touch = TouchXpt2046 {
         clk: Output::new(peripherals.GPIO25, Level::Low, OutputConfig::default()),
         cs: Output::new(peripherals.GPIO33, Level::High, OutputConfig::default()),
@@ -671,6 +852,7 @@ async fn main(spawner: Spawner) -> ! {
 
     spawner.spawn(net_runner_task(runner).expect("spawn net"));
     spawner.spawn(wifi_task(wifi_ctrl).expect("spawn wifi"));
+    spawner.spawn(sntp_task(stack).expect("spawn sntp"));
     spawner.spawn(stratum_task(stack).expect("spawn stratum"));
 
     let default_hdr = genesis_header();
@@ -732,6 +914,11 @@ async fn main(spawner: Spawner) -> ! {
     let mut sw_nonce = 0u32;
     let mut last_tick = Instant::now();
     let mut last_disp = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut last_btn_press = Instant::now();
+    let mut last_best_save = Instant::now();
+    let mut screen_on = true;
+    let mut share_flash_until: Option<Instant> = None;
     let mut last_sw = 0u32;
     let mut last_hw = 0u32;
     let start_time = Instant::now();
@@ -815,11 +1002,29 @@ async fn main(spawner: Spawner) -> ! {
             let _ = bl_ch.set_duty(pct);
         }
 
-        // Touch: bottom bar switches tabs
+        // BOOT button (GPIO0) toggles screen on/off
+        if boot_btn.is_low() && last_btn_press.elapsed() >= Duration::from_millis(350) {
+            last_btn_press = Instant::now();
+            screen_on = !screen_on;
+            if screen_on {
+                last_activity = Instant::now();
+                let _ = bl_ch.set_duty(BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8);
+                let _ = draw_full(&mut display, &snap);
+            } else {
+                let _ = bl_ch.set_duty(0);
+            }
+        }
+
+        // Touch: wake screen if sleeping, otherwise bottom bar switches tabs
         if last_touch.elapsed() >= Duration::from_millis(250) {
             if let Some((tx, ty)) = touch.poll() {
                 last_touch = Instant::now();
-                if ty >= 204 {
+                last_activity = Instant::now();
+                if !screen_on {
+                    screen_on = true;
+                    let _ = bl_ch.set_duty(BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8);
+                    let _ = draw_full(&mut display, &snap);
+                } else if ty >= 204 {
                     let new_tab = if tx < 220 {
                         ScreenTab::Dash
                     } else if tx < 268 {
@@ -833,6 +1038,36 @@ async fn main(spawner: Spawner) -> ! {
                     }
                 }
             }
+        }
+
+        // RGB LED: brief bright emerald flash on accepted share, else subtle status
+        if SHARE_FLASH.swap(false, Ordering::AcqRel) {
+            share_flash_until = Some(Instant::now() + Duration::from_millis(350));
+        }
+        if !cfg.led_enabled {
+            led_r.set_high();
+            led_g.set_high();
+            led_b.set_high();
+        } else if let Some(until) = share_flash_until {
+            if Instant::now() < until {
+                led_r.set_high();
+                led_g.set_low();
+                led_b.set_high();
+            } else {
+                share_flash_until = None;
+                led_r.set_high();
+                led_g.set_high();
+                led_b.set_high();
+            }
+        } else if !POOL_CONNECTED.load(Ordering::Relaxed) {
+            // Subtle red/amber when disconnected
+            led_r.set_low();
+            led_g.set_high();
+            led_b.set_high();
+        } else {
+            led_r.set_high();
+            led_g.set_high();
+            led_b.set_high();
         }
 
         // 1-second UI & telemetry tick
@@ -855,8 +1090,42 @@ async fn main(spawner: Spawner) -> ! {
             snap.shares_ok = SHARES_OK.load(Ordering::Relaxed);
             snap.shares_rej = SHARES_REJ.load(Ordering::Relaxed);
             snap.pool_diff = (POOL_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
+            snap.pool_ping_ms = POOL_PING_MS.load(Ordering::Relaxed);
+            snap.using_backup = USING_BACKUP.load(Ordering::Relaxed);
+            snap.session_best = (SESSION_BEST_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.best_diff = (BEST_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.jobs_recv = JOBS_RECV.load(Ordering::Relaxed);
+
+            let base_unix = NTP_EPOCH_SECS.load(Ordering::Relaxed);
+            if base_unix > 0 {
+                let sync_up = NTP_SYNC_UPTIME.load(Ordering::Relaxed);
+                let elapsed_since = snap.uptime_secs.saturating_sub(sync_up);
+                let local_secs = (base_unix as i64)
+                    + (elapsed_since as i64)
+                    + (cfg.tz_offset_mins as i64) * 60;
+                let tod = local_secs.rem_euclid(86_400);
+                snap.clock_hhmm = Some(((tod / 3600) as u8, ((tod % 3600) / 60) as u8));
+            } else {
+                snap.clock_hhmm = None;
+            }
+
+            // Periodically persist new all-time best difficulty to flash (at most once per 60s)
+            let cur_best_milli = BEST_DIFF_MILLI.load(Ordering::Relaxed);
+            if cur_best_milli > cfg.best_diff_milli && last_best_save.elapsed().as_secs() >= 60 {
+                cfg.best_diff_milli = cur_best_milli;
+                last_best_save = Instant::now();
+                CONFIG_DIRTY.store(true, Ordering::Relaxed);
+            }
+
+            // Screen timeout check
+            if screen_on
+                && cfg.screen_timeout_mins > 0
+                && last_activity.elapsed().as_secs() >= (cfg.screen_timeout_mins as u64) * 60
+            {
+                screen_on = false;
+                let _ = bl_ch.set_duty(0);
+            }
+
             snap.ip_str.clear();
             if let Some(v4) = stack.config_v4() {
                 let _ = write!(snap.ip_str, "{}", v4.address.address());
@@ -877,7 +1146,7 @@ async fn main(spawner: Spawner) -> ! {
                 snap.shares_rej
             );
 
-            if last_disp.elapsed().as_millis() >= 2000 {
+            if screen_on && last_disp.elapsed().as_millis() >= 2000 {
                 last_disp = Instant::now();
                 for _ in 0..2000 {
                     if let Ok(raw) = adc1.read_oneshot(&mut ldr_pin) {
@@ -887,6 +1156,7 @@ async fn main(spawner: Spawner) -> ! {
                         } else {
                             (75 - ((ldr_smooth * 67) / 2500)) as u8
                         };
+                        BRIGHTNESS_PCT.store(bl_pct as u32, Ordering::Relaxed);
                         let _ = bl_ch.set_duty(bl_pct);
                         break;
                     }

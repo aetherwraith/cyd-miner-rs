@@ -10,10 +10,18 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_FLASH_OFFSET: u32 = 0x3F_0000;
 const MAGIC: [u8; 4] = *b"CYDR";
 const SCHEMA_VERSION: u16 = 1;
-const SECTOR_SIZE: usize = 512;
+const SECTOR_SIZE: usize = 1024;
 
 fn default_brightness() -> u8 {
     25
+}
+
+fn default_backup_port() -> u16 {
+    3333
+}
+
+fn default_led_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,6 +36,18 @@ pub struct MinerConfig {
     pub best_diff_milli: u32,
     #[serde(default = "default_brightness")]
     pub brightness: u8,
+    #[serde(default)]
+    pub backup_pool_host: String<64>,
+    #[serde(default = "default_backup_port")]
+    pub backup_pool_port: u16,
+    #[serde(default)]
+    pub backup_wallet: String<96>,
+    #[serde(default)]
+    pub tz_offset_mins: i16,
+    #[serde(default)]
+    pub screen_timeout_mins: u8,
+    #[serde(default = "default_led_enabled")]
+    pub led_enabled: bool,
 }
 
 impl Default for MinerConfig {
@@ -53,6 +73,12 @@ impl Default for MinerConfig {
             pool_pw,
             best_diff_milli: 0,
             brightness: 25,
+            backup_pool_host: String::new(),
+            backup_pool_port: 3333,
+            backup_wallet: String::new(),
+            tz_offset_mins: 0,
+            screen_timeout_mins: 0,
+            led_enabled: true,
         }
     }
 }

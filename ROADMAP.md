@@ -24,12 +24,12 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 
 ## 🗺️ Upcoming Milestones
 
-### `v0.2.0` — Core Mining Resilience, Time & Hardware Polish
-- [ ] **Backup Pool Failover & Watchdog:** Primary -> backup pool fallback on disconnect/inactivity, plus Stratum share round-trip latency (`ping_ms`).
-- [ ] **All-Time Best Difficulty Persistence:** Track `session_best` vs `all_time_best` (persisted to flash on new records).
-- [ ] **NTP Clock & Timezone:** Lightweight UDP SNTP sync + POSIX/UTC offset for header clock and night-dimming windows.
-- [ ] **Screen Timeout & Touch-to-Wake:** Configurable idle timeout turning backlight PWM to `0%` (and skipping SPI draws while off), waking cleanly on touch or `BOOT` button (`GPIO0`).
-- [ ] **RGB LED Modes & Share Flash:** `GPIO4`/`17`/`16` status modes (breathing/solid/off) and brief emerald/gold flash on accepted shares.
+### `v0.2.0` — Core Mining Resilience, Time & Hardware Polish (Done ✅)
+- [x] **Backup Pool Failover & Watchdog:** Primary -> backup pool fallback on disconnect/inactivity, plus Stratum share round-trip latency (`ping_ms`).
+- [x] **All-Time Best Difficulty Persistence:** Track `session_best` vs `all_time_best` (persisted to flash on new records).
+- [x] **NTP Clock & Timezone:** Lightweight UDP SNTP sync + POSIX/UTC offset for header clock and night-dimming windows.
+- [x] **Screen Timeout & Touch-to-Wake:** Configurable idle timeout turning backlight PWM to `0%` (and skipping SPI draws while off), waking cleanly on touch or `BOOT` button (`GPIO0`).
+- [x] **RGB LED Modes & Share Flash:** `GPIO4`/`17`/`16` status modes (breathing/solid/off) and brief emerald/gold flash on accepted shares.
 
 ### `v0.3.0` — Async Web Server, REST API & Fleet Interop
 - [ ] **Embedded HTTP Server (`picoserve` / `edge-http`):** `no_std` async server on port `80` over `embassy-net`.

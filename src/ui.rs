@@ -45,10 +45,14 @@ pub struct UiSnapshot {
     pub sw_khs: f32,
     pub shares_ok: u32,
     pub shares_rej: u32,
+    pub session_best: f64,
     pub best_diff: f64,
     pub pool_diff: f64,
+    pub pool_ping_ms: u32,
+    pub using_backup: bool,
     pub jobs_recv: u32,
     pub ip_str: String<16>,
+    pub clock_hhmm: Option<(u8, u8)>,
     pub uptime_secs: u32,
     pub genesis_ok: bool,
     pub history_khs: [u16; 24],
@@ -74,10 +78,14 @@ impl Default for UiSnapshot {
             sw_khs: 0.0,
             shares_ok: 0,
             shares_rej: 0,
+            session_best: 0.0,
             best_diff: 0.0,
             pool_diff: 0.0,
+            pool_ping_ms: 0,
+            using_backup: false,
             jobs_recv: 0,
             ip_str,
+            clock_hhmm: None,
             uptime_secs: 0,
             genesis_ok: false,
             history_khs: [0; 24],
@@ -107,7 +115,11 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
         .draw(disp)?;
 
     let (status_txt, status_col) = if snap.pool_connected {
-        ("POOL", EMERALD)
+        if snap.using_backup {
+            ("BKUP", AMBER)
+        } else {
+            ("POOL", EMERALD)
+        }
     } else if snap.wifi_connected {
         ("WIFI", CYAN)
     } else {
@@ -122,13 +134,17 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
     .draw(disp)?;
 
     let mut up: String<12> = String::new();
-    let h = snap.uptime_secs / 3600;
-    let m = (snap.uptime_secs % 3600) / 60;
-    let s = snap.uptime_secs % 60;
-    if h > 0 {
-        let _ = write!(up, "{:02}:{:02}:{:02}", h, m, s);
+    if let Some((hh, mm)) = snap.clock_hhmm {
+        let _ = write!(up, "{:02}:{:02}", hh, mm);
     } else {
-        let _ = write!(up, "{:02}:{:02}", m, s);
+        let h = snap.uptime_secs / 3600;
+        let m = (snap.uptime_secs % 3600) / 60;
+        let s = snap.uptime_secs % 60;
+        if h > 0 {
+            let _ = write!(up, "{:02}:{:02}:{:02}", h, m, s);
+        } else {
+            let _ = write!(up, "{:02}:{:02}", m, s);
+        }
     }
     Text::with_alignment(
         up.as_str(),
@@ -193,20 +209,36 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
             let mut sh: String<14> = String::new();
             let _ = write!(sh, "{}/{}", snap.shares_ok, snap.shares_rej);
             Text::new(sh.as_str(), Point::new(14, 164), val_style).draw(disp)?;
-            let mut pd: String<16> = String::new();
-            let _ = write!(pd, "diff {:.0}", snap.pool_diff);
+            let mut pd: String<18> = String::new();
+            if snap.pool_ping_ms > 0 {
+                let _ = write!(pd, "d{:.0} {}ms", snap.pool_diff, snap.pool_ping_ms);
+            } else {
+                let _ = write!(pd, "diff {:.0}", snap.pool_diff);
+            }
             Text::new(pd.as_str(), Point::new(14, 184), lbl_style).draw(disp)?;
 
-            Rectangle::new(Point::new(117, 150), Size::new(86, 22))
+            Rectangle::new(Point::new(117, 150), Size::new(88, 38))
                 .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                 .draw(disp)?;
             let mut bd: String<14> = String::new();
-            if snap.best_diff >= 1000.0 {
-                let _ = write!(bd, "{:.2}K", snap.best_diff / 1000.0);
+            let show_best = if snap.session_best > 0.0 {
+                snap.session_best
             } else {
-                let _ = write!(bd, "{:.2}", snap.best_diff);
+                snap.best_diff
+            };
+            if show_best >= 1000.0 {
+                let _ = write!(bd, "{:.2}K", show_best / 1000.0);
+            } else {
+                let _ = write!(bd, "{:.2}", show_best);
             }
             Text::new(bd.as_str(), Point::new(119, 164), val_style).draw(disp)?;
+            let mut ab: String<16> = String::new();
+            if snap.best_diff >= 1000.0 {
+                let _ = write!(ab, "all {:.1}K", snap.best_diff / 1000.0);
+            } else {
+                let _ = write!(ab, "all {:.2}", snap.best_diff);
+            }
+            Text::new(ab.as_str(), Point::new(119, 184), lbl_style).draw(disp)?;
 
             Rectangle::new(Point::new(222, 150), Size::new(88, 38))
                 .into_styled(PrimitiveStyle::with_fill(CARD_BG))
@@ -245,7 +277,11 @@ fn draw_header<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
 
     // Status pill
     let (status_txt, status_col) = if snap.pool_connected {
-        ("POOL", EMERALD)
+        if snap.using_backup {
+            ("BKUP", AMBER)
+        } else {
+            ("POOL", EMERALD)
+        }
     } else if snap.wifi_connected {
         ("WIFI", CYAN)
     } else {
@@ -254,15 +290,19 @@ fn draw_header<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
     let status_style = MonoTextStyle::new(&FONT_6X10, status_col);
     Text::with_alignment(status_txt, Point::new(238, 17), status_style, Alignment::Right).draw(disp)?;
 
-    // Uptime MM:SS or HH:MM:SS
+    // Clock HH:MM (once NTP synced) or Uptime MM:SS
     let mut up: String<12> = String::new();
-    let h = snap.uptime_secs / 3600;
-    let m = (snap.uptime_secs % 3600) / 60;
-    let s = snap.uptime_secs % 60;
-    if h > 0 {
-        let _ = write!(up, "{:02}:{:02}:{:02}", h, m, s);
+    if let Some((hh, mm)) = snap.clock_hhmm {
+        let _ = write!(up, "{:02}:{:02}", hh, mm);
     } else {
-        let _ = write!(up, "{:02}:{:02}", m, s);
+        let h = snap.uptime_secs / 3600;
+        let m = (snap.uptime_secs % 3600) / 60;
+        let s = snap.uptime_secs % 60;
+        if h > 0 {
+            let _ = write!(up, "{:02}:{:02}:{:02}", h, m, s);
+        } else {
+            let _ = write!(up, "{:02}:{:02}", m, s);
+        }
     }
     let up_style = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_MUTED);
     Text::with_alignment(up.as_str(), Point::new(312, 18), up_style, Alignment::Right).draw(disp)?;
