@@ -102,6 +102,15 @@ static POOL_CONNECTED: AtomicBool = AtomicBool::new(false);
 static WORK_GEN: AtomicU32 = AtomicU32::new(0);
 static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
 static WIFI_RECONNECT: AtomicBool = AtomicBool::new(false);
+static FLASH_PAUSE: AtomicBool = AtomicBool::new(false);
+static CORE1_PAUSED: AtomicBool = AtomicBool::new(false);
+
+#[esp_hal::ram]
+fn park_core1_in_iram() {
+    CORE1_PAUSED.store(true, Ordering::Release);
+    while FLASH_PAUSE.load(Ordering::Acquire) {}
+    CORE1_PAUSED.store(false, Ordering::Release);
+}
 
 static SHARED_CFG: Mutex<CriticalSectionRawMutex, Option<MinerConfig>> = Mutex::new(None);
 static CURRENT_WORK: Mutex<CriticalSectionRawMutex, Option<PreparedWork>> = Mutex::new(None);
@@ -394,7 +403,13 @@ async fn stratum_task(stack: Stack<'static>) {
                                     }
                                 }
                                 StratumEvent::ShareReply { id, accepted } => {
-                                    if accepted {
+                                    if id == 2 {
+                                        if accepted {
+                                            info!("Stratum authorized!");
+                                        } else {
+                                            warn!("Stratum authorize failed!");
+                                        }
+                                    } else if accepted {
                                         SHARES_OK.fetch_add(1, Ordering::Relaxed);
                                         info!("Share #{} ACCEPTED!", id);
                                     } else {
@@ -521,7 +536,7 @@ async fn main(spawner: Spawner) -> ! {
 
     info!("cyd-miner-rs booting on ESP32-2432S028R...");
 
-    let mut flash = FlashStorage::new(peripherals.FLASH);
+    let mut flash = unsafe { FlashStorage::new(peripherals.FLASH).multicore_ignore() };
     let mut cfg = load_config(&mut flash);
     BEST_DIFF_MILLI.store(cfg.best_diff_milli, Ordering::Relaxed);
     {
@@ -623,6 +638,9 @@ async fn main(spawner: Spawner) -> ! {
                 const CHUNK: u32 = 4096;
 
                 loop {
+                    if FLASH_PAUSE.load(Ordering::Acquire) {
+                        park_core1_in_iram();
+                    }
                     let g = WORK_GEN.load(Ordering::Acquire);
                     if g != local_gen {
                         if let Ok(guard) = CURRENT_WORK.try_lock() {
@@ -722,7 +740,13 @@ async fn main(spawner: Spawner) -> ! {
                 let mut guard = SHARED_CFG.lock().await;
                 *guard = Some(cfg.clone());
             }
-            if save_config(&mut flash, &cfg).is_ok() {
+            FLASH_PAUSE.store(true, Ordering::Release);
+            while !CORE1_PAUSED.load(Ordering::Acquire) {
+                Timer::after(Duration::from_millis(1)).await;
+            }
+            let save_res = save_config(&mut flash, &cfg);
+            FLASH_PAUSE.store(false, Ordering::Release);
+            if save_res.is_ok() {
                 info!("Saved config to flash (0x{:06X})", cyd_miner_rs::config::CONFIG_FLASH_OFFSET);
             } else {
                 warn!("Failed to save config to flash!");
