@@ -626,7 +626,7 @@ async fn main(spawner: Spawner) -> ! {
 
     let default_hdr = genesis_header();
 
-    // Core 1 pure-Rust SW miner
+    // Core 1 dedicated pipelined HW SHA miner (zero WiFi/display interrupts)
     let mut cpu_ctrl = CpuControl::new(peripherals.CPU_CTRL);
     let _app_core = cpu_ctrl
         .start_app_core(
@@ -634,9 +634,9 @@ async fn main(spawner: Spawner) -> ! {
             move || {
                 let mut local_gen = 0u32;
                 let mut active_work: Option<PreparedWork> = None;
-                let mut prep = PreparedHeader::from_header(&default_hdr);
-                let mut nonce = 0u32;
-                const CHUNK: u32 = 4096;
+                let mut hw_hdr = default_hdr;
+                let mut nonce = 0x8000_0000u32;
+                const HW_CHUNK: u32 = 65536;
 
                 loop {
                     if FLASH_PAUSE.load(Ordering::Acquire) {
@@ -646,23 +646,24 @@ async fn main(spawner: Spawner) -> ! {
                     if g != local_gen {
                         if let Ok(guard) = CURRENT_WORK.try_lock() {
                             if let Some(ref w) = *guard {
-                                prep = PreparedHeader::from_header(&w.header);
+                                hw_hdr = w.header;
                                 active_work = Some(w.clone());
                                 local_gen = g;
-                                nonce = 0;
+                                nonce = 0x8000_0000u32;
                             }
                         }
                     }
 
-                    if let Some((hit_nonce, hash)) = mine_chunk_sw(&prep, nonce, CHUNK) {
+                    let (hw_res, hw_done) = mine_chunk_hw(&mut sha, &hw_hdr, nonce, HW_CHUNK);
+                    if let Some((hit_nonce, hash)) = hw_res {
                         if let Some(ref w) = active_work {
                             maybe_queue_share(w, hit_nonce, &hash);
                         } else {
                             update_best_diff(&hash);
                         }
                     }
-                    SW_HASHES.fetch_add(CHUNK, Ordering::Relaxed);
-                    nonce = nonce.wrapping_add(CHUNK);
+                    HW_HASHES.fetch_add(hw_done, Ordering::Relaxed);
+                    nonce = nonce.wrapping_add(hw_done);
                 }
             },
         )
@@ -676,10 +677,10 @@ async fn main(spawner: Spawner) -> ! {
     snap.pool_port = cfg.pool_port;
     let _ = draw_full(&mut display, &snap);
 
-    let mut hw_gen = 0u32;
-    let mut hw_work: Option<PreparedWork> = None;
-    let mut hw_hdr = default_hdr;
-    let mut hw_nonce = 0x8000_0000u32;
+    let mut sw_gen = 0u32;
+    let mut sw_work: Option<PreparedWork> = None;
+    let mut sw_prep = PreparedHeader::from_header(&default_hdr);
+    let mut sw_nonce = 0u32;
     let mut last_tick = Instant::now();
     let mut last_sw = 0u32;
     let mut last_hw = 0u32;
@@ -691,33 +692,32 @@ async fn main(spawner: Spawner) -> ! {
     esp_println::println!("CYD-RS CLI ready (type 'help')");
 
     loop {
-        // Check for new Stratum job
+        // Check for new Stratum job for Core 0 SW miner
         let g = WORK_GEN.load(Ordering::Acquire);
-        if g != hw_gen {
+        if g != sw_gen {
             if let Ok(guard) = CURRENT_WORK.try_lock() {
                 if let Some(ref w) = *guard {
-                    hw_hdr = w.header;
-                    hw_work = Some(w.clone());
-                    hw_gen = g;
-                    hw_nonce = 0x8000_0000u32;
+                    sw_prep = PreparedHeader::from_header(&w.header);
+                    sw_work = Some(w.clone());
+                    sw_gen = g;
+                    sw_nonce = 0;
                 }
             }
         }
 
-        // Mine one HW SHA chunk on Core 0
-        const HW_CHUNK: u32 = 16384;
-        let (hw_res, hw_done) = mine_chunk_hw(&mut sha, &hw_hdr, hw_nonce, HW_CHUNK);
-        if let Some((hit_nonce, hash)) = hw_res {
-            if let Some(ref w) = hw_work {
+        // Mine one SW chunk on Core 0, then yield to Embassy / WiFi / UI
+        const SW_CHUNK: u32 = 1024;
+        if let Some((hit_nonce, hash)) = mine_chunk_sw(&sw_prep, sw_nonce, SW_CHUNK) {
+            if let Some(ref w) = sw_work {
                 maybe_queue_share(w, hit_nonce, &hash);
             } else {
                 update_best_diff(&hash);
             }
         }
-        hw_nonce = hw_nonce.wrapping_add(hw_done);
-        let cur_hw = HW_HASHES
-            .fetch_add(hw_done, Ordering::Relaxed)
-            .wrapping_add(hw_done);
+        sw_nonce = sw_nonce.wrapping_add(SW_CHUNK);
+        let cur_sw = SW_HASHES
+            .fetch_add(SW_CHUNK, Ordering::Relaxed)
+            .wrapping_add(SW_CHUNK);
 
         // Drain any pending UART0 CLI bytes without blocking
         while uart0.read_ready() {
@@ -782,7 +782,7 @@ async fn main(spawner: Spawner) -> ! {
         // 1-second UI & telemetry tick
         let elapsed_ms = last_tick.elapsed().as_millis();
         if elapsed_ms >= 1000 {
-            let cur_sw = SW_HASHES.load(Ordering::Relaxed);
+            let cur_hw = HW_HASHES.load(Ordering::Relaxed);
             let d_sw = cur_sw.wrapping_sub(last_sw);
             let d_hw = cur_hw.wrapping_sub(last_hw);
             last_sw = cur_sw;

@@ -462,7 +462,7 @@ global_asm!(
     .size   \name, . - \name
     .endm
 
-    PL_MINE cyd_hw_mine_v2, 6, 16, 42, 12, 14, 29, 12, 2, 1
+    PL_MINE cyd_hw_mine_v2, 4, 16, 40, 10, 14, 27, 10, 2, 1
     "#
 );
 
