@@ -7,29 +7,48 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
+use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use cyd_miner_rs::config::{MinerConfig, load_config, save_config};
 use cyd_miner_rs::sha256_miner::{
     PreparedHeader, hash_to_difficulty, mine_chunk_hw, mine_chunk_sw, sha256d,
 };
+use cyd_miner_rs::stratum::{
+    PreparedWork, StratumEvent, build_header, format_authorize, format_submit,
+    format_subscribe, parse_line,
+};
 use cyd_miner_rs::ui::{ScreenTab, UiSnapshot, draw_full, draw_update};
 use embassy_executor::Spawner;
+use embassy_net::dns::DnsQueryType;
+use embassy_net::tcp::TcpSocket;
+use embassy_net::{Config as NetConfig, IpAddress, Runner, Stack, StackResources};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
+use embedded_io_async::Write as AsyncWrite;
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::rng::Rng;
 use esp_hal::sha::Sha;
 use esp_hal::spi::Mode;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
-use esp_hal::system::{CpuControl, Stack};
+use esp_hal::system::{CpuControl, Stack as CoreStack, software_reset};
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
-use log::info;
+use esp_hal::uart::{Config as UartConfig, Uart};
+use esp_radio::wifi::sta::StationConfig;
+use esp_radio::wifi::{AuthenticationMethodConfig, Config as WifiModeConfig, Interface, WifiController};
+use esp_storage::FlashStorage;
+use heapless::{String, Vec};
+use log::{info, warn};
 use mipidsi::Builder;
 use mipidsi::interface::SpiInterface;
 use mipidsi::models::ILI9341Rgb565;
 use mipidsi::options::{ColorInversion, ColorOrder, Orientation, Rotation};
+use static_cell::StaticCell;
 
 extern crate alloc;
 
@@ -38,10 +57,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 /// Bitcoin Genesis Block header (80 bytes, nonce = 2083236893 = 0x7c2bac1d).
 fn genesis_header() -> [u8; 80] {
     let mut h = [0u8; 80];
-    // version = 1 (LE)
     h[0..4].copy_from_slice(&1u32.to_le_bytes());
-    // prev_block = 0
-    // merkle_root (internal byte order, reversed from 4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b)
     let merkle: [u8; 32] = [
         0x3b, 0xa3, 0xed, 0xfd, 0x7a, 0x7b, 0x12, 0xb2,
         0x7a, 0xc7, 0x2c, 0x3e, 0x67, 0x76, 0x8f, 0x61,
@@ -49,11 +65,8 @@ fn genesis_header() -> [u8; 80] {
         0x3a, 0x9f, 0xb8, 0xaa, 0x4b, 0x1e, 0x5e, 0x4a,
     ];
     h[36..68].copy_from_slice(&merkle);
-    // ntime = 1231006505 (0x495fab29)
     h[68..72].copy_from_slice(&1231006505u32.to_le_bytes());
-    // nbits = 0x1d00ffff
     h[72..76].copy_from_slice(&0x1d00_ffffu32.to_le_bytes());
-    // nonce = 2083236893
     h[76..80].copy_from_slice(&2083236893u32.to_le_bytes());
     h
 }
@@ -61,32 +74,43 @@ fn genesis_header() -> [u8; 80] {
 fn verify_genesis(sha: &mut Sha<'_>) -> bool {
     let hdr = genesis_header();
     let full = sha256d(&hdr);
-    // Genesis hash ends in 0x00, 0x00, 0x00, 0x00, 0x19... in LE (bytes 27..32 == 0)
     let full_ok = full[28..32] == [0, 0, 0, 0];
-
     let prep = PreparedHeader::from_header(&hdr);
-    let sw_hit = mine_chunk_sw(&prep, 2083236890, 10);
-    let sw_ok = matches!(sw_hit, Some((2083236893, _)));
-
-    let hw_hit = mine_chunk_hw(sha, &hdr, 2083236890, 10);
-    let hw_ok = matches!(hw_hit, Some((2083236893, _)));
-
-    info!(
-        "Genesis self-test: full={} sw={} hw={}",
-        full_ok, sw_ok, hw_ok
-    );
+    let sw_ok = matches!(mine_chunk_sw(&prep, 2083236890, 10), Some((2083236893, _)));
+    let hw_ok = matches!(mine_chunk_hw(sha, &hdr, 2083236890, 10), Some((2083236893, _)));
+    info!("Genesis self-test: full={} sw={} hw={}", full_ok, sw_ok, hw_ok);
     full_ok && sw_ok && hw_ok
 }
 
-// Shared atomic counters between Core 1 (SW miner) and Core 0 (HW + UI)
+#[derive(Clone)]
+struct ShareSubmit {
+    job_id: String<32>,
+    en2_hex: String<16>,
+    ntime_hex: String<10>,
+    nonce: u32,
+}
+
+// Shared telemetry & mining state
 static SW_HASHES: AtomicU32 = AtomicU32::new(0);
 static HW_HASHES: AtomicU32 = AtomicU32::new(0);
-static CORE1_RUNNING: AtomicBool = AtomicBool::new(false);
 static BEST_DIFF_MILLI: AtomicU32 = AtomicU32::new(0);
+static SHARES_OK: AtomicU32 = AtomicU32::new(0);
+static SHARES_REJ: AtomicU32 = AtomicU32::new(0);
+static POOL_DIFF_MILLI: AtomicU32 = AtomicU32::new(1000);
+static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
+static POOL_CONNECTED: AtomicBool = AtomicBool::new(false);
+static WORK_GEN: AtomicU32 = AtomicU32::new(0);
+static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
+static WIFI_RECONNECT: AtomicBool = AtomicBool::new(false);
 
-static mut APP_CORE_STACK: Stack<8192> = Stack::new();
+static SHARED_CFG: Mutex<CriticalSectionRawMutex, Option<MinerConfig>> = Mutex::new(None);
+static CURRENT_WORK: Mutex<CriticalSectionRawMutex, Option<PreparedWork>> = Mutex::new(None);
+static SHARE_QUEUE: Mutex<CriticalSectionRawMutex, Vec<ShareSubmit, 8>> = Mutex::new(Vec::new());
 
-fn update_best_diff(hash: &[u8; 32]) {
+static mut APP_CORE_STACK: CoreStack<8192> = CoreStack::new();
+static NET_RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+
+fn update_best_diff(hash: &[u8; 32]) -> f64 {
     let diff = hash_to_difficulty(hash);
     let milli = (diff * 1000.0).min(u32::MAX as f64) as u32;
     let mut prev = BEST_DIFF_MILLI.load(Ordering::Relaxed);
@@ -101,10 +125,23 @@ fn update_best_diff(hash: &[u8; 32]) {
             Err(cur) => prev = cur,
         }
     }
+    diff
 }
 
-/// Read XPT2046 touch controller via bit-banged SPI (CYD uses separate pins:
-/// CLK=25, CS=33, MOSI=32, MISO=39, IRQ=36). Returns `Some((x_px, y_px))` in 320x240 space.
+fn maybe_queue_share(work: &PreparedWork, nonce: u32, hash: &[u8; 32]) {
+    let diff = update_best_diff(hash);
+    if POOL_CONNECTED.load(Ordering::Relaxed) && diff >= work.pool_diff {
+        if let Ok(mut q) = SHARE_QUEUE.try_lock() {
+            let _ = q.push(ShareSubmit {
+                job_id: work.job_id.clone(),
+                en2_hex: work.extranonce2_hex.clone(),
+                ntime_hex: work.ntime_hex.clone(),
+                nonce,
+            });
+        }
+    }
+}
+
 struct TouchXpt2046<'d> {
     clk: Output<'d>,
     cs: Output<'d>,
@@ -144,16 +181,324 @@ impl<'d> TouchXpt2046<'d> {
         let z1 = self.read_channel(0xB1);
         let x_raw = self.read_channel(0xD1);
         let y_raw = self.read_channel(0x91);
-        let _ = self.read_channel(0x80); // power down IRQ enable
+        let _ = self.read_channel(0x80);
         self.cs.set_high();
 
         if z1 < 100 || x_raw == 0 || y_raw >= 4095 {
             return None;
         }
-        // Standard CYD landscape calibration
         let x = ((x_raw as i32 - 300) * 320 / 3500).clamp(0, 319);
         let y = ((y_raw as i32 - 300) * 240 / 3500).clamp(0, 239);
         Some((x, y))
+    }
+}
+
+#[embassy_executor::task]
+async fn net_runner_task(mut runner: Runner<'static, Interface>) {
+    runner.run().await
+}
+
+#[embassy_executor::task]
+async fn wifi_task(mut controller: WifiController<'static>) {
+    loop {
+        let (ssid, pw) = {
+            let guard = SHARED_CFG.lock().await;
+            let cfg = guard.as_ref().unwrap();
+            (cfg.ssid.clone(), cfg.wifi_pw.clone())
+        };
+
+        if ssid.is_empty() || pw.is_empty() {
+            WIFI_CONNECTED.store(false, Ordering::Relaxed);
+            Timer::after(Duration::from_secs(2)).await;
+            continue;
+        }
+
+        WIFI_RECONNECT.store(false, Ordering::Relaxed);
+        let sta_cfg = if pw.is_empty() {
+            StationConfig::default()
+                .with_ssid(ssid.as_str().try_into().unwrap_or_default())
+                .with_authentication(AuthenticationMethodConfig::Open)
+        } else {
+            StationConfig::default()
+                .with_ssid(ssid.as_str().try_into().unwrap_or_default())
+                .with_authentication(AuthenticationMethodConfig::WpaWpa2Personal(
+                    pw.as_str().try_into().unwrap_or_default(),
+                ))
+        };
+
+        if let Err(e) = controller.set_config(&WifiModeConfig::Station(sta_cfg)) {
+            warn!("WiFi set_config err: {:?}", e);
+            Timer::after(Duration::from_secs(3)).await;
+            continue;
+        }
+
+        info!("WiFi connecting to '{}'...", ssid);
+        match controller.connect_async().await {
+            Ok(_) => {
+                info!("WiFi connected!");
+                WIFI_CONNECTED.store(true, Ordering::Relaxed);
+                while !WIFI_RECONNECT.load(Ordering::Relaxed) {
+                    if controller.wait_for_disconnect_async().await.is_ok() {
+                        break;
+                    }
+                    Timer::after(Duration::from_millis(200)).await;
+                }
+                WIFI_CONNECTED.store(false, Ordering::Relaxed);
+                POOL_CONNECTED.store(false, Ordering::Relaxed);
+                let _ = controller.disconnect_async().await;
+            }
+            Err(e) => {
+                warn!("WiFi connect err: {:?}", e);
+                WIFI_CONNECTED.store(false, Ordering::Relaxed);
+                Timer::after(Duration::from_secs(4)).await;
+            }
+        }
+    }
+}
+
+#[embassy_executor::task]
+async fn stratum_task(stack: Stack<'static>) {
+    let mut rx_buf = [0u8; 2048];
+    let mut tx_buf = [0u8; 1024];
+    let mut read_buf = [0u8; 1024];
+    let mut line_buf: String<1536> = String::new();
+    let mut tx_msg: String<256> = String::new();
+    let mut en2_counter = 1u32;
+
+    loop {
+        if !WIFI_CONNECTED.load(Ordering::Relaxed) || !stack.is_link_up() {
+            POOL_CONNECTED.store(false, Ordering::Relaxed);
+            Timer::after(Duration::from_millis(500)).await;
+            continue;
+        }
+        stack.wait_config_up().await;
+
+        let cfg = {
+            let guard = SHARED_CFG.lock().await;
+            guard.as_ref().unwrap().clone()
+        };
+
+        let remote_ip: IpAddress = match cfg.pool_host.parse() {
+            Ok(ip) => ip,
+            Err(_) => match stack.dns_query(cfg.pool_host.as_str(), DnsQueryType::A).await {
+                Ok(addrs) if !addrs.is_empty() => addrs[0],
+                _ => {
+                    warn!("DNS lookup failed for {}", cfg.pool_host);
+                    Timer::after(Duration::from_secs(5)).await;
+                    continue;
+                }
+            },
+        };
+
+        let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        socket.set_timeout(Some(Duration::from_secs(30)));
+        if let Err(e) = socket.connect((remote_ip, cfg.pool_port)).await {
+            warn!("Stratum TCP connect failed: {:?}", e);
+            Timer::after(Duration::from_secs(5)).await;
+            continue;
+        }
+
+        info!("Stratum connected to {}:{}", cfg.pool_host, cfg.pool_port);
+        let mut msg_id = 1u32;
+        format_subscribe(msg_id, &mut tx_msg);
+        if socket.write_all(tx_msg.as_bytes()).await.is_err() {
+            continue;
+        }
+        msg_id += 1;
+        format_authorize(msg_id, &cfg.wallet, &cfg.worker, &cfg.pool_pw, &mut tx_msg);
+        if socket.write_all(tx_msg.as_bytes()).await.is_err() {
+            continue;
+        }
+        msg_id += 1;
+
+        let mut sub_info = None;
+        let mut pool_diff = 1.0_f64;
+        line_buf.clear();
+        POOL_CONNECTED.store(true, Ordering::Relaxed);
+
+        loop {
+            if !WIFI_CONNECTED.load(Ordering::Relaxed) || WIFI_RECONNECT.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Flush any queued shares first
+            let pending_share = {
+                let mut q = SHARE_QUEUE.lock().await;
+                q.pop()
+            };
+            if let Some(sh) = pending_share {
+                format_submit(
+                    msg_id,
+                    &cfg.wallet,
+                    &cfg.worker,
+                    &sh.job_id,
+                    &sh.en2_hex,
+                    &sh.ntime_hex,
+                    sh.nonce,
+                    &mut tx_msg,
+                );
+                msg_id += 1;
+                if socket.write_all(tx_msg.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+
+            match embassy_time::with_timeout(Duration::from_millis(50), socket.read(&mut read_buf))
+                .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => {
+                    for &b in &read_buf[..n] {
+                        if b == b'\n' {
+                            match parse_line(&line_buf) {
+                                StratumEvent::SubscribeOk(info) => {
+                                    info!(
+                                        "Stratum subscribed (en2_size={})",
+                                        info.extranonce2_size
+                                    );
+                                    sub_info = Some(info);
+                                }
+                                StratumEvent::SetDifficulty(d) => {
+                                    pool_diff = d;
+                                    POOL_DIFF_MILLI
+                                        .store((d * 1000.0) as u32, Ordering::Relaxed);
+                                    info!("Stratum difficulty: {}", d);
+                                }
+                                StratumEvent::Notify(job) => {
+                                    if let Some(ref sub) = sub_info {
+                                        let en2_val = en2_counter;
+                                        en2_counter = en2_counter.wrapping_add(1);
+                                        let mut en2 = [0u8; 8];
+                                        let len = sub.extranonce2_size.min(8);
+                                        let raw = en2_val.to_le_bytes();
+                                        for i in 0..len.min(4) {
+                                            en2[i] = raw[i];
+                                        }
+                                        let mut en2_hex: String<16> = String::new();
+                                        for byte in &en2[..len] {
+                                            let _ = write!(en2_hex, "{:02x}", byte);
+                                        }
+                                        let hdr = build_header(&job, &sub.extranonce1, &en2[..len]);
+                                        let work = PreparedWork {
+                                            job_id: job.job_id,
+                                            ntime_hex: job.ntime_hex,
+                                            extranonce2_hex: en2_hex,
+                                            header: hdr,
+                                            pool_diff,
+                                        };
+                                        {
+                                            let mut cw = CURRENT_WORK.lock().await;
+                                            *cw = Some(work);
+                                        }
+                                        WORK_GEN.fetch_add(1, Ordering::Release);
+                                    }
+                                }
+                                StratumEvent::ShareReply { id, accepted } => {
+                                    if accepted {
+                                        SHARES_OK.fetch_add(1, Ordering::Relaxed);
+                                        info!("Share #{} ACCEPTED!", id);
+                                    } else {
+                                        SHARES_REJ.fetch_add(1, Ordering::Relaxed);
+                                        warn!("Share #{} rejected", id);
+                                    }
+                                }
+                                StratumEvent::Unknown => {}
+                            }
+                            line_buf.clear();
+                        } else if line_buf.push(b as char).is_err() {
+                            line_buf.clear();
+                        }
+                    }
+                }
+                Err(_) => {} // 50ms read timeout so we can check SHARE_QUEUE
+            }
+        }
+
+        POOL_CONNECTED.store(false, Ordering::Relaxed);
+        warn!("Stratum disconnected; reconnecting in 3s...");
+        Timer::after(Duration::from_secs(3)).await;
+    }
+}
+
+fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
+    let mut parts = line.trim().split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return;
+    };
+    match cmd {
+        "help" | "?" => {
+            esp_println::println!("Commands:");
+            esp_println::println!("  status");
+            esp_println::println!("  set wifi <ssid> <password>");
+            esp_println::println!("  set pool <host> <port> <wallet> [worker]");
+            esp_println::println!("  save");
+            esp_println::println!("  reboot");
+        }
+        "status" => {
+            esp_println::println!(
+                "SSID='{}' pw_set={} Pool={}:{} Worker={}.{} WiFi={} Stratum={} Shares={}/{} Best={:.3}",
+                cfg.ssid,
+                !cfg.wifi_pw.is_empty(),
+                cfg.pool_host,
+                cfg.pool_port,
+                cfg.wallet,
+                cfg.worker,
+                WIFI_CONNECTED.load(Ordering::Relaxed),
+                POOL_CONNECTED.load(Ordering::Relaxed),
+                SHARES_OK.load(Ordering::Relaxed),
+                SHARES_REJ.load(Ordering::Relaxed),
+                (BEST_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0
+            );
+        }
+        "set" => match parts.next() {
+            Some("wifi") => {
+                if let (Some(ssid), Some(pw)) = (parts.next(), parts.next()) {
+                    cfg.ssid.clear();
+                    cfg.wifi_pw.clear();
+                    let _ = cfg.ssid.push_str(ssid);
+                    let _ = cfg.wifi_pw.push_str(pw);
+                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                    WIFI_RECONNECT.store(true, Ordering::Relaxed);
+                    esp_println::println!("OK: WiFi updated (saving to flash & reconnecting)");
+                } else {
+                    esp_println::println!("ERR: usage: set wifi <ssid> <password>");
+                }
+            }
+            Some("pool") => {
+                if let (Some(host), Some(port_s), Some(wallet)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    if let Ok(port) = port_s.parse::<u16>() {
+                        cfg.pool_host.clear();
+                        cfg.wallet.clear();
+                        let _ = cfg.pool_host.push_str(host);
+                        cfg.pool_port = port;
+                        let _ = cfg.wallet.push_str(wallet);
+                        if let Some(worker) = parts.next() {
+                            cfg.worker.clear();
+                            let _ = cfg.worker.push_str(worker);
+                        }
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                        WIFI_RECONNECT.store(true, Ordering::Relaxed);
+                        esp_println::println!("OK: Pool updated (saving to flash)");
+                    } else {
+                        esp_println::println!("ERR: invalid port");
+                    }
+                } else {
+                    esp_println::println!("ERR: usage: set pool <host> <port> <wallet> [worker]");
+                }
+            }
+            _ => esp_println::println!("ERR: unknown set target (wifi|pool)"),
+        },
+        "save" => {
+            CONFIG_DIRTY.store(true, Ordering::Relaxed);
+            esp_println::println!("OK: queued flash save");
+        }
+        "reboot" => {
+            esp_println::println!("Rebooting...");
+            software_reset();
+        }
+        _ => esp_println::println!("ERR: unknown command '{}' (try 'help')", cmd),
     }
 }
 
@@ -162,7 +507,7 @@ impl<'d> TouchXpt2046<'d> {
     reason = "display buffer and initialization live in main"
 )]
 #[esp_rtos::main]
-async fn main(_spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) -> ! {
     esp_println::println!("CYD-MINER-RS: early boot");
     esp_println::logger::init_logger(log::LevelFilter::Info);
 
@@ -170,24 +515,44 @@ async fn main(_spawner: Spawner) -> ! {
     let peripherals = esp_hal::init(config);
 
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 98768);
-    esp_println::println!("CYD-MINER-RS: heap ok");
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
 
     info!("cyd-miner-rs booting on ESP32-2432S028R...");
 
+    let mut flash = FlashStorage::new(peripherals.FLASH);
+    let mut cfg = load_config(&mut flash);
+    BEST_DIFF_MILLI.store(cfg.best_diff_milli, Ordering::Relaxed);
+    {
+        let mut guard = SHARED_CFG.lock().await;
+        *guard = Some(cfg.clone());
+    }
+    info!(
+        "Loaded config: ssid='{}' pw_set={} pool={}:{} worker={}",
+        cfg.ssid,
+        !cfg.wifi_pw.is_empty(),
+        cfg.pool_host,
+        cfg.pool_port,
+        cfg.worker
+    );
+
+    // UART0 RX/TX for Serial CLI (GPIO1=TX, GPIO3=RX)
+    let mut uart0 = Uart::new(peripherals.UART0, UartConfig::default().with_baudrate(115200))
+        .expect("UART0 init")
+        .with_tx(peripherals.GPIO1)
+        .with_rx(peripherals.GPIO3);
+
     // Active-low RGB LED (R=4, G=17, B=16)
     let mut led_r = Output::new(peripherals.GPIO4, Level::High, OutputConfig::default());
     let mut led_g = Output::new(peripherals.GPIO17, Level::High, OutputConfig::default());
     let mut led_b = Output::new(peripherals.GPIO16, Level::High, OutputConfig::default());
-    // Boot glow: Rust orange (R on, G off/dim)
     led_r.set_low();
 
     // Backlight GPIO 21 ON
     let _bl = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
 
-    // Display SPI2: SCLK=14, MOSI=13, MISO=12, CS=15, DC=2
+    // Display SPI2
     let spi = Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
@@ -221,9 +586,7 @@ async fn main(_spawner: Spawner) -> ! {
         miso: Input::new(peripherals.GPIO39, InputConfig::default()),
         irq: Input::new(peripherals.GPIO36, InputConfig::default().with_pull(Pull::Up)),
     };
-    let _boot_btn = Input::new(peripherals.GPIO0, InputConfig::default().with_pull(Pull::Up));
 
-    // Pure-Rust HW SHA peripheral
     let mut sha = Sha::new(peripherals.SHA);
     let genesis_ok = verify_genesis(&mut sha);
     if genesis_ok {
@@ -232,21 +595,52 @@ async fn main(_spawner: Spawner) -> ! {
         led_b.set_high();
     }
 
-    let hdr = genesis_header();
+    // Initialize WiFi + embassy-net
+    let wifi_ctrl = WifiController::new(peripherals.WIFI, Default::default())
+        .expect("WiFi controller init");
+    let wifi_iface = Interface::station();
+    let rng = Rng::new();
+    let seed = (rng.random() as u64) << 32 | (rng.random() as u64);
+    let net_res = NET_RESOURCES.init(StackResources::new());
+    let (stack, runner) = embassy_net::new(wifi_iface, NetConfig::dhcpv4(Default::default()), net_res, seed);
 
-    // Launch Core 1 pure-Rust SW miner
+    spawner.spawn(net_runner_task(runner).expect("spawn net"));
+    spawner.spawn(wifi_task(wifi_ctrl).expect("spawn wifi"));
+    spawner.spawn(stratum_task(stack).expect("spawn stratum"));
+
+    let default_hdr = genesis_header();
+
+    // Core 1 pure-Rust SW miner
     let mut cpu_ctrl = CpuControl::new(peripherals.CPU_CTRL);
     let _app_core = cpu_ctrl
         .start_app_core(
             unsafe { &mut *core::ptr::addr_of_mut!(APP_CORE_STACK) },
             move || {
-                CORE1_RUNNING.store(true, Ordering::Relaxed);
-                let prep = PreparedHeader::from_header(&hdr);
+                let mut local_gen = 0u32;
+                let mut active_work: Option<PreparedWork> = None;
+                let mut prep = PreparedHeader::from_header(&default_hdr);
                 let mut nonce = 0u32;
                 const CHUNK: u32 = 4096;
+
                 loop {
-                    if let Some((_n, hash)) = mine_chunk_sw(&prep, nonce, CHUNK) {
-                        update_best_diff(&hash);
+                    let g = WORK_GEN.load(Ordering::Acquire);
+                    if g != local_gen {
+                        if let Ok(guard) = CURRENT_WORK.try_lock() {
+                            if let Some(ref w) = *guard {
+                                prep = PreparedHeader::from_header(&w.header);
+                                active_work = Some(w.clone());
+                                local_gen = g;
+                                nonce = 0;
+                            }
+                        }
+                    }
+
+                    if let Some((hit_nonce, hash)) = mine_chunk_sw(&prep, nonce, CHUNK) {
+                        if let Some(ref w) = active_work {
+                            maybe_queue_share(w, hit_nonce, &hash);
+                        } else {
+                            update_best_diff(&hash);
+                        }
                     }
                     SW_HASHES.fetch_add(CHUNK, Ordering::Relaxed);
                     nonce = nonce.wrapping_add(CHUNK);
@@ -257,25 +651,89 @@ async fn main(_spawner: Spawner) -> ! {
 
     let mut snap = UiSnapshot::default();
     snap.genesis_ok = genesis_ok;
+    snap.worker = cfg.worker.clone();
+    snap.pool_host.clear();
+    let _ = snap.pool_host.push_str(&cfg.pool_host);
+    snap.pool_port = cfg.pool_port;
     let _ = draw_full(&mut display, &snap);
 
+    let mut hw_gen = 0u32;
+    let mut hw_work: Option<PreparedWork> = None;
+    let mut hw_hdr = default_hdr;
     let mut hw_nonce = 0x8000_0000u32;
     let mut last_tick = Instant::now();
     let mut last_sw = 0u32;
     let mut last_hw = 0u32;
     let start_time = Instant::now();
     let mut last_touch = Instant::now();
+    let mut cli_buf: String<192> = String::new();
+    let mut uart_byte = [0u8; 1];
+
+    esp_println::println!("CYD-RS CLI ready (type 'help')");
 
     loop {
-        // Mine one HW SHA chunk on Core 0, then yield to Embassy / UI / touch
+        // Check for new Stratum job
+        let g = WORK_GEN.load(Ordering::Acquire);
+        if g != hw_gen {
+            if let Ok(guard) = CURRENT_WORK.try_lock() {
+                if let Some(ref w) = *guard {
+                    hw_hdr = w.header;
+                    hw_work = Some(w.clone());
+                    hw_gen = g;
+                    hw_nonce = 0x8000_0000u32;
+                }
+            }
+        }
+
+        // Mine one HW SHA chunk on Core 0
         const HW_CHUNK: u32 = 16384;
-        if let Some((_n, hash)) = mine_chunk_hw(&mut sha, &hdr, hw_nonce, HW_CHUNK) {
-            update_best_diff(&hash);
+        if let Some((hit_nonce, hash)) = mine_chunk_hw(&mut sha, &hw_hdr, hw_nonce, HW_CHUNK) {
+            if let Some(ref w) = hw_work {
+                maybe_queue_share(w, hit_nonce, &hash);
+            } else {
+                update_best_diff(&hash);
+            }
         }
         hw_nonce = hw_nonce.wrapping_add(HW_CHUNK);
-        let cur_hw = HW_HASHES.fetch_add(HW_CHUNK, Ordering::Relaxed).wrapping_add(HW_CHUNK);
+        let cur_hw = HW_HASHES
+            .fetch_add(HW_CHUNK, Ordering::Relaxed)
+            .wrapping_add(HW_CHUNK);
 
-        // Poll touch with 250ms debounce
+        // Drain any pending UART0 CLI bytes without blocking
+        while uart0.read_ready() {
+            if let Ok(1) = uart0.read(&mut uart_byte) {
+                let b = uart_byte[0];
+                if b == b'\r' || b == b'\n' {
+                    if !cli_buf.is_empty() {
+                        handle_cli_line(&cli_buf, &mut cfg);
+                        cli_buf.clear();
+                    }
+                } else if b >= 0x20 && b < 0x7F {
+                    let _ = cli_buf.push(b as char);
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Persist config to flash if updated via CLI
+        if CONFIG_DIRTY.swap(false, Ordering::AcqRel) {
+            {
+                let mut guard = SHARED_CFG.lock().await;
+                *guard = Some(cfg.clone());
+            }
+            if save_config(&mut flash, &cfg).is_ok() {
+                info!("Saved config to flash (0x{:06X})", cyd_miner_rs::config::CONFIG_FLASH_OFFSET);
+            } else {
+                warn!("Failed to save config to flash!");
+            }
+            snap.worker = cfg.worker.clone();
+            snap.pool_host.clear();
+            let _ = snap.pool_host.push_str(&cfg.pool_host);
+            snap.pool_port = cfg.pool_port;
+        }
+
+        // Touch tab switching
         if last_touch.elapsed() >= Duration::from_millis(250) {
             if let Some((tx, ty)) = touch.poll() {
                 last_touch = Instant::now();
@@ -295,7 +753,7 @@ async fn main(_spawner: Spawner) -> ! {
             }
         }
 
-        // Every 1 second update stats + UI
+        // 1-second UI & telemetry tick
         let elapsed_ms = last_tick.elapsed().as_millis();
         if elapsed_ms >= 1000 {
             let cur_sw = SW_HASHES.load(Ordering::Relaxed);
@@ -310,13 +768,24 @@ async fn main(_spawner: Spawner) -> ! {
             snap.sw_khs = (d_sw as f32) / 1000.0 / dt;
             snap.total_khs = snap.hw_khs + snap.sw_khs;
             snap.uptime_secs = start_time.elapsed().as_secs() as u32;
+            snap.wifi_connected = WIFI_CONNECTED.load(Ordering::Relaxed);
+            snap.pool_connected = POOL_CONNECTED.load(Ordering::Relaxed);
+            snap.shares_ok = SHARES_OK.load(Ordering::Relaxed);
+            snap.shares_rej = SHARES_REJ.load(Ordering::Relaxed);
+            snap.pool_diff = (POOL_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.best_diff = (BEST_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.history_khs.rotate_left(1);
             snap.history_khs[23] = snap.total_khs as u16;
 
             info!(
-                "Pure-Rust Rate: {:.1} KH/s (HW {:.1} + SW {:.1}) | best_diff={:.2}",
-                snap.total_khs, snap.hw_khs, snap.sw_khs, snap.best_diff
+                "Rate: {:.1} KH/s (HW {:.1} + SW {:.1}) | WiFi={} Pool={} | Shares={}/{}",
+                snap.total_khs,
+                snap.hw_khs,
+                snap.sw_khs,
+                snap.wifi_connected,
+                snap.pool_connected,
+                snap.shares_ok,
+                snap.shares_rej
             );
 
             let _ = draw_update(&mut display, &snap);

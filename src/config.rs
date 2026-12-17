@@ -1,0 +1,104 @@
+//! Persistent flash configuration for `cyd-miner-rs`.
+//!
+//! Stores a CRC32-verified JSON blob in a dedicated flash sector at `0x3F0000`
+//! (near the end of the 4 MB flash), avoiding SPIFFS overhead.
+
+use esp_storage::FlashStorage;
+use heapless::String;
+use serde::{Deserialize, Serialize};
+
+pub const CONFIG_FLASH_OFFSET: u32 = 0x3F_0000;
+const MAGIC: [u8; 4] = *b"CYDR";
+const SCHEMA_VERSION: u16 = 1;
+const SECTOR_SIZE: usize = 512;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MinerConfig {
+    pub ssid: String<32>,
+    pub wifi_pw: String<64>,
+    pub pool_host: String<64>,
+    pub pool_port: u16,
+    pub wallet: String<96>,
+    pub worker: String<24>,
+    pub pool_pw: String<32>,
+    pub best_diff_milli: u32,
+}
+
+impl Default for MinerConfig {
+    fn default() -> Self {
+        let mut ssid = String::new();
+        let _ = ssid.push_str("bedrock");
+        let mut pool_host = String::new();
+        let _ = pool_host.push_str("bch.nexuspool.io");
+        let mut wallet = String::new();
+        let _ = wallet.push_str("qp97c55nspk0jgd6swf5h06lrygshflsvg6seeay6m");
+        let mut worker = String::new();
+        let _ = worker.push_str("nm2");
+        let mut pool_pw = String::new();
+        let _ = pool_pw.push_str("x");
+
+        Self {
+            ssid,
+            wifi_pw: String::new(),
+            pool_host,
+            pool_port: 3351,
+            wallet,
+            worker,
+            pool_pw,
+            best_diff_milli: 0,
+        }
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+pub fn load_config(flash: &mut FlashStorage<'_>) -> MinerConfig {
+    let mut buf = [0u8; SECTOR_SIZE];
+    if flash.read(CONFIG_FLASH_OFFSET, &mut buf).is_err() {
+        return MinerConfig::default();
+    }
+    if buf[0..4] != MAGIC {
+        return MinerConfig::default();
+    }
+    let ver = u16::from_le_bytes([buf[4], buf[5]]);
+    let len = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+    if ver != SCHEMA_VERSION || len == 0 || 8 + len + 4 > SECTOR_SIZE {
+        return MinerConfig::default();
+    }
+    let payload = &buf[8..8 + len];
+    let stored_crc = u32::from_le_bytes([
+        buf[8 + len],
+        buf[9 + len],
+        buf[10 + len],
+        buf[11 + len],
+    ]);
+    if crc32(payload) != stored_crc {
+        return MinerConfig::default();
+    }
+    serde_json_core::from_slice::<MinerConfig>(payload)
+        .map(|(cfg, _)| cfg)
+        .unwrap_or_default()
+}
+
+pub fn save_config(flash: &mut FlashStorage<'_>, cfg: &MinerConfig) -> Result<(), ()> {
+    let mut buf = [0xFFu8; SECTOR_SIZE];
+    buf[0..4].copy_from_slice(&MAGIC);
+    buf[4..6].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
+
+    let len = serde_json_core::to_slice(cfg, &mut buf[8..SECTOR_SIZE - 4]).map_err(|_| ())?;
+    buf[6..8].copy_from_slice(&(len as u16).to_le_bytes());
+    let sum = crc32(&buf[8..8 + len]);
+    buf[8 + len..12 + len].copy_from_slice(&sum.to_le_bytes());
+
+    flash.write(CONFIG_FLASH_OFFSET, &buf).map_err(|_| ())
+}
