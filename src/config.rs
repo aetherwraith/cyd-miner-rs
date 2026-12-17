@@ -12,6 +12,10 @@ const MAGIC: [u8; 4] = *b"CYDR";
 const SCHEMA_VERSION: u16 = 1;
 const SECTOR_SIZE: usize = 512;
 
+fn default_brightness() -> u8 {
+    25
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MinerConfig {
     pub ssid: String<32>,
@@ -22,6 +26,8 @@ pub struct MinerConfig {
     pub worker: String<24>,
     pub pool_pw: String<32>,
     pub best_diff_milli: u32,
+    #[serde(default = "default_brightness")]
+    pub brightness: u8,
 }
 
 impl Default for MinerConfig {
@@ -46,6 +52,7 @@ impl Default for MinerConfig {
             worker,
             pool_pw,
             best_diff_milli: 0,
+            brightness: 25,
         }
     }
 }

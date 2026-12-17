@@ -28,9 +28,13 @@ use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_io_async::Write as AsyncWrite;
 use esp_backtrace as _;
+use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
-use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::gpio::{DriveMode, Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::ledc::channel::{self, ChannelIFace};
+use esp_hal::ledc::timer::{self, TimerIFace};
+use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
 use esp_hal::rng::Rng;
 use esp_hal::sha::Sha;
 use esp_hal::spi::Mode;
@@ -106,6 +110,8 @@ static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
 static WIFI_RECONNECT: AtomicBool = AtomicBool::new(false);
 static FLASH_PAUSE: AtomicBool = AtomicBool::new(false);
 static CORE1_PAUSED: AtomicBool = AtomicBool::new(false);
+static BRIGHTNESS_PCT: AtomicU32 = AtomicU32::new(25);
+static BRIGHTNESS_DIRTY: AtomicBool = AtomicBool::new(false);
 
 #[esp_hal::ram]
 fn park_core1_in_iram() {
@@ -449,6 +455,7 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
             esp_println::println!("  status");
             esp_println::println!("  set wifi <ssid> <password>");
             esp_println::println!("  set pool <host> <port> <wallet> [worker]");
+            esp_println::println!("  set brightness <0-100>");
             esp_println::println!("  save");
             esp_println::println!("  reboot");
         }
@@ -506,7 +513,23 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
                     esp_println::println!("ERR: usage: set pool <host> <port> <wallet> [worker]");
                 }
             }
-            _ => esp_println::println!("ERR: unknown set target (wifi|pool)"),
+            Some("brightness") => {
+                if let Some(pct_s) = parts.next() {
+                    if let Ok(pct) = pct_s.parse::<u8>() {
+                        let clamped = pct.min(100);
+                        cfg.brightness = clamped;
+                        BRIGHTNESS_PCT.store(clamped as u32, Ordering::Relaxed);
+                        BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                        esp_println::println!("OK: Brightness set to {}%", clamped);
+                    } else {
+                        esp_println::println!("ERR: usage: set brightness <0-100>");
+                    }
+                } else {
+                    esp_println::println!("ERR: usage: set brightness <0-100>");
+                }
+            }
+            _ => esp_println::println!("ERR: unknown set target (wifi|pool|brightness)"),
         },
         "save" => {
             CONFIG_DIRTY.store(true, Ordering::Relaxed);
@@ -542,6 +565,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut flash = unsafe { FlashStorage::new(peripherals.FLASH).multicore_ignore() };
     let mut cfg = load_config(&mut flash);
     BEST_DIFF_MILLI.store(cfg.best_diff_milli, Ordering::Relaxed);
+    BRIGHTNESS_PCT.store(cfg.brightness.min(100) as u32, Ordering::Relaxed);
     {
         let mut guard = SHARED_CFG.lock().await;
         *guard = Some(cfg.clone());
@@ -567,8 +591,25 @@ async fn main(spawner: Spawner) -> ! {
     let mut led_b = Output::new(peripherals.GPIO16, Level::High, OutputConfig::default());
     led_r.set_low();
 
-    // Backlight GPIO 21 ON
-    let _bl = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
+    // Backlight GPIO 21 via LEDC PWM (default 25% so dark-mode isn't blinding)
+    let mut ledc = Ledc::new(peripherals.LEDC);
+    ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
+    let mut bl_timer = ledc.timer::<LowSpeed>(timer::Number::Timer0);
+    bl_timer
+        .configure(timer::config::Config {
+            duty: timer::config::Duty::Duty8Bit,
+            clock_source: timer::LSClockSource::APBClk,
+            frequency: Rate::from_khz(5),
+        })
+        .expect("BL timer");
+    let mut bl_ch = ledc.channel(channel::Number::Channel0, peripherals.GPIO21);
+    bl_ch
+        .configure(channel::config::Config {
+            timer: &bl_timer,
+            duty_pct: cfg.brightness.min(100),
+            drive_mode: DriveMode::PushPull,
+        })
+        .expect("BL channel");
 
     // Display SPI2
     let spi = Spi::new(
@@ -592,10 +633,16 @@ async fn main(spawner: Spawner) -> ! {
     let mut display = Builder::new(ILI9341Rgb565, di)
         .orientation(Orientation::new().rotate(Rotation::Deg90))
         .color_order(ColorOrder::Bgr)
-        .invert_colors(ColorInversion::Inverted)
+        .invert_colors(ColorInversion::Normal)
         .display_size(240, 320)
         .init(&mut delay)
         .expect("ILI9341 init");
+
+    // Onboard LDR on GPIO34 (ADC1) for automatic ambient-light backlight
+    let mut adc1_cfg = AdcConfig::new();
+    let mut ldr_pin = adc1_cfg.enable_pin(peripherals.GPIO34, Attenuation::_11dB);
+    let mut adc1 = Adc::new(peripherals.ADC1, adc1_cfg).expect("ADC1 init");
+    let mut ldr_smooth: u32 = 1500;
 
     let mut touch = TouchXpt2046 {
         clk: Output::new(peripherals.GPIO25, Level::Low, OutputConfig::default()),
@@ -762,7 +809,13 @@ async fn main(spawner: Spawner) -> ! {
             snap.pool_port = cfg.pool_port;
         }
 
-        // Touch tab switching
+        // Apply backlight duty changes
+        if BRIGHTNESS_DIRTY.swap(false, Ordering::AcqRel) {
+            let pct = BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8;
+            let _ = bl_ch.set_duty(pct);
+        }
+
+        // Touch: bottom bar switches tabs
         if last_touch.elapsed() >= Duration::from_millis(250) {
             if let Some((tx, ty)) = touch.poll() {
                 last_touch = Instant::now();
@@ -826,6 +879,18 @@ async fn main(spawner: Spawner) -> ! {
 
             if last_disp.elapsed().as_millis() >= 2000 {
                 last_disp = Instant::now();
+                for _ in 0..2000 {
+                    if let Ok(raw) = adc1.read_oneshot(&mut ldr_pin) {
+                        ldr_smooth = (ldr_smooth * 3 + raw as u32) / 4;
+                        let bl_pct = if ldr_smooth >= 2500 {
+                            8
+                        } else {
+                            (75 - ((ldr_smooth * 67) / 2500)) as u8
+                        };
+                        let _ = bl_ch.set_duty(bl_pct);
+                        break;
+                    }
+                }
                 let _ = draw_update(&mut display, &snap);
             }
         }
