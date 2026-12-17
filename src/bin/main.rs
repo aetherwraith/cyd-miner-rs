@@ -98,6 +98,7 @@ static BEST_DIFF_MILLI: AtomicU32 = AtomicU32::new(0);
 static SHARES_OK: AtomicU32 = AtomicU32::new(0);
 static SHARES_REJ: AtomicU32 = AtomicU32::new(0);
 static POOL_DIFF_MILLI: AtomicU32 = AtomicU32::new(1000);
+static JOBS_RECV: AtomicU32 = AtomicU32::new(0);
 static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
 static POOL_CONNECTED: AtomicBool = AtomicBool::new(false);
 static WORK_GEN: AtomicU32 = AtomicU32::new(0);
@@ -400,6 +401,7 @@ async fn stratum_task(stack: Stack<'static>) {
                                             let mut cw = CURRENT_WORK.lock().await;
                                             *cw = Some(work);
                                         }
+                                        JOBS_RECV.fetch_add(1, Ordering::Relaxed);
                                         WORK_GEN.fetch_add(1, Ordering::Release);
                                     }
                                 }
@@ -682,6 +684,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut sw_prep = PreparedHeader::from_header(&default_hdr);
     let mut sw_nonce = 0u32;
     let mut last_tick = Instant::now();
+    let mut last_disp = Instant::now();
     let mut last_sw = 0u32;
     let mut last_hw = 0u32;
     let start_time = Instant::now();
@@ -800,6 +803,13 @@ async fn main(spawner: Spawner) -> ! {
             snap.shares_rej = SHARES_REJ.load(Ordering::Relaxed);
             snap.pool_diff = (POOL_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.best_diff = (BEST_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
+            snap.jobs_recv = JOBS_RECV.load(Ordering::Relaxed);
+            snap.ip_str.clear();
+            if let Some(v4) = stack.config_v4() {
+                let _ = write!(snap.ip_str, "{}", v4.address.address());
+            } else {
+                let _ = snap.ip_str.push_str("--");
+            }
             snap.history_khs.rotate_left(1);
             snap.history_khs[23] = snap.total_khs as u16;
 
@@ -814,7 +824,10 @@ async fn main(spawner: Spawner) -> ! {
                 snap.shares_rej
             );
 
-            let _ = draw_update(&mut display, &snap);
+            if last_disp.elapsed().as_millis() >= 2000 {
+                last_disp = Instant::now();
+                let _ = draw_update(&mut display, &snap);
+            }
         }
 
         embassy_futures::yield_now().await;

@@ -15,16 +15,16 @@ use embedded_graphics::{
 };
 use heapless::String;
 
-// --- Oxidized Telemetry Palette ---
-pub const BG: Rgb565 = Rgb565::new(1, 3, 5); // #080C14 deep slate
-pub const CARD_BG: Rgb565 = Rgb565::new(2, 5, 8); // #101724
-pub const CARD_BORDER: Rgb565 = Rgb565::new(4, 10, 14); // #202938
+// --- True-Black Dark Mode Palette ---
+pub const BG: Rgb565 = Rgb565::BLACK; // #000000 true black
+pub const CARD_BG: Rgb565 = Rgb565::new(1, 2, 3); // #080818 ultra-dark surface
+pub const CARD_BORDER: Rgb565 = Rgb565::new(3, 7, 11); // #181C2C subtle border
 pub const RUST_ORANGE: Rgb565 = Rgb565::new(30, 19, 0); // #F74C00
 pub const CYAN: Rgb565 = Rgb565::new(7, 47, 31); // #38BDF8
 pub const EMERALD: Rgb565 = Rgb565::new(2, 46, 16); // #10B981
 pub const AMBER: Rgb565 = Rgb565::new(30, 39, 1); // #F59E0B
-pub const TEXT_PRIMARY: Rgb565 = Rgb565::new(30, 61, 31); // #F1F5F9
-pub const TEXT_MUTED: Rgb565 = Rgb565::new(14, 30, 19); // #707898
+pub const TEXT_PRIMARY: Rgb565 = Rgb565::new(28, 57, 29); // #E2E8F0
+pub const TEXT_MUTED: Rgb565 = Rgb565::new(11, 24, 15); // #586078
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ScreenTab {
@@ -47,6 +47,8 @@ pub struct UiSnapshot {
     pub shares_rej: u32,
     pub best_diff: f64,
     pub pool_diff: f64,
+    pub jobs_recv: u32,
+    pub ip_str: String<16>,
     pub uptime_secs: u32,
     pub genesis_ok: bool,
     pub history_khs: [u16; 24],
@@ -59,6 +61,8 @@ impl Default for UiSnapshot {
         let _ = worker.push_str("cyd-rs");
         let mut pool_host = String::new();
         let _ = pool_host.push_str("offline (bench mode)");
+        let mut ip_str = String::new();
+        let _ = ip_str.push_str("--");
         Self {
             worker,
             pool_host,
@@ -72,6 +76,8 @@ impl Default for UiSnapshot {
             shares_rej: 0,
             best_diff: 0.0,
             pool_diff: 0.0,
+            jobs_recv: 0,
+            ip_str,
             uptime_secs: 0,
             genesis_ok: false,
             history_khs: [0; 24],
@@ -177,7 +183,7 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
                     .draw(disp)?;
             }
 
-            // Card 1 & 2 dynamic values (Shares + Best Diff)
+            // Card 1, 2, 3 dynamic values (Shares, Best Diff, Jobs / IP)
             let lbl_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
             let val_style = MonoTextStyle::new(&FONT_9X15_BOLD, TEXT_PRIMARY);
 
@@ -201,6 +207,14 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
                 let _ = write!(bd, "{:.2}", snap.best_diff);
             }
             Text::new(bd.as_str(), Point::new(119, 164), val_style).draw(disp)?;
+
+            Rectangle::new(Point::new(222, 150), Size::new(88, 38))
+                .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+                .draw(disp)?;
+            let mut jb: String<14> = String::new();
+            let _ = write!(jb, "#{}", snap.jobs_recv);
+            Text::new(jb.as_str(), Point::new(224, 164), val_style).draw(disp)?;
+            Text::new(snap.ip_str.as_str(), Point::new(224, 184), lbl_style).draw(disp)?;
         }
         ScreenTab::Bench => draw_bench(disp, snap)?,
         ScreenTab::Info => {}
@@ -339,10 +353,12 @@ fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     let gen_col = if snap.genesis_ok { EMERALD } else { AMBER };
     Text::new(gen_txt, Point::new(119, 184), MonoTextStyle::new(&FONT_6X10, gen_col)).draw(disp)?;
 
-    // Card 3: Core / Mode
-    Text::new("ENGINE", Point::new(224, 140), lbl_style).draw(disp)?;
-    Text::new("no_std", Point::new(224, 164), val_style).draw(disp)?;
-    Text::new("esp-hal 1.2", Point::new(224, 184), lbl_style).draw(disp)?;
+    // Card 3: Stratum Jobs / IP
+    Text::new("JOBS / IP", Point::new(224, 140), lbl_style).draw(disp)?;
+    let mut jb: String<14> = String::new();
+    let _ = write!(jb, "#{}", snap.jobs_recv);
+    Text::new(jb.as_str(), Point::new(224, 164), val_style).draw(disp)?;
+    Text::new(snap.ip_str.as_str(), Point::new(224, 184), lbl_style).draw(disp)?;
 
     Ok(())
 }
