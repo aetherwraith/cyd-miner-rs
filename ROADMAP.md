@@ -1,0 +1,51 @@
+# cyd-miner-rs Roadmap
+
+A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ESP32-2432S028R`) up to feature parity with **`NerdMiner-Modded`**, while keeping the `~0.94 MH/s` sustained (`1.05 MH/s` peak) dual-core architecture and `no_std` memory safety.
+
+---
+
+## ✅ Completed (`v0.1.0`)
+
+- **`no_std` Dual-Core Architecture:** `esp-hal 1.3.0` + `embassy` + `esp-radio 1.0.0-rc.0` + `embassy-net 0.9.1`.
+- **High-Speed Mining Engine (`core::arch::global_asm!`):**
+  - Core 1 dedicated to `cyd_hw_mine_v2` (`247`-cycle pipelined HW SHA, `~900–915 KH/s` live / `1.02 MH/s` pre-WiFi).
+  - Core 0 running `nerd_sha256d_prefilter` (`~26–28 KH/s`) alongside WiFi, Stratum V1, CLI, and Display.
+  - Boot-time Bitcoin Genesis Block self-test (`full`, `sw`, `hw`) and full `sha256d` verification on every candidate.
+- **CYD Hardware & True-Black UI:**
+  - `ILI9341` `320x240` landscape UI (`ColorInversion::Normal`, true `#000000` black background) with 2s differential updates and 24-bar hashrate sparkline.
+  - `XPT2046` touch tab switching (`[DASH]`, `[BENCH]`, `[INFO]`).
+  - `GPIO34` (`ADC1`) onboard LDR auto-backlight (`LEDC` PWM `8%–75%`).
+- **Config, CLI & Stratum V1:**
+  - CRC32-verified JSON config in flash (`0x3F0000`) with safe Core 1 IRAM parking during writes.
+  - Non-blocking `115200` baud USB Serial CLI (`help`, `status`, `set wifi`, `set pool`, `set brightness`, `save`, `reboot`).
+  - Zero-alloc Stratum V1 client (`subscribe`, `authorize`, `set_difficulty`, `notify`, `submit`).
+
+---
+
+## 🗺️ Upcoming Milestones
+
+### `v0.2.0` — Core Mining Resilience, Time & Hardware Polish
+- [ ] **Backup Pool Failover & Watchdog:** Primary -> backup pool fallback on disconnect/inactivity, plus Stratum share round-trip latency (`ping_ms`).
+- [ ] **All-Time Best Difficulty Persistence:** Track `session_best` vs `all_time_best` (persisted to flash on new records).
+- [ ] **NTP Clock & Timezone:** Lightweight UDP SNTP sync + POSIX/UTC offset for header clock and night-dimming windows.
+- [ ] **Screen Timeout & Touch-to-Wake:** Configurable idle timeout turning backlight PWM to `0%` (and skipping SPI draws while off), waking cleanly on touch or `BOOT` button (`GPIO0`).
+- [ ] **RGB LED Modes & Share Flash:** `GPIO4`/`17`/`16` status modes (breathing/solid/off) and brief emerald/gold flash on accepted shares.
+
+### `v0.3.0` — Async Web Server, REST API & Fleet Interop
+- [ ] **Embedded HTTP Server (`picoserve` / `edge-http`):** `no_std` async server on port `80` over `embassy-net`.
+- [ ] **NerdMiner-Compatible Endpoints:**
+  - `GET /probe` (lightweight identity/version/hashrate/boardModel JSON for fleet scanners & Wotcha)
+  - `GET /api/status` (full telemetry JSON)
+  - `GET` / `POST /api/config` (live settings update without reboot)
+  - `POST /api/identify` (10s RGB strobe + screen locator banner)
+- [ ] **Gzipped Web Dashboard (`/`):** Live SSE or polling monitor + settings form, matching the `cyd-miner-rs` dark theme.
+
+### `v0.4.0` — Discovery, Live Chain Data & MQTT
+- [ ] **Zero-Touch mDNS:** Advertise `<hostname>.local` and `_nerdminer._tcp` on LAN.
+- [ ] **Live Mempool & Price Feeds (`embedded-tls`):** Periodic HTTPS fetch for block height, recommended fees, network difficulty, and fiat price (with `Core 1` HW SHA completely unaffected because `Core 0` handles TLS in SW!).
+- [ ] **Two-Way MQTT & LAN Celebration:** `rust-mqtt` Home Assistant auto-discovery + `<topic>/cmd` control (`identify`, `screen`, `reboot`), plus UDP `33339` LAN share celebration pulses.
+
+### `v0.5.0` — Dual-Partition OTA & Captive Portal
+- [ ] **Dual-OTA Partition Layout:** `ota_0` / `ota_1` / `otadata` via `esp-bootloader-esp-idf` with boot validation & automatic rollback.
+- [ ] **`POST /update` Rolling OTA:** Compatible with `NerdMiner-Modded/tools/flash_provision_fleet.py --ota --rolling` for 1-by-1 fleet upgrades.
+- [ ] **AP Captive Portal Fallback:** Spin up a soft-AP (`cyd-miner-setup`) with DNS redirect + WiFi setup page when no WiFi credentials are saved.
