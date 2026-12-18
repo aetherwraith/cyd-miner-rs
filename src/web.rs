@@ -340,11 +340,13 @@ fn write_json_str(out: &mut String<768>, s: &str) {
     let _ = out.push('"');
 }
 
-fn set_str<const N: usize>(dst: &mut String<N>, val: &str) {
-    if val.len() <= dst.capacity() {
-        dst.clear();
-        let _ = dst.push_str(val);
+fn set_str<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
+    if dst.as_str() == val || val.len() > dst.capacity() {
+        return false;
     }
+    dst.clear();
+    let _ = dst.push_str(val);
+    true
 }
 
 pub fn format_probe_json(t: &WebTelemetry, out: &mut String<768>) {
@@ -435,35 +437,41 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut String<768>) {
     let _ = out.push('}');
 }
 
-pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<bool, ()> {
+pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bool), ()> {
     let (patch, _) = serde_json_core::from_str::<ConfigPatch>(json).map_err(|_| ())?;
-    let mut net_changed = false;
+    let mut wifi_changed = false;
+    let mut pool_changed = false;
 
     if let Some(v) = patch.ssid {
-        set_str(&mut cfg.ssid, v);
-        net_changed = true;
+        if set_str(&mut cfg.ssid, v) {
+            wifi_changed = true;
+        }
     }
     if let Some(v) = patch.wifi_pw {
-        if !v.is_empty() && v != "********" {
-            set_str(&mut cfg.wifi_pw, v);
-            net_changed = true;
+        if !v.is_empty() && v != "********" && set_str(&mut cfg.wifi_pw, v) {
+            wifi_changed = true;
         }
     }
     if let Some(v) = patch.pool_host {
-        set_str(&mut cfg.pool_host, v);
-        net_changed = true;
+        if set_str(&mut cfg.pool_host, v) {
+            pool_changed = true;
+        }
     }
     if let Some(v) = patch.pool_port {
-        cfg.pool_port = v;
-        net_changed = true;
+        if cfg.pool_port != v {
+            cfg.pool_port = v;
+            pool_changed = true;
+        }
     }
     if let Some(v) = patch.wallet {
-        set_str(&mut cfg.wallet, v);
-        net_changed = true;
+        if set_str(&mut cfg.wallet, v) {
+            pool_changed = true;
+        }
     }
     if let Some(v) = patch.worker {
-        set_str(&mut cfg.worker, v);
-        net_changed = true;
+        if set_str(&mut cfg.worker, v) {
+            pool_changed = true;
+        }
     }
     if let Some(v) = patch.backup_pool_host {
         set_str(&mut cfg.backup_pool_host, v);
@@ -499,7 +507,7 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<bool, ()>
         cfg.auto_brightness = v;
     }
 
-    Ok(net_changed)
+    Ok((wifi_changed, pool_changed))
 }
 
 async fn write_http_response(
@@ -547,9 +555,12 @@ where
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         sock.set_timeout(Some(Duration::from_secs(5)));
 
-        if sock.accept(80).await.is_err() {
-            Timer::after(Duration::from_millis(50)).await;
-            continue;
+        match embassy_time::with_timeout(Duration::from_secs(30), sock.accept(80)).await {
+            Ok(Ok(())) => {}
+            _ => {
+                Timer::after(Duration::from_millis(50)).await;
+                continue;
+            }
         }
 
         let mut total = 0usize;

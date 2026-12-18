@@ -126,6 +126,7 @@ static POOL_CONNECTED: AtomicBool = AtomicBool::new(false);
 static WORK_GEN: AtomicU32 = AtomicU32::new(0);
 static CONFIG_DIRTY: AtomicBool = AtomicBool::new(false);
 static WIFI_RECONNECT: AtomicBool = AtomicBool::new(false);
+static POOL_RECONNECT: AtomicBool = AtomicBool::new(false);
 static FLASH_PAUSE: AtomicBool = AtomicBool::new(false);
 static CORE1_PAUSED: AtomicBool = AtomicBool::new(false);
 static BRIGHTNESS_PCT: AtomicU32 = AtomicU32::new(25);
@@ -570,6 +571,7 @@ async fn stratum_task(stack: Stack<'static>) {
         }
         stack.wait_config_up().await;
 
+        POOL_RECONNECT.store(false, Ordering::Relaxed);
         let cfg = {
             let guard = SHARED_CFG.lock().await;
             guard.as_ref().unwrap().clone()
@@ -652,7 +654,10 @@ async fn stratum_task(stack: Stack<'static>) {
         POOL_CONNECTED.store(true, Ordering::Relaxed);
 
         loop {
-            if !WIFI_CONNECTED.load(Ordering::Relaxed) || WIFI_RECONNECT.load(Ordering::Relaxed) {
+            if !WIFI_CONNECTED.load(Ordering::Relaxed)
+                || WIFI_RECONNECT.load(Ordering::Relaxed)
+                || POOL_RECONNECT.load(Ordering::Relaxed)
+            {
                 break;
             }
 
@@ -1250,12 +1255,18 @@ async fn main(spawner: Spawner) -> ! {
         if let Ok(mut pguard) = PENDING_WEB_PATCH.try_lock() {
             if let Some(patch_json) = pguard.take() {
                 match apply_config_patch(&mut cfg, &patch_json) {
-                    Ok(net_changed) => {
+                    Ok((wifi_changed, pool_changed)) => {
                         CONFIG_DIRTY.store(true, Ordering::Relaxed);
-                        if net_changed {
+                        if wifi_changed {
                             WIFI_RECONNECT.store(true, Ordering::Relaxed);
                         }
-                        info!("Applied web config patch (net_changed={})", net_changed);
+                        if pool_changed {
+                            POOL_RECONNECT.store(true, Ordering::Relaxed);
+                        }
+                        info!(
+                            "Applied web config patch (wifi={}, pool={})",
+                            wifi_changed, pool_changed
+                        );
                     }
                     Err(_) => warn!("Invalid web config JSON"),
                 }
