@@ -59,7 +59,12 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 - [ ] **Captive-Portal UDP DNS Redirect (`dns.rs`):** Lightweight UDP port `53` wildcard DNS responder during `cyd-miner-setup` AP mode so phones/laptops auto-open `http://192.168.4.1/`, plus `GET /api/wifi/scan` SSID list on the setup page.
 - [ ] **OTA `100 Continue` & Web Control Endpoints (`web.rs`):** Reply `HTTP/1.1 100 Continue` when `Expect: 100-continue` is present on `POST /update`, and add `POST /api/reboot` + `POST /api/reset` (clear saved config / all-time best).
 
-### `v0.7.0` — Display ergonomics, Timezone DST & Live Monitor
-- [ ] **180° Screen Rotation & Colour-Inversion Toggle (`ui.rs`, `config.rs`):** Persist CYD orientation (`landscape` / `landscape_flipped`) and panel inversion (`Normal` / `Inverted` for `2432S028R` USB-left vs USB-right variants) with matching `XPT2046` touch calibration.
-- [ ] **Touch Gestures & Night-Mode Scheduling:** Double-tap / long-press shortcuts (e.g. toggle backlight or trigger identify) and optional POSIX DST / sunrise–sunset dimming schedule alongside `GPIO34` LDR auto-brightness.
+### `v0.7.0` — Display Settings, Night Dimming & Live Monitor
+- [ ] **Display & Brightness Settings (`ui.rs`, `config.rs`):** Persist `flipDisplay` (180° rotation + matching `XPT2046` touch calibration), `invertColors` (`Normal` / `Inverted`), and an `autoBrightness` toggle (`GPIO34` LDR vs manual `brightness`).
+- [ ] **Timezone DST, Solar Night-Dimming & Touch Gestures:** POSIX/IANA `timezone` with DST, `nightDim` / `nightBrightness` / `nightFade` / `latitude` / `longitude` schedule, and double-tap / long-press shortcuts.
 - [ ] **SSE Live Monitor Stream (`web.rs`):** Lightweight `/events` Server-Sent Events stream pushing 2s telemetry + share events to the browser dashboard without polling.
+
+### `v0.8.0` — Network, LED & Persistence Parity
+- [ ] **Pool, Hostname & MQTT Settings (`config.rs`, `mqtt.rs`, `mdns.rs`):** Separate `hostname` (decoupled from `worker`), `backupPoolPassword`, and `mqttEnabled` / `mqttUser` / `mqttPass`.
+- [ ] **RGB LED Modes (`config.rs`, `main.rs`):** Full `ledMode` (`off` / `status` / `steady`), `ledColor` (`0xRRGGBB`), `ledBrightness`, and `ledScreenOff` behaviour.
+- [ ] **Thermal Guard & Stats Persistence:** `tempLimit` thermal auto-dim/throttle threshold and `saveStatsToNVS` periodic persistence for total hashes, shares, and blocks found.
