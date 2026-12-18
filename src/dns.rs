@@ -202,20 +202,22 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                     resp[p..p + 2].copy_from_slice(&[54, 4]);
                     resp[p + 2..p + 6].copy_from_slice(&ap_ip);
                     p += 6;
-                    // Option 51: Lease Time (3600s)
-                    resp[p..p + 6].copy_from_slice(&[51, 4, 0, 0, 0x0E, 0x10]);
-                    p += 6;
-                    // Option 1: Subnet Mask
-                    resp[p..p + 6].copy_from_slice(&[1, 4, 255, 255, 255, 0]);
-                    p += 6;
-                    // Option 3: Router
-                    resp[p..p + 2].copy_from_slice(&[3, 4]);
-                    resp[p + 2..p + 6].copy_from_slice(&ap_ip);
-                    p += 6;
-                    // Option 6: DNS Server
-                    resp[p..p + 2].copy_from_slice(&[6, 4]);
-                    resp[p + 2..p + 6].copy_from_slice(&ap_ip);
-                    p += 6;
+                    if !nak {
+                        // Option 51: Lease Time (3600s)
+                        resp[p..p + 6].copy_from_slice(&[51, 4, 0, 0, 0x0E, 0x10]);
+                        p += 6;
+                        // Option 1: Subnet Mask
+                        resp[p..p + 6].copy_from_slice(&[1, 4, 255, 255, 255, 0]);
+                        p += 6;
+                        // Option 3: Router
+                        resp[p..p + 2].copy_from_slice(&[3, 4]);
+                        resp[p + 2..p + 6].copy_from_slice(&ap_ip);
+                        p += 6;
+                        // Option 6: DNS Server
+                        resp[p..p + 2].copy_from_slice(&[6, 4]);
+                        resp[p + 2..p + 6].copy_from_slice(&ap_ip);
+                        p += 6;
+                    }
                     resp[p] = 255;
                     p += 1;
 

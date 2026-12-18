@@ -51,6 +51,7 @@ async fn read_http_response(
     close_on_eof: bool,
 ) -> Option<usize> {
     let mut total = 0usize;
+    let mut hdr_end_pos: Option<usize> = None;
     let mut target_end: Option<usize> = None;
     let mut chunked = false;
     while total < out.len() {
@@ -59,20 +60,24 @@ async fn read_http_response(
             Ok(Ok(n)) => {
                 total += n;
                 if !close_on_eof {
-                    if target_end.is_none() && !chunked {
+                    if hdr_end_pos.is_none() {
                         if let Some(hdr_end) = crate::find_http_header_end(&out[..total]) {
+                            hdr_end_pos = Some(hdr_end);
                             let cl = crate::parse_content_length(&out[..hdr_end]);
                             if cl > 0 {
-                                target_end = Some(hdr_end + cl);
-                            } else {
-                                let hdr = core::str::from_utf8(&out[..hdr_end]).unwrap_or("");
-                                if hdr.lines().any(|l| {
-                                    l.len() > 18
-                                        && l[..18].eq_ignore_ascii_case("transfer-encoding:")
-                                        && l[18..].to_ascii_lowercase().contains("chunked")
-                                }) {
-                                    chunked = true;
+                                let end = hdr_end.saturating_add(cl);
+                                if end > out.len() {
+                                    return None;
                                 }
+                                target_end = Some(end);
+                            } else if crate::find_http_header(&out[..hdr_end], "transfer-encoding")
+                                .is_some_and(|v| {
+                                    v.as_bytes()
+                                        .windows(7)
+                                        .any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                                })
+                            {
+                                chunked = true;
                             }
                         }
                     }
@@ -80,8 +85,10 @@ async fn read_http_response(
                         if total >= end {
                             break;
                         }
-                    } else if chunked && out[..total].windows(5).any(|w| w == b"0\r\n\r\n") {
-                        break;
+                    } else if let Some(he) = hdr_end_pos {
+                        if chunked && out[he..total].windows(5).any(|w| w == b"0\r\n\r\n") {
+                            break;
+                        }
                     }
                 }
             }
@@ -140,15 +147,18 @@ async fn https_fetch<F: FnMut(usize, &str)>(
         req.clear();
         let _ = write!(
             req,
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cyd-miner-rs/0.6\r\nConnection: {}\r\n\r\n",
-            path, host, conn
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cyd-miner-rs/{}\r\nConnection: {}\r\n\r\n",
+            path,
+            host,
+            env!("CARGO_PKG_VERSION"),
+            conn
         );
         if tls.write_all(req.as_bytes()).await.is_err() {
             return;
         }
         let _ = tls.flush().await;
         if let Some(n) = read_http_response(&mut tls, out, is_last).await {
-            if let Some(body) = extract_body(&out[..n]) {
+            if let Some(body) = extract_body(&mut out[..n]) {
                 on_resp(idx, body);
             }
         } else {
@@ -157,36 +167,81 @@ async fn https_fetch<F: FnMut(usize, &str)>(
     }
 }
 
-fn extract_body(raw: &[u8]) -> Option<&str> {
+fn decode_chunked_in_place(buf: &mut [u8], body_start: usize, end: usize) -> Option<usize> {
+    let mut r = body_start;
+    let mut w = body_start;
+    while r < end {
+        let crlf = buf[r..end].windows(2).position(|x| x == b"\r\n")?;
+        let line = core::str::from_utf8(&buf[r..r + crlf]).ok()?;
+        let hex = line.split(';').next()?.trim();
+        let sz = usize::from_str_radix(hex, 16).ok()?;
+        r += crlf + 2;
+        if sz == 0 {
+            return Some(w);
+        }
+        if r + sz + 2 > end {
+            return None;
+        }
+        buf.copy_within(r..r + sz, w);
+        w += sz;
+        r += sz + 2;
+    }
+    None
+}
+
+fn extract_body(raw: &mut [u8]) -> Option<&str> {
     let pos = crate::find_http_header_end(raw)?;
-    let hdr = core::str::from_utf8(&raw[..pos - 4]).ok()?;
-    let status_line = hdr.lines().next()?;
-    if !status_line.contains(" 200 ") {
+    let is_200 = core::str::from_utf8(&raw[..pos - 4])
+        .ok()
+        .and_then(|h| h.lines().next())
+        .is_some_and(|s| s.contains(" 200 "));
+    if !is_200 {
         return None;
     }
-    core::str::from_utf8(&raw[pos..]).ok()
+    let chunked = crate::find_http_header(&raw[..pos], "transfer-encoding")
+        .is_some_and(|v| v.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked")));
+    let end = if chunked {
+        decode_chunked_in_place(raw, pos, raw.len())?
+    } else {
+        raw.len()
+    };
+    core::str::from_utf8(&raw[pos..end]).ok()
 }
 
 fn parse_u32_field(s: &str, key: &str) -> Option<u32> {
     let idx = s.find(key)?;
-    let rest = s[idx + key.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let num = rest
+    let rest = s[idx + key.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let tok = rest
         .trim_start_matches('"')
-        .split(['.', ',', '}', '"', ' '])
+        .split([',', '}', '"', ' ', '\r', '\n'])
         .next()?;
-    num.parse::<u32>().ok()
+    let (int_s, frac_s) = match tok.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (tok, None),
+    };
+    let mut val = int_s.parse::<u32>().ok()?;
+    if let Some(f) = frac_s {
+        let d0 = f.as_bytes().first().copied().unwrap_or(b'0');
+        if val == 0 && f.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+            val = 1;
+        } else if d0 >= b'5' {
+            val = val.saturating_add(1);
+        }
+    }
+    Some(val)
 }
 
-pub async fn run_chain_task<F, C, G>(
+pub async fn run_chain_task<F, C, P, G>(
     stack: Stack<'static>,
     get_currency: F,
     get_coin: C,
+    is_paused: P,
     mut on_update: G,
 ) -> !
 where
     F: Fn() -> String<8>,
     C: Fn() -> &'static str,
+    P: Fn() -> bool,
     G: FnMut(ChainStats),
 {
     let mut resp_buf = [0u8; 2048];
@@ -195,7 +250,7 @@ where
     let mut last_coin = get_coin();
 
     loop {
-        if !stack.is_link_up() {
+        if !stack.is_link_up() || is_paused() {
             Timer::after(Duration::from_secs(3)).await;
             continue;
         }

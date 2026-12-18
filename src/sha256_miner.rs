@@ -119,6 +119,15 @@ pub fn sha256_compress(state: &mut [u32; 8], w_in: &[u32; 16]) {
     state[7] = state[7].wrapping_add(h);
 }
 
+#[inline(always)]
+fn compress_block_bytes(state: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 16];
+    for (j, chunk) in block[..64].chunks_exact(4).enumerate() {
+        w[j] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    sha256_compress(state, &w);
+}
+
 /// Compute single SHA-256 of an arbitrary byte slice.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut state = IV;
@@ -129,11 +138,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         buf[buf_len] = byte;
         buf_len += 1;
         if buf_len == 64 {
-            let mut w = [0u32; 16];
-            for (j, chunk) in buf.chunks_exact(4).enumerate() {
-                w[j] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            }
-            sha256_compress(&mut state, &w);
+            compress_block_bytes(&mut state, &buf);
             buf_len = 0;
         }
     }
@@ -141,27 +146,14 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     buf[buf_len] = 0x80;
     buf_len += 1;
     if buf_len > 56 {
-        for b in &mut buf[buf_len..64] {
-            *b = 0;
-        }
-        let mut w = [0u32; 16];
-        for (j, chunk) in buf.chunks_exact(4).enumerate() {
-            w[j] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        sha256_compress(&mut state, &w);
+        buf[buf_len..64].fill(0);
+        compress_block_bytes(&mut state, &buf);
         buf_len = 0;
     }
-    for b in &mut buf[buf_len..56] {
-        *b = 0;
-    }
+    buf[buf_len..56].fill(0);
     let bit_len = (data.len() as u64) * 8;
     buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 16];
-    for (j, chunk) in buf.chunks_exact(4).enumerate() {
-        w[j] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    sha256_compress(&mut state, &w);
+    compress_block_bytes(&mut state, &buf);
 
     let mut out = [0u8; 32];
     for (i, word) in state.iter().enumerate() {
@@ -188,17 +180,7 @@ impl PreparedHeader {
     /// Prepare midstate and baked constants from an 80-byte block header.
     pub fn from_header(header: &[u8; 80]) -> Self {
         let mut midstate = IV;
-        let mut w0 = [0u32; 16];
-        for i in 0..16 {
-            let off = i * 4;
-            w0[i] = u32::from_be_bytes([
-                header[off],
-                header[off + 1],
-                header[off + 2],
-                header[off + 3],
-            ]);
-        }
-        sha256_compress(&mut midstate, &w0);
+        compress_block_bytes(&mut midstate, header);
 
         let b0 = u32::from_be_bytes([header[64], header[65], header[66], header[67]]);
         let b1 = u32::from_be_bytes([header[68], header[69], header[70], header[71]]);
@@ -476,7 +458,7 @@ impl PlCtx {
         let mut ctx = Self {
             hdr: [0u32; 19],
             _pad0: 0,
-            nonce: 0,
+            nonce: 0x8000_0000,
             budget: 0,
             run: 1,
             pad80: 0x8000_0000,
@@ -495,16 +477,14 @@ impl PlCtx {
     }
 }
 
-/// Pipelined HW SHA-256d miner using a pre-packed `PlCtx`.
+/// Pipelined HW SHA-256d miner advancing `ctx.nonce` cleanly across chunks in BE order.
 #[esp_hal::ram]
 pub fn mine_chunk_hw_ctx(
     _sha_guard: &mut esp_hal::sha::Sha<'_>,
     ctx: &mut PlCtx,
     header: &[u8; 80],
-    start_nonce: u32,
     count: u32,
 ) -> (Option<(u32, [u8; 32])>, u32) {
-    ctx.nonce = start_nonce.swap_bytes();
     ctx.budget = count;
     ctx.run = 1;
 
@@ -525,10 +505,7 @@ pub fn mine_chunk_hw_ctx(
     }
 }
 
-/// Pipelined HW SHA-256d miner using `core::arch::global_asm!` (`cyd_hw_mine_v2`).
-///
-/// Returns `(Option<(hit_nonce, hash)>, actual_hashes_done)`.
-/// Caller must keep `esp_hal::sha::Sha<'_>` alive so the SHA peripheral clock stays enabled.
+/// Pipelined HW SHA-256d miner starting at explicit little-endian `start_nonce` (for self-tests).
 #[esp_hal::ram]
 pub fn mine_chunk_hw(
     sha_guard: &mut esp_hal::sha::Sha<'_>,
@@ -537,7 +514,8 @@ pub fn mine_chunk_hw(
     count: u32,
 ) -> (Option<(u32, [u8; 32])>, u32) {
     let mut ctx = PlCtx::from_header(header);
-    mine_chunk_hw_ctx(sha_guard, &mut ctx, header, start_nonce, count)
+    ctx.nonce = start_nonce.swap_bytes();
+    mine_chunk_hw_ctx(sha_guard, &mut ctx, header, count)
 }
 
 /// Convert a 32-byte SHA-256d hash (little-endian 256-bit integer as used by Bitcoin)

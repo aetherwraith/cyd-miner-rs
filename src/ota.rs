@@ -34,35 +34,63 @@ pub fn validate_ota_on_boot(flash: &mut Flash<'_, Blocking>) -> (bool, &'static 
 }
 
 /// Stream a `POST /update` firmware upload (either `multipart/form-data` or raw `.bin`)
-/// directly into the inactive OTA partition in 4096-byte sectors.
-pub async fn stream_ota_upload(
+/// directly into the inactive OTA partition in 4096-byte sectors, parking Core 1 only
+/// during each brief flash erase/write or partition activation.
+pub async fn stream_ota_upload<E, X>(
     sock: &mut TcpSocket<'_>,
     flash: &mut Flash<'_, Blocking>,
     initial_body: &[u8],
     content_length: usize,
     boundary: Option<&str>,
-) -> Result<usize, &'static str> {
+    mut enter_flash: E,
+    mut exit_flash: X,
+) -> Result<usize, &'static str>
+where
+    E: AsyncFnMut(),
+    X: AsyncFnMut(),
+{
     if content_length < 1024 {
         return Err("image too small");
     }
 
     let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let mut ota = OtaUpdater::new(flash, &mut pt_buf).map_err(|_| "no dual-OTA partition table")?;
-    let (mut region, next_slot) = ota.next_partition().map_err(|_| "no next OTA slot")?;
+    enter_flash().await;
+    let ota_init = OtaUpdater::new(flash, &mut pt_buf);
+    let mut ota = match ota_init {
+        Ok(o) => o,
+        Err(_) => {
+            exit_flash().await;
+            return Err("no dual-OTA partition table");
+        }
+    };
+    let (mut region, next_slot) = match ota.next_partition() {
+        Ok(v) => v,
+        Err(_) => {
+            exit_flash().await;
+            return Err("no next OTA slot");
+        }
+    };
+    exit_flash().await;
     let part_cap = region.capacity();
-    if content_length > part_cap + 4096 {
+    let max_upload = if boundary.is_some() {
+        part_cap + 4096
+    } else {
+        part_cap
+    };
+    if content_length > max_upload {
         return Err("image exceeds OTA partition size");
     }
     info!("OTA upload starting -> slot {:?}", next_slot);
 
-    let mut stream_buf = vec![0u8; 1536];
+    let mut stream_buf = vec![0u8; 2048];
     let mut buf_len = 0usize;
     let mut total_rx = 0usize;
-
+    let mut init_off = 0usize;
     let init_copy = initial_body.len().min(stream_buf.len());
     stream_buf[..init_copy].copy_from_slice(&initial_body[..init_copy]);
     buf_len += init_copy;
     total_rx += init_copy;
+    init_off += init_copy;
 
     // If multipart, strip the initial multipart headers up to `\r\n\r\n`
     if boundary.is_some() {
@@ -115,7 +143,7 @@ pub async fn stream_ota_upload(
 
     loop {
         // Determine how many bytes in `stream_buf[..buf_len]` are safe to flush
-        let at_eof = total_rx >= content_length;
+        let at_eof = total_rx >= content_length && init_off >= initial_body.len();
         if at_eof && !tail_marker.is_empty() {
             if let Some(pos) = find_subslice(&stream_buf[..buf_len], tail_marker.as_bytes()) {
                 buf_len = pos;
@@ -141,12 +169,15 @@ pub async fn stream_ota_upload(
                     if (flash_off as usize) + 4096 > part_cap {
                         return Err("image overflowed partition");
                     }
-                    region
-                        .erase(flash_off, flash_off + 4096)
-                        .map_err(|_| "flash erase failed")?;
-                    region
-                        .write(flash_off, &sector_buf)
-                        .map_err(|_| "flash write failed")?;
+                    enter_flash().await;
+                    let er = region.erase(flash_off, flash_off + 4096);
+                    let wr = if er.is_ok() {
+                        region.write(flash_off, &sector_buf)
+                    } else {
+                        er
+                    };
+                    exit_flash().await;
+                    wr.map_err(|_| "flash sector write failed")?;
                     flash_off += 4096;
                     sector_fill = 0;
                     if flash_off % 131_072 == 0 {
@@ -164,6 +195,15 @@ pub async fn stream_ota_upload(
             break;
         }
 
+        if init_off < initial_body.len() {
+            let take = (initial_body.len() - init_off).min(stream_buf.len() - buf_len);
+            stream_buf[buf_len..buf_len + take]
+                .copy_from_slice(&initial_body[init_off..init_off + take]);
+            buf_len += take;
+            total_rx += take;
+            init_off += take;
+            continue;
+        }
         let want = (content_length - total_rx).min(stream_buf.len() - buf_len);
         match embassy_time::with_timeout(
             Duration::from_secs(5),
@@ -192,19 +232,26 @@ pub async fn stream_ota_upload(
         if (flash_off as usize) + 4096 > part_cap {
             return Err("image overflowed partition");
         }
-        region
-            .erase(flash_off, flash_off + 4096)
-            .map_err(|_| "flash erase failed")?;
-        region
-            .write(flash_off, &sector_buf)
-            .map_err(|_| "flash write failed")?;
+        enter_flash().await;
+        let er = region.erase(flash_off, flash_off + 4096);
+        let wr = if er.is_ok() {
+            region.write(flash_off, &sector_buf)
+        } else {
+            er
+        };
+        exit_flash().await;
+        wr.map_err(|_| "flash sector write failed")?;
         flash_off += sector_fill as u32;
     }
 
     drop(region);
-    ota.activate_next_partition()
-        .map_err(|_| "failed to activate OTA partition")?;
-    let _ = ota.set_current_ota_state(OtaImageState::New);
+    enter_flash().await;
+    let act = ota.activate_next_partition();
+    if act.is_ok() {
+        let _ = ota.set_current_ota_state(OtaImageState::New);
+    }
+    exit_flash().await;
+    act.map_err(|_| "failed to activate OTA partition")?;
     info!("OTA upload complete ({} bytes written), rebooting...", flash_off);
     Ok(flash_off as usize)
 }

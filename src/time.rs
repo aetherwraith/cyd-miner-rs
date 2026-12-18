@@ -290,22 +290,17 @@ fn acos_f64(x: f64) -> f64 {
     if x < 0.0 { PI - r * negate } else { r }
 }
 
-fn wrap_minutes(mut m: f64) -> f64 {
-    while m < 0.0 {
-        m += 1440.0;
+fn wrap_minutes(m: f64) -> f64 {
+    if !m.is_finite() {
+        return 0.0;
     }
-    while m >= 1440.0 {
-        m -= 1440.0;
-    }
-    m
+    let r = m % 1440.0;
+    if r < 0.0 { r + 1440.0 } else { r }
 }
 
 fn signed_minute_diff(a: f64, b: f64) -> f64 {
-    let mut d = a - b;
-    while d < -720.0 {
-        d += 1440.0;
-    }
-    while d >= 720.0 {
+    let mut d = wrap_minutes(a - b);
+    if d >= 720.0 {
         d -= 1440.0;
     }
     d

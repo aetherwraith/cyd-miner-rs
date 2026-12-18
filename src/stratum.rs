@@ -8,10 +8,10 @@ pub const MAX_MERKLE_BRANCHES: usize = 24;
 
 #[derive(Clone)]
 pub struct StratumJob {
-    pub job_id: String<32>,
+    pub job_id: String<64>,
     pub prevhash: [u8; 32],
-    pub coinb1: Vec<u8, 256>,
-    pub coinb2: Vec<u8, 256>,
+    pub coinb1: Vec<u8, 384>,
+    pub coinb2: Vec<u8, 384>,
     pub merkle_branches: Vec<[u8; 32], MAX_MERKLE_BRANCHES>,
     pub version: [u8; 4],
     pub nbits: [u8; 4],
@@ -39,7 +39,7 @@ impl Default for StratumJob {
 
 #[derive(Clone)]
 pub struct PreparedWork {
-    pub job_id: String<32>,
+    pub job_id: String<64>,
     pub ntime_hex: String<10>,
     pub extranonce2_hex: String<16>,
     pub header: [u8; 80],
@@ -133,7 +133,7 @@ fn hex_nibble(b: u8) -> Result<u8, ()> {
 
 pub fn build_header(job: &StratumJob, en1: &[u8], en2: &[u8]) -> [u8; 80] {
     // 1. Coinbase = coinb1 + extranonce1 + extranonce2 + coinbase2
-    let mut cb: Vec<u8, 540> = Vec::new();
+    let mut cb: Vec<u8, 800> = Vec::new();
     let _ = cb.extend_from_slice(&job.coinb1);
     let _ = cb.extend_from_slice(en1);
     let _ = cb.extend_from_slice(en2);
@@ -182,16 +182,17 @@ pub fn build_header(job: &StratumJob, en1: &[u8], en2: &[u8]) -> [u8; 80] {
     hdr
 }
 
-pub fn format_subscribe(id: u32, out: &mut String<256>) {
+pub fn format_subscribe(id: u32, out: &mut String<384>) {
     out.clear();
     let _ = write!(
         out,
-        "{{\"id\":{},\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/0.7.0\"]}}\n",
-        id
+        "{{\"id\":{},\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/{}\"]}}\n",
+        id,
+        env!("CARGO_PKG_VERSION")
     );
 }
 
-pub fn format_extranonce_subscribe(id: u32, out: &mut String<256>) {
+pub fn format_extranonce_subscribe(id: u32, out: &mut String<384>) {
     out.clear();
     let _ = write!(
         out,
@@ -200,7 +201,7 @@ pub fn format_extranonce_subscribe(id: u32, out: &mut String<256>) {
     );
 }
 
-pub fn format_suggest_difficulty(id: u32, diff: u32, out: &mut String<256>) {
+pub fn format_suggest_difficulty(id: u32, diff: u32, out: &mut String<384>) {
     out.clear();
     let _ = write!(
         out,
@@ -209,13 +210,13 @@ pub fn format_suggest_difficulty(id: u32, diff: u32, out: &mut String<256>) {
     );
 }
 
-pub fn format_authorize(id: u32, user: &str, pw: &str, out: &mut String<256>) {
+pub fn format_authorize(id: u32, user: &str, pw: &str, out: &mut String<384>) {
     out.clear();
-    let _ = write!(out, "{{\"id\":{},\"method\":\"mining.authorize\",\"params\":[\"", id);
-    crate::write_json_escaped(out, user);
-    let _ = out.push_str("\",\"");
-    crate::write_json_escaped(out, pw);
-    let _ = out.push_str("\"]}\n");
+    let _ = write!(out, "{{\"id\":{},\"method\":\"mining.authorize\",\"params\":[", id);
+    crate::write_json_str(out, user);
+    let _ = out.push(',');
+    crate::write_json_str(out, pw);
+    let _ = out.push_str("]}\n");
 }
 
 pub fn format_submit(
@@ -225,14 +226,14 @@ pub fn format_submit(
     en2_hex: &str,
     ntime_hex: &str,
     nonce: u32,
-    out: &mut String<256>,
+    out: &mut String<384>,
 ) {
     out.clear();
-    let _ = write!(out, "{{\"id\":{},\"method\":\"mining.submit\",\"params\":[\"", id);
-    crate::write_json_escaped(out, user);
-    let _ = out.push_str("\",\"");
-    crate::write_json_escaped(out, job_id);
-    let _ = write!(out, "\",\"{}\",\"{}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce);
+    let _ = write!(out, "{{\"id\":{},\"method\":\"mining.submit\",\"params\":[", id);
+    crate::write_json_str(out, user);
+    let _ = out.push(',');
+    crate::write_json_str(out, job_id);
+    let _ = write!(out, ",\"{}\",\"{}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce);
 }
 
 /// Parse a single JSON-RPC line from a Stratum V1 server without heap allocation.
@@ -280,7 +281,7 @@ pub fn parse_line(line: &str) -> StratumEvent {
             return StratumEvent::Unknown;
         }
         let accepted = find_json_bool(trimmed, "\"result\"") == Some(true)
-            && !trimmed.contains("\"error\":[");
+            && !has_non_null_error(trimmed);
         return StratumEvent::ShareReply {
             id: id_val,
             accepted,
@@ -290,13 +291,21 @@ pub fn parse_line(line: &str) -> StratumEvent {
     StratumEvent::Unknown
 }
 
+fn has_non_null_error(s: &str) -> bool {
+    let Some(idx) = s.find("\"error\"") else {
+        return false;
+    };
+    let Some(colon) = s[idx + 7..].trim_start().strip_prefix(':') else {
+        return false;
+    };
+    let v = colon.trim_start();
+    !(v.starts_with("null") || v.starts_with("false"))
+}
+
 fn find_json_str<'a>(s: &'a str, key: &str) -> Option<&'a str> {
     let idx = s.find(key)?;
-    let rest = s[idx + key.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    let mut rest = s[idx + key.len()..].trim_start().strip_prefix(':')?.trim_start();
+    next_quoted_str(&mut rest)
 }
 
 fn find_json_u32(s: &str, key: &str) -> Option<u32> {
@@ -320,17 +329,14 @@ fn find_json_bool(s: &str, key: &str) -> Option<bool> {
     }
 }
 
-fn find_array_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
-    let idx = s.find(key)?;
-    let rest = s[idx + key.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    if !rest.starts_with('[') {
+fn find_balanced_array(s: &str) -> Option<&str> {
+    if !s.starts_with('[') {
         return None;
     }
     let mut depth = 0usize;
     let mut in_str = false;
     let mut esc = false;
-    for (i, b) in rest.bytes().enumerate() {
+    for (i, b) in s.bytes().enumerate() {
         if in_str {
             if esc {
                 esc = false;
@@ -347,7 +353,7 @@ fn find_array_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
             b']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(&rest[..=i]);
+                    return Some(&s[..=i]);
                 }
             }
             _ => {}
@@ -356,36 +362,35 @@ fn find_array_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn find_array_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let idx = s.find(key)?;
+    let rest = s[idx + key.len()..].trim_start().strip_prefix(':')?.trim_start();
+    find_balanced_array(rest)
+}
+
 fn next_quoted_str<'a>(s: &mut &'a str) -> Option<&'a str> {
     let start = s.find('"')?;
     let after = &s[start + 1..];
-    let end = after.find('"')?;
-    let val = &after[..end];
-    *s = &after[end + 1..];
-    Some(val)
+    let mut esc = false;
+    for (i, b) in after.bytes().enumerate() {
+        if esc {
+            esc = false;
+        } else if b == b'\\' {
+            esc = true;
+        } else if b == b'"' {
+            let val = &after[..i];
+            *s = &after[i + 1..];
+            return Some(val);
+        }
+    }
+    None
 }
 
 fn parse_subscribe_result(arr: &str) -> Option<SubscribeInfo> {
     // Skip nested subscription array `[[...],`
     let inner = arr.strip_prefix('[')?.trim_start();
-    let rest = if inner.starts_with('[') {
-        let mut depth = 0usize;
-        let mut end_idx = None;
-        for (i, b) in inner.bytes().enumerate() {
-            match b {
-                b'[' => depth += 1,
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end_idx = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end_idx = end_idx?;
-        &inner[end_idx + 1..]
+    let rest = if let Some(nested) = find_balanced_array(inner) {
+        &inner[nested.len()..]
     } else {
         inner
     };
@@ -415,21 +420,27 @@ fn parse_notify_params(arr: &str) -> Option<StratumJob> {
     let mut cur = arr.strip_prefix('[')?;
 
     let jid = next_quoted_str(&mut cur)?;
-    let _ = job.job_id.push_str(jid);
+    if job.job_id.push_str(jid).is_err() {
+        return None;
+    }
 
     let prev = next_quoted_str(&mut cur)?;
     if hex_to_bytes(prev, &mut job.prevhash).ok()? != 32 {
         return None;
     }
 
-    let mut tmp = [0u8; 256];
+    let mut tmp = [0u8; 384];
     let cb1 = next_quoted_str(&mut cur)?;
     let l1 = hex_to_bytes(cb1, &mut tmp).ok()?;
-    let _ = job.coinb1.extend_from_slice(&tmp[..l1]);
+    if job.coinb1.extend_from_slice(&tmp[..l1]).is_err() {
+        return None;
+    }
 
     let cb2 = next_quoted_str(&mut cur)?;
     let l2 = hex_to_bytes(cb2, &mut tmp).ok()?;
-    let _ = job.coinb2.extend_from_slice(&tmp[..l2]);
+    if job.coinb2.extend_from_slice(&tmp[..l2]).is_err() {
+        return None;
+    }
 
     // Merkle branch array `[...]`
     let br_start = cur.find('[')?;

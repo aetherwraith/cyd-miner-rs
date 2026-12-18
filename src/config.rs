@@ -155,6 +155,8 @@ pub struct MinerConfig {
     pub longitude: f32,
     #[serde(default)]
     pub blocks_found: u32,
+    #[serde(default)]
+    pub best_diff: f64,
 }
 
 impl Default for MinerConfig {
@@ -208,6 +210,7 @@ impl Default for MinerConfig {
             latitude: default_latitude(),
             longitude: default_longitude(),
             blocks_found: 0,
+            best_diff: 0.0,
         }
     }
 }
@@ -235,18 +238,15 @@ impl MinerConfig {
         }
         let p = self.pool_params(use_backup);
         let h = p.host.as_str();
-        // Match host indicators (bch.*, bitcoincash*)
-        if h.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"bch"))
-            || h.as_bytes()
-                .windows(11)
-                .any(|w| w.eq_ignore_ascii_case(b"bitcoincash"))
+        // Match domain token or explicit bitcoincash label (not substrings like workbench)
+        if h.split(['.', '-', '_'])
+            .any(|tok| tok.eq_ignore_ascii_case("bch") || tok.eq_ignore_ascii_case("bitcoincash"))
         {
             return "bch";
         }
         let u = p.user.as_str().split('.').next().unwrap_or("");
-        if u.len() >= 12
-            && (u.len() >= 12 && u[..12].eq_ignore_ascii_case("bitcoincash:")
-                || ((u.starts_with('q') || u.starts_with('p')) && u.len() >= 40))
+        if (u.len() >= 12 && u.as_bytes()[..12].eq_ignore_ascii_case(b"bitcoincash:"))
+            || ((u.starts_with(['q', 'p', 'Q', 'P'])) && u.len() >= 40)
         {
             return "bch";
         }
@@ -342,13 +342,19 @@ pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
     if crc32(payload) != stored_crc {
         return MinerConfig::default();
     }
-    serde_json_core::from_slice::<MinerConfig>(payload)
+    let mut unesc = [0u8; 160];
+    let mut cfg = serde_json_core::from_slice_escaped::<MinerConfig>(payload, &mut unesc)
         .map(|(cfg, _)| cfg)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if cfg.best_diff == 0.0 && cfg.best_diff_milli > 0 {
+        cfg.best_diff = (cfg.best_diff_milli as f64) / 1000.0;
+    }
+    cfg
 }
 
 pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
     let mut words = [0xFFFF_FFFFu32; SECTOR_SIZE / 4];
+    let write_bytes;
     {
         let buf = unsafe {
             core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, SECTOR_SIZE)
@@ -360,7 +366,8 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
         buf[6..8].copy_from_slice(&(len as u16).to_le_bytes());
         let sum = crc32(&buf[8..8 + len]);
         buf[8 + len..12 + len].copy_from_slice(&sum.to_le_bytes());
+        write_bytes = (12 + len).next_multiple_of(4);
     }
     unsafe { flash.erase(CONFIG_FLASH_OFFSET, CONFIG_FLASH_OFFSET + 4096) }.map_err(|_| ())?;
-    unsafe { flash.write(CONFIG_FLASH_OFFSET, &words) }.map_err(|_| ())
+    unsafe { flash.write(CONFIG_FLASH_OFFSET, &words[..write_bytes / 4]) }.map_err(|_| ())
 }

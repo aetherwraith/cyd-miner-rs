@@ -37,19 +37,25 @@ a:hover{color:var(--txt)}
 </div>
 <script>
 fetch('/api/system/update').then(r=>r.json()).then(d=>{
-  document.getElementById('slot').textContent='Active slot: '+d.slot+' | Version: '+d.version;
+  document.getElementById('slot').textContent='Active slot: '+d.slot+' | Version: '+d.version+(d.hasDualOta?'':' (No Dual-OTA)');
+  if(!d.hasDualOta){document.querySelector('#f button').disabled=true;document.getElementById('st').textContent='OTA disabled: single-partition layout';}
 }).catch(()=>{});
 document.getElementById('f').onsubmit=e=>{
   e.preventDefault();
+  const btn=document.querySelector('#f button');
   const file=document.getElementById('bin').files[0];if(!file)return;
+  btn.disabled=true;
   const st=document.getElementById('st'),pg=document.getElementById('pg');
   st.textContent='Uploading '+file.size+' bytes...';
   const fd=new FormData();fd.append('update',file,file.name);
   const xhr=new XMLHttpRequest();
   xhr.open('POST','/update',true);
   xhr.upload.onprogress=ev=>{if(ev.lengthComputable){const p=Math.round((ev.loaded/ev.total)*100);pg.style.width=p+'%';st.textContent='Flashing... '+p+'%';}};
-  xhr.onload=()=>{st.textContent=xhr.status===200?'Success! Rebooting...':'Failed: '+xhr.responseText;if(xhr.status===200)pg.style.width='100%';};
-  xhr.onerror=()=>{st.textContent='Upload error';};
+  xhr.onload=()=>{
+    if(xhr.status===200){pg.style.width='100%';st.textContent='Success! Rebooting (redirecting in 8s)...';setTimeout(()=>location.href='/',8000);}
+    else{btn.disabled=false;let err=xhr.responseText;try{err=JSON.parse(err).error||err;}catch(ex){}st.textContent='Failed: '+err;}
+  };
+  xhr.onerror=()=>{btn.disabled=false;st.textContent='Upload error';};
   xhr.send(fd);
 };
 </script>

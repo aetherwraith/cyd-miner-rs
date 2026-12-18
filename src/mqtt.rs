@@ -6,9 +6,8 @@
 use crate::config::MinerConfig;
 use crate::web::WebTelemetry;
 use core::fmt::Write;
-use embassy_net::dns::DnsQueryType;
+use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
-use embassy_net::{IpAddress, Stack};
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as AsyncWrite;
 use heapless::String;
@@ -118,15 +117,9 @@ where
             continue;
         }
 
-        let remote_ip: IpAddress = match cfg.mqtt_host.parse() {
-            Ok(ip) => ip,
-            Err(_) => match stack.dns_query(cfg.mqtt_host.as_str(), DnsQueryType::A).await {
-                Ok(addrs) if !addrs.is_empty() => addrs[0],
-                _ => {
-                    Timer::after(Duration::from_secs(10)).await;
-                    continue;
-                }
-            },
+        let Some(remote_ip) = crate::resolve_host(stack, cfg.mqtt_host.as_str()).await else {
+            Timer::after(Duration::from_secs(10)).await;
+            continue;
         };
 
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
@@ -247,13 +240,13 @@ where
                                 let payload = &body[2 + tlen + pid_bytes..];
                                 if let Ok(text) = core::str::from_utf8(payload) {
                                     let cmd = text.trim();
-                                    if cmd.contains("identify") {
+                                    if cmd.eq_ignore_ascii_case("identify") {
                                         on_cmd(MqttCmd::Identify);
-                                    } else if cmd.contains("screen_off") {
+                                    } else if cmd.eq_ignore_ascii_case("screen_off") {
                                         on_cmd(MqttCmd::ScreenOff);
-                                    } else if cmd.contains("screen_on") {
+                                    } else if cmd.eq_ignore_ascii_case("screen_on") {
                                         on_cmd(MqttCmd::ScreenOn);
-                                    } else if cmd.contains("reboot") {
+                                    } else if cmd.eq_ignore_ascii_case("reboot") {
                                         on_cmd(MqttCmd::Reboot);
                                     }
                                 }

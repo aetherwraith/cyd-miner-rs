@@ -27,6 +27,18 @@ fn encode_dns_name(labels: &[&[u8]], buf: &mut [u8], pos: &mut usize) -> bool {
     true
 }
 
+fn append_a_record(hostname: &[u8], ip: [u8; 4], out: &mut [u8], pos: &mut usize) -> bool {
+    if !encode_dns_name(&[hostname, b"local"], out, pos) || *pos + 14 > out.len() {
+        return false;
+    }
+    // TYPE=A (1), CLASS=IN+cache-flush (0x8001), TTL=120, RDLENGTH=4, RDATA=ip
+    out[*pos..*pos + 10].copy_from_slice(&[0x00, 0x01, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04]);
+    *pos += 10;
+    out[*pos..*pos + 4].copy_from_slice(&ip);
+    *pos += 4;
+    true
+}
+
 fn build_a_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
     if hostname.is_empty() || out.len() < 64 {
         return 0;
@@ -36,18 +48,7 @@ fn build_a_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
         0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
     ]);
     let mut pos = 12;
-    if !encode_dns_name(&[hostname, b"local"], out, &mut pos) {
-        return 0;
-    }
-    if pos + 14 > out.len() {
-        return 0;
-    }
-    // TYPE=A (1), CLASS=IN+cache-flush (0x8001), TTL=120, RDLENGTH=4, RDATA=ip
-    out[pos..pos + 10].copy_from_slice(&[0x00, 0x01, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04]);
-    pos += 10;
-    out[pos..pos + 4].copy_from_slice(&ip);
-    pos += 4;
-    pos
+    if append_a_record(hostname, ip, out, &mut pos) { pos } else { 0 }
 }
 
 fn append_ptr_and_srv(
@@ -108,18 +109,11 @@ fn build_ptr_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
         || !append_ptr_and_srv(b"_http", hostname, out, &mut pos)
         || !append_srv(b"_nerdminer", hostname, out, &mut pos)
         || !append_srv(b"_http", hostname, out, &mut pos)
+        || !append_a_record(hostname, ip, out, &mut pos)
     {
         return 0;
     }
-
-    // A <host>.local -> ip
-    if !encode_dns_name(&[hostname, b"local"], out, &mut pos) || pos + 14 > out.len() {
-        return 0;
-    }
-    out[pos..pos + 10].copy_from_slice(&[0x00, 0x01, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04]);
-    pos += 10;
-    out[pos..pos + 4].copy_from_slice(&ip);
-    pos + 4
+    pos
 }
 
 /// Check if an incoming DNS query packet mentions `<hostname>.local` or `_nerdminer`/`_http`.
@@ -139,6 +133,8 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
         let mut first_len = 0usize;
         let mut second_lbl: [u8; 16] = [0; 16];
         let mut second_len = 0usize;
+        let mut third_lbl: [u8; 16] = [0; 16];
+        let mut third_len = 0usize;
 
         let mut cur = pos;
         let mut jumped = false;
@@ -177,6 +173,9 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
             } else if lbl_idx == 1 && l <= second_lbl.len() {
                 second_lbl[..l].copy_from_slice(&pkt[cur..cur + l]);
                 second_len = l;
+            } else if lbl_idx == 2 && l <= third_lbl.len() {
+                third_lbl[..l].copy_from_slice(&pkt[cur..cur + l]);
+                third_len = l;
             }
             cur += l;
             if !jumped {
@@ -197,6 +196,7 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
         } else if (first_lbl[..first_len].eq_ignore_ascii_case(b"_nerdminer")
             || first_lbl[..first_len].eq_ignore_ascii_case(b"_http"))
             && second_lbl[..second_len].eq_ignore_ascii_case(b"_tcp")
+            && (third_len == 0 || third_lbl[..third_len].eq_ignore_ascii_case(b"local"))
         {
             want_ptr = true;
         }

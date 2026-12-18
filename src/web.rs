@@ -9,11 +9,11 @@
 //! - `POST /api/identify` 10s RGB LED strobe + screen wake
 
 use crate::config::MinerConfig;
+use crate::write_json_str;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, Ordering};
-use embassy_net::dns::DnsQueryType;
+use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
-use embassy_net::{IpAddress, Stack};
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as AsyncWrite;
 use heapless::String;
@@ -57,82 +57,66 @@ pub struct WebTelemetry {
 }
 
 #[derive(Deserialize, Default)]
-pub struct ConfigPatch<'a> {
-    pub ssid: Option<&'a str>,
-    pub wifi_pw: Option<&'a str>,
-    pub pool_host: Option<&'a str>,
+pub struct ConfigPatch {
+    pub ssid: Option<String<32>>,
+    pub wifi_pw: Option<String<64>>,
+    #[serde(alias = "stratumURL")]
+    pub pool_host: Option<String<64>>,
+    #[serde(alias = "stratumPort")]
     pub pool_port: Option<u16>,
-    pub wallet: Option<&'a str>,
-    pub worker: Option<&'a str>,
-    pub pool_pw: Option<&'a str>,
-    pub pool_suggest_diff: Option<u32>,
-    pub pool_extranonce_sub: Option<bool>,
-    pub backup_pool_host: Option<&'a str>,
-    pub backup_pool_port: Option<u16>,
-    pub backup_wallet: Option<&'a str>,
-    pub backup_worker: Option<&'a str>,
-    pub backup_pool_pw: Option<&'a str>,
-    pub backup_suggest_diff: Option<u32>,
-    pub backup_extranonce_sub: Option<bool>,
-    // AxeForge / ESP-Miner (Bitaxe) camelCase aliases
-    #[serde(rename = "stratumURL")]
-    pub stratum_url: Option<&'a str>,
-    #[serde(rename = "stratumPort")]
-    pub stratum_port: Option<u16>,
+    pub wallet: Option<String<96>>,
+    pub worker: Option<String<24>>,
     #[serde(rename = "stratumUser")]
-    pub stratum_user: Option<&'a str>,
-    #[serde(rename = "stratumPassword")]
-    pub stratum_password: Option<&'a str>,
-    #[serde(rename = "stratumSuggestedDifficulty")]
-    pub stratum_suggested_difficulty: Option<u32>,
-    #[serde(rename = "stratumExtranonceSubscribe")]
-    pub stratum_extranonce_subscribe: Option<bool>,
-    #[serde(rename = "fallbackStratumURL")]
-    pub fallback_stratum_url: Option<&'a str>,
-    #[serde(rename = "fallbackStratumPort")]
-    pub fallback_stratum_port: Option<u16>,
+    pub stratum_user: Option<String<128>>,
+    #[serde(alias = "stratumPassword")]
+    pub pool_pw: Option<String<32>>,
+    #[serde(alias = "stratumSuggestedDifficulty")]
+    pub pool_suggest_diff: Option<u32>,
+    #[serde(alias = "stratumExtranonceSubscribe")]
+    pub pool_extranonce_sub: Option<bool>,
+    #[serde(alias = "fallbackStratumURL")]
+    pub backup_pool_host: Option<String<64>>,
+    #[serde(alias = "fallbackStratumPort")]
+    pub backup_pool_port: Option<u16>,
+    pub backup_wallet: Option<String<96>>,
+    pub backup_worker: Option<String<24>>,
     #[serde(rename = "fallbackStratumUser")]
-    pub fallback_stratum_user: Option<&'a str>,
-    #[serde(rename = "fallbackStratumPassword")]
-    pub fallback_stratum_password: Option<&'a str>,
-    #[serde(rename = "fallbackStratumSuggestedDifficulty")]
-    pub fallback_stratum_suggested_difficulty: Option<u32>,
-    #[serde(rename = "fallbackStratumExtranonceSubscribe")]
-    pub fallback_stratum_extranonce_subscribe: Option<bool>,
+    pub fallback_stratum_user: Option<String<128>>,
+    #[serde(alias = "fallbackStratumPassword")]
+    pub backup_pool_pw: Option<String<32>>,
+    #[serde(alias = "fallbackStratumSuggestedDifficulty")]
+    pub backup_suggest_diff: Option<u32>,
+    #[serde(alias = "fallbackStratumExtranonceSubscribe")]
+    pub backup_extranonce_sub: Option<bool>,
     pub tz_offset_mins: Option<i16>,
     pub screen_timeout_mins: Option<u8>,
     pub led_enabled: Option<bool>,
-    pub mqtt_host: Option<&'a str>,
+    pub mqtt_host: Option<String<64>>,
     pub mqtt_port: Option<u16>,
-    pub mqtt_topic: Option<&'a str>,
-    pub currency: Option<&'a str>,
+    pub mqtt_topic: Option<String<40>>,
+    pub currency: Option<String<8>>,
     pub accent_rgb: Option<u32>,
     pub auto_brightness: Option<bool>,
     pub brightness: Option<u8>,
-    pub coin: Option<&'a str>,
+    pub coin: Option<String<8>>,
+    #[serde(alias = "flipDisplay")]
     pub flip_display: Option<bool>,
-    #[serde(rename = "flipDisplay")]
-    pub flip_display_camel: Option<bool>,
+    #[serde(alias = "invertColors")]
     pub invert_colors: Option<bool>,
-    #[serde(rename = "invertColors")]
-    pub invert_colors_camel: Option<bool>,
-    pub timezone: Option<&'a str>,
+    pub timezone: Option<String<48>>,
+    #[serde(alias = "nightDim")]
     pub night_dim: Option<bool>,
-    #[serde(rename = "nightDim")]
-    pub night_dim_camel: Option<bool>,
+    #[serde(alias = "nightBrightness")]
     pub night_brightness: Option<u8>,
-    #[serde(rename = "nightBrightness")]
-    pub night_brightness_camel: Option<u8>,
+    #[serde(alias = "nightFade")]
     pub night_fade_mins: Option<u8>,
-    #[serde(rename = "nightFade")]
-    pub night_fade_camel: Option<u8>,
     pub latitude: Option<f32>,
     pub longitude: Option<f32>,
 }
 
 #[derive(Deserialize)]
-struct PoolTestReq<'a> {
-    host: &'a str,
+struct PoolTestReq {
+    host: String<64>,
     port: u16,
 }
 
@@ -152,7 +136,7 @@ pub enum WebAction {
 }
 
 static SSE_ACTIVE: AtomicU32 = AtomicU32::new(0);
-const MAX_SSE_CLIENTS: u32 = 2;
+const MAX_SSE_CLIENTS: u32 = 1;
 
 struct SseGuard;
 impl Drop for SseGuard {
@@ -163,12 +147,6 @@ impl Drop for SseGuard {
 
 const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
 const UPDATE_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/update.html.gz"));
-
-fn write_json_str(out: &mut impl core::fmt::Write, s: &str) {
-    let _ = out.write_char('"');
-    crate::write_json_escaped(out, s);
-    let _ = out.write_char('"');
-}
 
 fn set_str<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
     if dst.as_str() == val || val.len() > dst.capacity() {
@@ -181,7 +159,11 @@ fn set_str<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
 
 pub fn format_probe_json(t: &WebTelemetry, out: &mut String<1536>) {
     out.clear();
-    let _ = out.push_str("{\"version\":\"0.7.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
+    let _ = out.push_str(concat!(
+        "{\"version\":\"",
+        env!("CARGO_PKG_VERSION"),
+        "-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":"
+    ));
     write_json_str(out, &t.worker);
     let _ = out.push_str(",\"ip\":");
     write_json_str(out, &t.ip_str);
@@ -200,7 +182,11 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut String<1536>) {
 
 pub fn format_status_json(t: &WebTelemetry, out: &mut String<1536>) {
     out.clear();
-    let _ = out.push_str("{\"version\":\"0.7.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
+    let _ = out.push_str(concat!(
+        "{\"version\":\"",
+        env!("CARGO_PKG_VERSION"),
+        "-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":"
+    ));
     write_json_str(out, &t.worker);
     let _ = out.push_str(",\"ip\":");
     write_json_str(out, &t.ip_str);
@@ -316,7 +302,7 @@ fn apply_user_split(wallet: &mut String<96>, worker: &mut String<24>, full_user:
         }
     }
     let c1 = set_str(wallet, full_user);
-    let c2 = if !worker.is_empty() {
+    let c2 = if c1 && !worker.is_empty() {
         worker.clear();
         true
     } else {
@@ -326,94 +312,107 @@ fn apply_user_split(wallet: &mut String<96>, worker: &mut String<24>, full_user:
 }
 
 pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bool), ()> {
-    let (patch, _) = serde_json_core::from_str::<ConfigPatch>(json).map_err(|_| ())?;
+    let mut unesc = [0u8; 160];
+    let (patch, _) =
+        serde_json_core::from_str_escaped::<ConfigPatch>(json, &mut unesc).map_err(|_| ())?;
     let mut wifi_changed = false;
     let mut pool_changed = false;
 
-    if let Some(v) = patch.ssid {
+    if let Some(ref v) = patch.ssid {
         if set_str(&mut cfg.ssid, v) {
             wifi_changed = true;
         }
     }
-    if let Some(v) = patch.wifi_pw {
-        if !v.is_empty() && v != "********" && set_str(&mut cfg.wifi_pw, v) {
+    if let Some(ref v) = patch.wifi_pw {
+        if v.as_str() != "********" && set_str(&mut cfg.wifi_pw, v) {
             wifi_changed = true;
         }
     }
-    if let Some(v) = patch.pool_host.or(patch.stratum_url) {
+    if let Some(ref v) = patch.pool_host {
         if set_str(&mut cfg.pool_host, v) {
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.pool_port.or(patch.stratum_port) {
+    if let Some(v) = patch.pool_port {
         if cfg.pool_port != v {
             cfg.pool_port = v;
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.stratum_user {
+    if let Some(ref v) = patch.stratum_user {
         if apply_user_split(&mut cfg.wallet, &mut cfg.worker, v) {
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.wallet {
+    if let Some(ref v) = patch.wallet {
         if set_str(&mut cfg.wallet, v) {
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.worker {
+    if let Some(ref v) = patch.worker {
         if set_str(&mut cfg.worker, v) {
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.pool_pw.or(patch.stratum_password) {
-        if !v.is_empty() && v != "********" && set_str(&mut cfg.pool_pw, v) {
+    if let Some(ref v) = patch.pool_pw {
+        if !v.is_empty() && v.as_str() != "********" && set_str(&mut cfg.pool_pw, v) {
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.pool_suggest_diff.or(patch.stratum_suggested_difficulty) {
+    if let Some(v) = patch.pool_suggest_diff {
         if cfg.pool_suggest_diff != v {
             cfg.pool_suggest_diff = v;
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.pool_extranonce_sub.or(patch.stratum_extranonce_subscribe) {
+    if let Some(v) = patch.pool_extranonce_sub {
         if cfg.pool_extranonce_sub != v {
             cfg.pool_extranonce_sub = v;
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.backup_pool_host.or(patch.fallback_stratum_url) {
-        set_str(&mut cfg.backup_pool_host, v);
-    }
-    if let Some(v) = patch.backup_pool_port.or(patch.fallback_stratum_port) {
-        cfg.backup_pool_port = v;
-    }
-    if let Some(v) = patch.fallback_stratum_user {
-        apply_user_split(&mut cfg.backup_wallet, &mut cfg.backup_worker, v);
-    }
-    if let Some(v) = patch.backup_wallet {
-        set_str(&mut cfg.backup_wallet, v);
-    }
-    if let Some(v) = patch.backup_worker {
-        set_str(&mut cfg.backup_worker, v);
-    }
-    if let Some(v) = patch.backup_pool_pw.or(patch.fallback_stratum_password) {
-        if !v.is_empty() && v != "********" {
-            set_str(&mut cfg.backup_pool_pw, v);
+    if let Some(ref v) = patch.backup_pool_host {
+        if set_str(&mut cfg.backup_pool_host, v) {
+            pool_changed = true;
         }
     }
-    if let Some(v) = patch
-        .backup_suggest_diff
-        .or(patch.fallback_stratum_suggested_difficulty)
-    {
-        cfg.backup_suggest_diff = v;
+    if let Some(v) = patch.backup_pool_port {
+        if cfg.backup_pool_port != v {
+            cfg.backup_pool_port = v;
+            pool_changed = true;
+        }
     }
-    if let Some(v) = patch
-        .backup_extranonce_sub
-        .or(patch.fallback_stratum_extranonce_subscribe)
-    {
-        cfg.backup_extranonce_sub = v;
+    if let Some(ref v) = patch.fallback_stratum_user {
+        if apply_user_split(&mut cfg.backup_wallet, &mut cfg.backup_worker, v) {
+            pool_changed = true;
+        }
+    }
+    if let Some(ref v) = patch.backup_wallet {
+        if set_str(&mut cfg.backup_wallet, v) {
+            pool_changed = true;
+        }
+    }
+    if let Some(ref v) = patch.backup_worker {
+        if set_str(&mut cfg.backup_worker, v) {
+            pool_changed = true;
+        }
+    }
+    if let Some(ref v) = patch.backup_pool_pw {
+        if !v.is_empty() && v.as_str() != "********" && set_str(&mut cfg.backup_pool_pw, v) {
+            pool_changed = true;
+        }
+    }
+    if let Some(v) = patch.backup_suggest_diff {
+        if cfg.backup_suggest_diff != v {
+            cfg.backup_suggest_diff = v;
+            pool_changed = true;
+        }
+    }
+    if let Some(v) = patch.backup_extranonce_sub {
+        if cfg.backup_extranonce_sub != v {
+            cfg.backup_extranonce_sub = v;
+            pool_changed = true;
+        }
     }
     if let Some(v) = patch.tz_offset_mins {
         cfg.tz_offset_mins = v.clamp(-720, 840);
@@ -424,16 +423,16 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bo
     if let Some(v) = patch.led_enabled {
         cfg.led_enabled = v;
     }
-    if let Some(v) = patch.mqtt_host {
+    if let Some(ref v) = patch.mqtt_host {
         set_str(&mut cfg.mqtt_host, v);
     }
     if let Some(v) = patch.mqtt_port {
         cfg.mqtt_port = v;
     }
-    if let Some(v) = patch.mqtt_topic {
+    if let Some(ref v) = patch.mqtt_topic {
         set_str(&mut cfg.mqtt_topic, v);
     }
-    if let Some(v) = patch.currency {
+    if let Some(ref v) = patch.currency {
         set_str(&mut cfg.currency, v);
     }
     if let Some(v) = patch.accent_rgb {
@@ -445,32 +444,41 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bo
     if let Some(v) = patch.brightness {
         cfg.brightness = v.clamp(1, 100);
     }
-    if let Some(v) = patch.coin {
+    if let Some(ref v) = patch.coin {
         set_str(&mut cfg.coin, v);
     }
-    if let Some(v) = patch.flip_display.or(patch.flip_display_camel) {
+    if let Some(v) = patch.flip_display {
         cfg.flip_display = v;
     }
-    if let Some(v) = patch.invert_colors.or(patch.invert_colors_camel) {
+    if let Some(v) = patch.invert_colors {
         cfg.invert_colors = v;
     }
-    if let Some(v) = patch.timezone {
+    if let Some(ref v) = patch.timezone {
         set_str(&mut cfg.timezone, v);
+        if (v.eq_ignore_ascii_case("UTC") || v.eq_ignore_ascii_case("UTC0"))
+            && patch.tz_offset_mins.is_none()
+        {
+            cfg.tz_offset_mins = 0;
+        }
     }
-    if let Some(v) = patch.night_dim.or(patch.night_dim_camel) {
+    if let Some(v) = patch.night_dim {
         cfg.night_dim = v;
     }
-    if let Some(v) = patch.night_brightness.or(patch.night_brightness_camel) {
+    if let Some(v) = patch.night_brightness {
         cfg.night_brightness = v.clamp(1, 100);
     }
-    if let Some(v) = patch.night_fade_mins.or(patch.night_fade_camel) {
+    if let Some(v) = patch.night_fade_mins {
         cfg.night_fade_mins = v.min(120);
     }
     if let Some(v) = patch.latitude {
-        cfg.latitude = v.clamp(-90.0, 90.0);
+        if v.is_finite() {
+            cfg.latitude = v.clamp(-90.0, 90.0);
+        }
     }
     if let Some(v) = patch.longitude {
-        cfg.longitude = v.clamp(-180.0, 180.0);
+        if v.is_finite() {
+            cfg.longitude = v.clamp(-180.0, 180.0);
+        }
     }
 
     Ok((wifi_changed, pool_changed))
@@ -507,15 +515,17 @@ async fn write_http_response(
     write_http_response_inner(sock, status, content_type, false, body).await;
 }
 
-pub async fn run_http_server<F, S, G, H>(
+pub async fn run_http_server<F, C, S, G, H>(
     stack: Stack<'static>,
-    get_state: F,
+    get_tel: F,
+    get_cfg: C,
     get_scan: S,
     mut on_action: G,
     mut on_ota: H,
 ) -> !
 where
-    F: Fn() -> (WebTelemetry, MinerConfig),
+    F: Fn() -> WebTelemetry,
+    C: Fn() -> MinerConfig,
     S: Fn() -> String<512>,
     G: FnMut(WebAction),
     H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>) -> Result<usize, &'static str>,
@@ -560,7 +570,7 @@ where
                             break;
                         }
                         let cl = crate::parse_content_length(&req_buf[..hdr_end]);
-                        if total >= hdr_end + cl {
+                        if total >= hdr_end.saturating_add(cl) {
                             break;
                         }
                     }
@@ -577,6 +587,7 @@ where
             let method = parts.next().unwrap_or("");
             let raw_path = parts.next().unwrap_or("/");
             let path = raw_path.split('?').next().unwrap_or("/");
+            let cl_hdr = crate::parse_content_length(&req_buf[..hdr_end_pos]);
 
             match (method, path) {
                 ("GET", "/") => {
@@ -590,7 +601,7 @@ where
                     .await;
                 }
                 ("GET", "/probe") => {
-                    let (tel, _) = get_state();
+                    let tel = get_tel();
                     json_buf.clear();
                     format_probe_json(&tel, &mut json_buf);
                     write_http_response(
@@ -602,7 +613,7 @@ where
                     .await;
                 }
                 ("GET", "/api/status") | ("GET", "/status") => {
-                    let (tel, _) = get_state();
+                    let tel = get_tel();
                     json_buf.clear();
                     format_status_json(&tel, &mut json_buf);
                     write_http_response(
@@ -614,7 +625,7 @@ where
                     .await;
                 }
                 ("GET", "/api/config") => {
-                    let (_, cfg) = get_state();
+                    let cfg = get_cfg();
                     format_config_json(&cfg, &mut json_buf);
                     write_http_response(
                         &mut sock,
@@ -626,27 +637,46 @@ where
                 }
                 ("POST", "/api/config") => {
                     if let Some(hdr_end) = crate::find_http_header_end(&req_buf[..total]) {
-                        let body = core::str::from_utf8(&req_buf[hdr_end..total]).unwrap_or("");
-                        let mut p: String<1536> = String::new();
-                        if serde_json_core::from_str::<ConfigPatch>(body).is_ok()
-                            && p.push_str(body).is_ok()
-                        {
-                            on_action(WebAction::UpdateConfig { patch_json: p });
+                        let body_end = if cl_hdr > 0 {
+                            hdr_end.saturating_add(cl_hdr).min(total)
+                        } else {
+                            total
+                        };
+                        if cl_hdr > 0 && total < hdr_end.saturating_add(cl_hdr) {
                             write_http_response(
                                 &mut sock,
-                                "200 OK",
+                                "413 Payload Too Large",
                                 "application/json",
-                                b"{\"ok\":true}",
+                                b"{\"error\":\"body truncated or oversized\"}",
                             )
                             .await;
                         } else {
-                            write_http_response(
-                                &mut sock,
-                                "400 Bad Request",
-                                "application/json",
-                                b"{\"error\":\"invalid or oversized json\"}",
-                            )
-                            .await;
+                            let body = core::str::from_utf8(&req_buf[hdr_end..body_end]).unwrap_or("");
+                            json_buf.clear();
+                            let mut unesc = [0u8; 160];
+                            if serde_json_core::from_str_escaped::<ConfigPatch>(body, &mut unesc)
+                                .is_ok()
+                                && json_buf.push_str(body).is_ok()
+                            {
+                                on_action(WebAction::UpdateConfig {
+                                    patch_json: json_buf.clone(),
+                                });
+                                write_http_response(
+                                    &mut sock,
+                                    "200 OK",
+                                    "application/json",
+                                    b"{\"ok\":true}",
+                                )
+                                .await;
+                            } else {
+                                write_http_response(
+                                    &mut sock,
+                                    "400 Bad Request",
+                                    "application/json",
+                                    b"{\"error\":\"invalid or oversized json\"}",
+                                )
+                                .await;
+                            }
                         }
                     } else {
                         write_http_response(
@@ -669,11 +699,15 @@ where
                     .await;
                 }
                 ("GET", "/api/system/update") => {
-                    let (tel, _) = get_state();
+                    let tel = get_tel();
                     json_buf.clear();
                     let _ = write!(
                         json_buf,
-                        "{{\"boardModel\":\"ESP32-2432S028R\",\"hasDualOta\":{},\"version\":\"0.7.0-rs\",\"slot\":\"{}\"}}",
+                        concat!(
+                            "{{\"boardModel\":\"ESP32-2432S028R\",\"hasDualOta\":{},\"version\":\"",
+                            env!("CARGO_PKG_VERSION"),
+                            "-rs\",\"slot\":\"{}\"}}"
+                        ),
                         tel.has_dual_ota, tel.ota_slot
                     );
                     write_http_response(
@@ -686,12 +720,9 @@ where
                 }
                 ("POST", "/update") => {
                     if let Some(hdr_end) = crate::find_http_header_end(&req_buf[..total]) {
-                        let hdr_str = core::str::from_utf8(&req_buf[..hdr_end]).unwrap_or("");
-                        if hdr_str.lines().any(|l| {
-                            l.len() > 7
-                                && l[..7].eq_ignore_ascii_case("expect:")
-                                && l[7..].trim().eq_ignore_ascii_case("100-continue")
-                        }) {
+                        if crate::find_http_header(&req_buf[..hdr_end], "expect")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+                        {
                             let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
                             let _ = sock.flush().await;
                         }
@@ -743,14 +774,7 @@ where
                         .and_then(|h| core::str::from_utf8(&req_buf[h..total]).ok())
                         .unwrap_or("");
                     if let Ok((req, _)) = serde_json_core::from_str::<PoolTestReq>(body) {
-                        let ip_opt: Option<IpAddress> = match req.host.parse() {
-                            Ok(ip) => Some(ip),
-                            Err(_) => stack
-                                .dns_query(req.host, DnsQueryType::A)
-                                .await
-                                .ok()
-                                .and_then(|a| a.first().copied()),
-                        };
+                        let ip_opt = crate::resolve_host(stack, req.host.as_str()).await;
                         json_buf.clear();
                         if let Some(ip) = ip_opt {
                             let mut trx = [0u8; 256];
@@ -807,9 +831,12 @@ where
                 }
                 ("POST", "/api/screen") => {
                     let body = crate::find_http_header_end(&req_buf[..total])
-                        .and_then(|h| core::str::from_utf8(&req_buf[h..total]).ok())
+                        .and_then(|h| {
+                            let end = if cl_hdr > 0 { h.saturating_add(cl_hdr).min(total) } else { total };
+                            core::str::from_utf8(&req_buf[h..end]).ok()
+                        })
                         .unwrap_or("");
-                    let (tel, _) = get_state();
+                    let tel = get_tel();
                     let next = serde_json_core::from_str::<ScreenReq>(body)
                         .ok()
                         .and_then(|(r, _)| r.on)
@@ -826,12 +853,12 @@ where
                     .await;
                 }
                 ("GET", "/events") => {
-                    let cur_sse = SSE_ACTIVE.load(Ordering::Acquire);
-                    if cur_sse >= MAX_SSE_CLIENTS
-                        || SSE_ACTIVE
-                            .compare_exchange(cur_sse, cur_sse + 1, Ordering::AcqRel, Ordering::Acquire)
-                            .is_err()
-                    {
+                    let claimed = SSE_ACTIVE
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                            (c < MAX_SSE_CLIENTS).then_some(c + 1)
+                        })
+                        .is_ok();
+                    if !claimed {
                         write_http_response(
                             &mut sock,
                             "503 Service Unavailable",
@@ -847,12 +874,12 @@ where
                             .await
                             .is_ok()
                         {
-                            let (init_tel, _) = get_state();
+                            let init_tel = get_tel();
                             let mut prev_ok = init_tel.shares_ok;
                             let mut prev_blk = init_tel.blocks_found;
                             let mut sse_rx = [0u8; 64];
-                            loop {
-                                let (tel, _) = get_state();
+                            'sse: loop {
+                                let tel = get_tel();
                                 if tel.shares_ok > prev_ok {
                                     prev_ok = tel.shares_ok;
                                     json_buf.clear();
@@ -886,15 +913,23 @@ where
                                 {
                                     break;
                                 }
-                                match embassy_futures::select::select(
-                                    Timer::after(Duration::from_secs(2)),
-                                    sock.read(&mut sse_rx),
-                                )
-                                .await
-                                {
-                                    embassy_futures::select::Either::Second(Ok(0))
-                                    | embassy_futures::select::Either::Second(Err(_)) => break,
-                                    _ => {}
+                                let deadline = Instant::now() + Duration::from_secs(2);
+                                loop {
+                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                    if rem.as_ticks() == 0 {
+                                        break;
+                                    }
+                                    match embassy_futures::select::select(
+                                        Timer::after(rem),
+                                        sock.read(&mut sse_rx),
+                                    )
+                                    .await
+                                    {
+                                        embassy_futures::select::Either::First(()) => break,
+                                        embassy_futures::select::Either::Second(Ok(0))
+                                        | embassy_futures::select::Either::Second(Err(_)) => break 'sse,
+                                        embassy_futures::select::Either::Second(Ok(_)) => {}
+                                    }
                                 }
                                 if !stack.is_link_up() {
                                     break;
@@ -953,26 +988,17 @@ where
         }
 
         sock.close();
-        Timer::after(Duration::from_millis(10)).await;
+        Timer::after(Duration::from_millis(2)).await;
     }
 }
 
 fn parse_boundary(hdr_bytes: &[u8]) -> Option<&str> {
-    let s = core::str::from_utf8(hdr_bytes).ok()?;
-    for line in s.lines() {
-        if line.len() > 13 && line[..13].eq_ignore_ascii_case("content-type:") {
-            let lower_idx = line
-                .as_bytes()
-                .windows(9)
-                .position(|w| w.eq_ignore_ascii_case(b"boundary="));
-            if let Some(idx) = lower_idx {
-                let raw_b = line[idx + 9..].split(';').next().unwrap_or("");
-                let b = raw_b.trim().trim_matches('"');
-                if !b.is_empty() {
-                    return Some(b);
-                }
-            }
-        }
-    }
-    None
+    let ct = crate::find_http_header(hdr_bytes, "content-type")?;
+    let idx = ct
+        .as_bytes()
+        .windows(9)
+        .position(|w| w.eq_ignore_ascii_case(b"boundary="))?;
+    let raw_b = ct[idx + 9..].split(';').next().unwrap_or("");
+    let b = raw_b.trim().trim_matches('"');
+    if b.is_empty() { None } else { Some(b) }
 }

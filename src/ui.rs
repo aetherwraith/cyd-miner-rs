@@ -168,6 +168,21 @@ fn format_solo_odds(total_khs: f32, net_diff: f64, out: &mut String<16>) {
     }
 }
 
+fn format_diff_compact(diff: f64, out: &mut String<14>) {
+    out.clear();
+    if diff >= 1_000_000_000_000.0 {
+        let _ = write!(out, "{:.2}T", diff / 1_000_000_000_000.0);
+    } else if diff >= 1_000_000_000.0 {
+        let _ = write!(out, "{:.2}G", diff / 1_000_000_000.0);
+    } else if diff >= 1_000_000.0 {
+        let _ = write!(out, "{:.2}M", diff / 1_000_000.0);
+    } else if diff >= 1000.0 {
+        let _ = write!(out, "{:.2}K", diff / 1000.0);
+    } else {
+        let _ = write!(out, "{:.2}", diff);
+    }
+}
+
 /// Draw the full 320x240 frame (used on boot and tab switch).
 pub fn draw_full<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     disp.clear(BG)?;
@@ -240,16 +255,24 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
     snap: &UiSnapshot,
     prev: Option<&UiSnapshot>,
 ) -> Result<(), D::Error> {
-    let hdr_dirty = prev.map_or(true, |p| {
-        p.ap_mode != snap.ap_mode
-            || p.pool_connected != snap.pool_connected
-            || p.using_backup != snap.using_backup
-            || p.wifi_connected != snap.wifi_connected
-            || p.clock_hhmm != snap.clock_hhmm
-            || (snap.clock_hhmm.is_none() && p.uptime_secs != snap.uptime_secs)
-    });
-    if hdr_dirty {
-        draw_header_status(disp, snap)?;
+    let hdr_worker_dirty = prev.map_or(false, |p| p.worker != snap.worker || p.accent != snap.accent);
+    if hdr_worker_dirty {
+        draw_header(disp, snap)?;
+    } else {
+        let hdr_dirty = prev.map_or(true, |p| {
+            p.ap_mode != snap.ap_mode
+                || p.pool_connected != snap.pool_connected
+                || p.using_backup != snap.using_backup
+                || p.wifi_connected != snap.wifi_connected
+                || p.clock_hhmm != snap.clock_hhmm
+                || (snap.clock_hhmm.is_none() && p.uptime_secs != snap.uptime_secs)
+        });
+        if hdr_dirty {
+            draw_header_status(disp, snap)?;
+        }
+    }
+    if prev.map_or(false, |p| p.pool_host != snap.pool_host) {
+        draw_footer(disp, snap)?;
     }
 
     match snap.tab {
@@ -430,39 +453,36 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 } else {
                     snap.best_diff
                 };
-                if show_best >= 1000.0 {
-                    let _ = write!(bd, "{:.2}K", show_best / 1000.0);
-                } else {
-                    let _ = write!(bd, "{:.2}", show_best);
-                }
+                format_diff_compact(show_best, &mut bd);
                 Text::new(
                     bd.as_str(),
                     Point::new(119, 165),
                     MonoTextStyle::new(&FONT_9X15_BOLD, GOLD),
                 )
                 .draw(disp)?;
-                let mut ab: String<16> = String::new();
-                if snap.best_diff >= 1000.0 {
-                    let _ = write!(ab, "all {:.1}K", snap.best_diff / 1000.0);
-                } else {
-                    let _ = write!(ab, "all {:.2}", snap.best_diff);
-                }
-                Text::new(ab.as_str(), Point::new(119, 185), lbl_style).draw(disp)?;
+                let mut ab_val: String<14> = String::new();
+                format_diff_compact(snap.best_diff, &mut ab_val);
+                let mut ab: String<18> = String::new();
+                let _ = write!(ab, "all {}", ab_val);
+                Text::new(crate::prefix_chars(ab.as_str(), 14), Point::new(119, 185), lbl_style).draw(disp)?;
             }
 
             let jobs_dirty = prev.map_or(true, |p| {
                 p.jobs_recv != snap.jobs_recv || p.ip_str != snap.ip_str
             });
             if jobs_dirty {
-                Rectangle::new(Point::new(222, 150), Size::new(86, 40))
+                Rectangle::new(Point::new(219, 150), Size::new(92, 40))
                     .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                     .draw(disp)?;
                 let mut jb: String<14> = String::new();
                 let _ = write!(jb, "#{}", snap.jobs_recv);
-                Text::new(jb.as_str(), Point::new(224, 165), val_style).draw(disp)?;
-                let ip_len = snap.ip_str.len().min(14);
-                Text::new(&snap.ip_str.as_str()[..ip_len], Point::new(224, 185), lbl_style)
-                    .draw(disp)?;
+                Text::new(jb.as_str(), Point::new(221, 165), val_style).draw(disp)?;
+                Text::new(
+                    crate::prefix_chars(&snap.ip_str, 15),
+                    Point::new(221, 185),
+                    lbl_style,
+                )
+                .draw(disp)?;
             }
         }
         ScreenTab::Bench => {
@@ -505,10 +525,9 @@ fn draw_header<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
     let badge_style = MonoTextStyle::new(&FONT_7X13_BOLD, BG);
     Text::with_alignment("CYD-RS", Point::new(38, 17), badge_style, Alignment::Center).draw(disp)?;
 
-    // Worker name (clamped to 15 chars to avoid colliding with status dot)
+    // Worker name (clamped safely to 15 chars to avoid colliding with status dot)
     let worker_style = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
-    let w_len = snap.worker.len().min(15);
-    Text::new(&snap.worker.as_str()[..w_len], Point::new(78, 18), worker_style).draw(disp)?;
+    Text::new(crate::prefix_chars(&snap.worker, 15), Point::new(78, 18), worker_style).draw(disp)?;
 
     draw_header_status(disp, snap)?;
     Ok(())
@@ -610,18 +629,16 @@ fn draw_ap_setup<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot)
     Rectangle::new(Point::new(14, 42), Size::new(132, 132))
         .into_styled(PrimitiveStyle::with_fill(Rgb565::WHITE))
         .draw(disp)?;
-    for (r, &row_bits) in AP_QR_29.iter().enumerate() {
-        for c in 0..29usize {
-            if (row_bits >> c) & 1 != 0 {
-                Rectangle::new(
-                    Point::new(22 + (c as i32) * 4, 50 + (r as i32) * 4),
-                    Size::new(4, 4),
-                )
-                .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
-                .draw(disp)?;
-            }
+    let qr_pixels = (0..(116usize * 116usize)).map(|i| {
+        let r = (i / 116) / 4;
+        let c = (i % 116) / 4;
+        if (AP_QR_29[r] >> c) & 1 != 0 {
+            Rgb565::BLACK
+        } else {
+            Rgb565::WHITE
         }
-    }
+    });
+    disp.fill_contiguous(&Rectangle::new(Point::new(22, 50), Size::new(116, 116)), qr_pixels)?;
     Text::new(
         "Open AP (no pass)",
         Point::new(26, 188),
@@ -647,7 +664,12 @@ fn draw_info<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     let hdr = MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent);
     let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
     let mut_s = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
-    Text::new("CYD-MINER-RS v0.7.0", Point::new(16, 54), hdr).draw(disp)?;
+    Text::new(
+        concat!("CYD-MINER-RS v", env!("CARGO_PKG_VERSION")),
+        Point::new(16, 54),
+        hdr,
+    )
+    .draw(disp)?;
 
     let mut line: String<48> = String::new();
     let _ = write!(
@@ -668,8 +690,7 @@ fn draw_info<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     Text::new(line.as_str(), Point::new(16, 100), txt).draw(disp)?;
 
     line.clear();
-    let ph_len = snap.pool_host.len().min(26);
-    let _ = write!(line, "Pool: {}:{}", &snap.pool_host.as_str()[..ph_len], snap.pool_port);
+    let _ = write!(line, "Pool: {}:{}", crate::prefix_chars(&snap.pool_host, 26), snap.pool_port);
     Text::new(line.as_str(), Point::new(16, 122), txt).draw(disp)?;
 
     line.clear();
@@ -689,8 +710,7 @@ fn draw_footer<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
         .draw(disp)?;
 
     let pool_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
-    let ph_len = snap.pool_host.len().min(25);
-    Text::new(&snap.pool_host.as_str()[..ph_len], Point::new(8, 226), pool_style).draw(disp)?;
+    Text::new(crate::prefix_chars(&snap.pool_host, 25), Point::new(8, 226), pool_style).draw(disp)?;
 
     let tabs = [
         (ScreenTab::Dash, "DASH", 174),

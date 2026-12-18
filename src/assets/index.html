@@ -136,7 +136,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div class="sec-h"><span>WiFi, Coin &amp; Time</span></div>
     <div><label for="f_ssid">WiFi SSID</label><div style="display:flex;gap:6px"><input id="f_ssid"><select id="f_scan" style="width:110px;padding:6px;font-size:12px"><option value="">Scan...</option></select></div></div>
     <div><label for="f_wpw">WiFi Password</label><input id="f_wpw" type="password" placeholder="leave blank to keep"></div>
-    <div><label for="f_tzs">Timezone (IANA / POSIX)</label><input id="f_tzs" list="tzl" placeholder="Europe/London or UTC0"><datalist id="tzl"><option value="UTC0"><option value="Europe/London"><option value="Europe/Paris"><option value="Europe/Berlin"><option value="Europe/Rome"><option value="Europe/Madrid"><option value="Europe/Athens"><option value="America/New_York"><option value="America/Chicago"><option value="America/Denver"><option value="America/Los_Angeles"><option value="America/Sao_Paulo"><option value="Asia/Tokyo"><option value="Asia/Shanghai"><option value="Asia/Singapore"><option value="Asia/Kolkata"><option value="Asia/Dubai"><option value="Australia/Sydney"><option value="Australia/Perth"><option value="Pacific/Auckland"></datalist></div>
+    <div><label for="f_tzs">Timezone (IANA / POSIX) <a href="#" onclick="useLoc();return false" style="color:var(--cyan);text-decoration:none;float:right">Auto TZ/Loc</a></label><input id="f_tzs" list="tzl" placeholder="Europe/London or UTC0"><datalist id="tzl"><option value="UTC0"><option value="Europe/London"><option value="Europe/Paris"><option value="Europe/Berlin"><option value="Europe/Rome"><option value="Europe/Madrid"><option value="Europe/Athens"><option value="America/New_York"><option value="America/Chicago"><option value="America/Denver"><option value="America/Los_Angeles"><option value="America/Sao_Paulo"><option value="Asia/Tokyo"><option value="Asia/Shanghai"><option value="Asia/Singapore"><option value="Asia/Kolkata"><option value="Asia/Dubai"><option value="Australia/Sydney"><option value="Australia/Perth"><option value="Pacific/Auckland"></datalist></div>
     <div><label for="f_tz">Legacy Offset (mins)</label><input id="f_tz" type="number"></div>
     <div><label for="f_cur">Fiat Currency</label><select id="f_cur"><option value="gbp">GBP (&pound;)</option><option value="usd">USD ($)</option><option value="eur">EUR (&euro;)</option></select></div>
     <div><label for="f_coin">Coin Feed</label><select id="f_coin"><option value="auto">Auto (Pool / Addr)</option><option value="btc">BTC (Bitcoin)</option><option value="bch">BCH (Bitcoin Cash)</option></select></div>
@@ -233,28 +233,31 @@ function startLive(){
     if(!pollTimer){poll();pollTimer=setInterval(poll,2000);}
   };
 }
+function numOr(v,d){const n=parseFloat(v);return Number.isFinite(n)?n:d;}
 function fillForm(c){
   $('f_ssid').value=c.ssid||'';$('f_wpw').value='';
-  $('f_ph').value=c.pool_host||'';$('f_pp').value=c.pool_port||3351;
+  $('f_ph').value=c.pool_host||c.stratumURL||'';$('f_pp').value=c.pool_port||c.stratumPort||3351;
   $('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';$('f_pw').value='';
-  $('f_sd').value=c.pool_suggest_diff||0;$('f_es').checked=!!c.pool_extranonce_sub;
-  $('f_bh').value=c.backup_pool_host||'';$('f_bp').value=c.backup_pool_port||3333;
+  $('f_sd').value=c.pool_suggest_diff??0;$('f_es').checked=!!c.pool_extranonce_sub;
+  $('f_bh').value=c.backup_pool_host||c.fallbackStratumURL||'';$('f_bp').value=c.backup_pool_port||c.fallbackStratumPort||3333;
   $('f_bw').value=c.backup_wallet||'';$('f_bk').value=c.backup_worker||'';$('f_bpw').value='';
-  $('f_bsd').value=c.backup_suggest_diff||0;$('f_bes').checked=!!c.backup_extranonce_sub;
-  $('f_tzs').value=c.timezone||'UTC0';$('f_tz').value=c.tz_offset_mins||0;
-  $('f_to').value=c.screen_timeout_mins||0;
-  const br=c.brightness||25;$('f_br').value=br;$('f_br_v').textContent=br+'%';
+  $('f_bsd').value=c.backup_suggest_diff??0;$('f_bes').checked=!!c.backup_extranonce_sub;
+  $('f_tzs').value=c.timezone||'UTC0';$('f_tz').value=c.tz_offset_mins??0;
+  $('f_to').value=c.screen_timeout_mins??0;
+  const br=c.brightness??25;$('f_br').value=br;$('f_br_v').textContent=br+'%';
   if(c.accent){$('f_ac').value=c.accent;document.documentElement.style.setProperty('--cyan',c.accent);}
   if(c.currency)$('f_cur').value=c.currency.toLowerCase();
   if(c.coin)$('f_coin').value=c.coin.toLowerCase();
   $('f_ab').checked=c.auto_brightness!==false;
-  $('f_fl').checked=!!c.flip_display;$('f_inv').checked=!!c.invert_colors;
-  $('f_nd').checked=!!c.night_dim;$('f_nbr').value=c.night_brightness||8;
-  $('f_nf').value=c.night_fade_mins!=null?c.night_fade_mins:30;
-  $('f_lat').value=c.latitude!=null?c.latitude:51.5074;
-  $('f_lon').value=c.longitude!=null?c.longitude:-0.1278;
+  $('f_fl').checked=!!(c.flip_display??c.flipDisplay);$('f_inv').checked=!!(c.invert_colors??c.invertColors);
+  $('f_nd').checked=!!(c.night_dim??c.nightDim);$('f_nbr').value=c.night_brightness??c.nightBrightness??8;
+  $('f_nf').value=c.night_fade_mins??c.nightFade??30;
+  $('f_lat').value=c.latitude??51.5074;
+  $('f_lon').value=c.longitude??-0.1278;
 }
-async function loadCfg(){const r=await fetch('/api/config');fillForm(await r.json());}
+async function loadCfg(){
+  try{const r=await fetch('/api/config');if(r.ok)fillForm(await r.json());}catch(e){$('msg').textContent='Config load failed';}
+}
 async function testPool(hId,pId,outId){
   const host=$(hId).value.trim(),port=+$(pId).value||3333,el=$(outId);
   if(!host){el.textContent='(empty)';return;}
@@ -274,45 +277,56 @@ async function loadScan(){
   }catch(e){}
 }
 $('f_scan').onchange=e=>{if(e.target.value)$('f_ssid').value=e.target.value;};
+function useLoc(){
+  try{const tz=Intl.DateTimeFormat().resolvedOptions().timeZone;if(tz)$('f_tzs').value=tz;}catch(e){}
+  if(navigator.geolocation){navigator.geolocation.getCurrentPosition(p=>{$('f_lat').value=p.coords.latitude.toFixed(4);$('f_lon').value=p.coords.longitude.toFixed(4);$('msg').textContent='Location updated — click Save';},()=>{},{timeout:5000});}
+}
 $('cfg').onsubmit=async e=>{
   e.preventDefault();
   const acHex=$('f_ac').value.replace('#','');
+  const acNum=parseInt(acHex,16);
   const body={
     ssid:$('f_ssid').value,
-    pool_host:$('f_ph').value,pool_port:+$('f_pp').value,
+    pool_host:$('f_ph').value,pool_port:Math.max(1,numOr($('f_pp').value,3351)|0),
     wallet:$('f_wl').value,worker:$('f_wk').value,
-    pool_suggest_diff:+$('f_sd').value||0,pool_extranonce_sub:$('f_es').checked,
-    backup_pool_host:$('f_bh').value,backup_pool_port:+$('f_bp').value||3333,
+    pool_suggest_diff:Math.max(0,numOr($('f_sd').value,0)|0),pool_extranonce_sub:$('f_es').checked,
+    backup_pool_host:$('f_bh').value,backup_pool_port:Math.max(1,numOr($('f_bp').value,3333)|0),
     backup_wallet:$('f_bw').value,backup_worker:$('f_bk').value,
-    backup_suggest_diff:+$('f_bsd').value||0,backup_extranonce_sub:$('f_bes').checked,
-    timezone:$('f_tzs').value.trim()||'UTC0',tz_offset_mins:+$('f_tz').value||0,
-    screen_timeout_mins:+$('f_to').value||0,brightness:+$('f_br').value||25,
-    accent_rgb:parseInt(acHex,16)||0xf2fe,currency:$('f_cur').value,coin:$('f_coin').value,
+    backup_suggest_diff:Math.max(0,numOr($('f_bsd').value,0)|0),backup_extranonce_sub:$('f_bes').checked,
+    timezone:$('f_tzs').value.trim()||'UTC0',tz_offset_mins:numOr($('f_tz').value,0)|0,
+    screen_timeout_mins:Math.max(0,numOr($('f_to').value,0)|0),brightness:Math.max(1,numOr($('f_br').value,25)|0),
+    accent_rgb:Number.isFinite(acNum)?acNum:0xf2fe,currency:$('f_cur').value,coin:$('f_coin').value,
     auto_brightness:$('f_ab').checked,flip_display:$('f_fl').checked,invert_colors:$('f_inv').checked,
-    night_dim:$('f_nd').checked,night_brightness:+$('f_nbr').value||8,night_fade_mins:+$('f_nf').value||30,
-    latitude:parseFloat($('f_lat').value)||0,longitude:parseFloat($('f_lon').value)||0
+    night_dim:$('f_nd').checked,night_brightness:Math.max(1,numOr($('f_nbr').value,8)|0),night_fade_mins:Math.max(0,numOr($('f_nf').value,30)|0),
+    latitude:numOr($('f_lat').value,51.5074),longitude:numOr($('f_lon').value,-0.1278)
   };
   if($('f_wpw').value)body.wifi_pw=$('f_wpw').value;
   if($('f_pw').value)body.pool_pw=$('f_pw').value;
   if($('f_bpw').value)body.backup_pool_pw=$('f_bpw').value;
   document.documentElement.style.setProperty('--cyan',$('f_ac').value);
-  const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  $('msg').textContent=r.ok?'Saved!':'Error';setTimeout(()=>$('msg').textContent='',2500);
+  try{
+    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    $('msg').textContent=r.ok?'Saved!':'Error ('+r.status+')';
+  }catch(err){$('msg').textContent='Save failed';}
+  setTimeout(()=>$('msg').textContent='',2500);
 };
 async function exportCfg(){
-  const r=await fetch('/api/config');const t=await r.text();
-  const a=document.createElement('a');
-  a.href=URL.createObjectURL(new Blob([t],{type:'application/json'}));
-  a.download='cyd-miner-config.json';a.click();
+  try{
+    const r=await fetch('/api/config');if(!r.ok)throw 0;
+    const t=await r.text(),u=URL.createObjectURL(new Blob([t],{type:'application/json'}));
+    const a=document.createElement('a');a.href=u;a.download='cyd-miner-config.json';a.click();
+    setTimeout(()=>URL.revokeObjectURL(u),1000);
+  }catch(e){$('msg').textContent='Export failed';}
 }
 $('imp').onchange=async e=>{
   const f=e.target.files[0];if(!f)return;
   try{const c=JSON.parse(await f.text());fillForm(c);$('msg').textContent='Loaded JSON — click Save';}catch(err){$('msg').textContent='Invalid JSON';}
+  e.target.value='';
 };
-async function toggleScr(){const r=await fetch('/api/screen',{method:'POST'});if(r.ok){const d=await r.json();$('scrBtn').textContent=d.screen_on?'Screen: ON':'Screen: OFF';}}
-async function ident(){await fetch('/api/identify',{method:'POST'});$('msg').textContent='Identifying 10s...';setTimeout(()=>$('msg').textContent='',2500);}
-async function rebootDev(){await fetch('/api/reboot',{method:'POST'});$('msg').textContent='Rebooting...';}
-async function resetDev(){if(!confirm('Factory reset WiFi & stats?'))return;await fetch('/api/reset',{method:'POST'});$('msg').textContent='Resetting...';}
+async function toggleScr(){try{const r=await fetch('/api/screen',{method:'POST'});if(r.ok){const d=await r.json();$('scrBtn').textContent=d.screen_on?'Screen: ON':'Screen: OFF';}}catch(e){}}
+async function ident(){try{const r=await fetch('/api/identify',{method:'POST'});$('msg').textContent=r.ok?'Identifying 10s...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',2500);}
+async function rebootDev(){try{const r=await fetch('/api/reboot',{method:'POST'});$('msg').textContent=r.ok?'Rebooting...':'Failed';}catch(e){$('msg').textContent='Error';}}
+async function resetDev(){if(!confirm('Factory reset WiFi & stats?'))return;try{const r=await fetch('/api/reset',{method:'POST'});$('msg').textContent=r.ok?'Resetting...':'Failed';}catch(e){$('msg').textContent='Error';}}
 loadCfg();loadScan();poll();startLive();
 </script>
 </body>
