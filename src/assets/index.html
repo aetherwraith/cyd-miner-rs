@@ -137,6 +137,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_to">Screen Timeout (mins)</label><input id="f_to" type="number"></div>
     <div><label for="f_ac">Accent / LED Colour</label><input id="f_ac" type="color" value="#00f2fe"></div>
     <div><label for="f_cur">Fiat Currency</label><select id="f_cur" style="width:100%;background:rgba(6,9,16,.85);border:1px solid var(--bd);color:var(--txt);padding:9px 11px;border-radius:8px;font-family:var(--mono);font-size:13px"><option value="gbp">GBP (&pound;)</option><option value="usd">USD ($)</option><option value="eur">EUR (&euro;)</option></select></div>
+    <div><label for="f_coin">Coin Feed</label><select id="f_coin" style="width:100%;background:rgba(6,9,16,.85);border:1px solid var(--bd);color:var(--txt);padding:9px 11px;border-radius:8px;font-family:var(--mono);font-size:13px"><option value="auto">Auto (Pool / Addr)</option><option value="btc">BTC (Bitcoin)</option><option value="bch">BCH (Bitcoin Cash)</option></select></div>
     <div class="chk"><input id="f_ab" type="checkbox"><label for="f_ab" style="margin:0">Auto Backlight (LDR)</label></div>
 
     <div class="row">
@@ -166,9 +167,10 @@ async function poll(){
     if(d.accent)document.documentElement.style.setProperty('--cyan',d.accent);
     if(d.btc_price>0){
       const cur=(d.currency||'gbp').toLowerCase();
+      const cn=(d.coin||'btc').toUpperCase();
       const sym=cur==='usd'?'$':cur==='eur'?'\u20ac':'\u00a3';
-      $('btc').textContent='BTC '+sym+d.btc_price.toLocaleString()+(d.block_height?' \u2022 #'+d.block_height:'');
-    }else{$('btc').textContent=d.block_height?'BTC -- \u2022 #'+d.block_height:'BTC --';}
+      $('btc').textContent=cn+' '+sym+d.btc_price.toLocaleString()+(d.block_height?' \u2022 #'+d.block_height:'');
+    }else{$('btc').textContent=d.block_height?((d.coin||'btc').toUpperCase()+' -- \u2022 #'+d.block_height):'BTC --';}
     $('wk').textContent=d.hostname;
     const pill=$('st');pill.className='pill'+(d.pool_connected?(d.using_backup?' bk':''):' off');
     $('st_t').textContent=d.pool_connected?(d.using_backup?'BACKUP':'POOL'):'OFFLINE';
@@ -194,6 +196,7 @@ async function loadCfg(){
   $('f_tz').value=c.tz_offset_mins||0;$('f_to').value=c.screen_timeout_mins||0;
   if(c.accent){$('f_ac').value=c.accent;document.documentElement.style.setProperty('--cyan',c.accent);}
   if(c.currency)$('f_cur').value=c.currency.toLowerCase();
+  if(c.coin)$('f_coin').value=c.coin.toLowerCase();
   $('f_ab').checked=c.auto_brightness!==false;
 }
 async function testPool(hId,pId,outId){
@@ -227,7 +230,7 @@ $('cfg').onsubmit=async e=>{
     backup_wallet:$('f_bw').value,backup_worker:$('f_bk').value,
     backup_suggest_diff:+$('f_bsd').value||0,backup_extranonce_sub:$('f_bes').checked,
     tz_offset_mins:+$('f_tz').value,screen_timeout_mins:+$('f_to').value,
-    accent_rgb:parseInt(acHex,16)||0xf2fe,currency:$('f_cur').value,auto_brightness:$('f_ab').checked
+    accent_rgb:parseInt(acHex,16)||0xf2fe,currency:$('f_cur').value,coin:$('f_coin').value,auto_brightness:$('f_ab').checked
   };
   if($('f_wpw').value)body.wifi_pw=$('f_wpw').value;
   if($('f_pw').value)body.pool_pw=$('f_pw').value;

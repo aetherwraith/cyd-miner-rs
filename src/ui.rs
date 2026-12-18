@@ -75,6 +75,7 @@ pub struct UiSnapshot {
     pub accent_dim: Rgb565,
     pub btc_price: u32,
     pub currency: String<8>,
+    pub coin: &'static str,
 }
 
 impl Default for UiSnapshot {
@@ -114,6 +115,7 @@ impl Default for UiSnapshot {
             accent_dim: BAR_DIM,
             btc_price: 0,
             currency,
+            coin: "btc",
         }
     }
 }
@@ -201,16 +203,19 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
     match snap.tab {
         ScreenTab::Dash => {
             let price_dirty = prev.map_or(true, |p| {
-                p.btc_price != snap.btc_price || p.currency != snap.currency
+                p.btc_price != snap.btc_price
+                    || p.currency != snap.currency
+                    || p.coin != snap.coin
             });
             if price_dirty {
                 Rectangle::new(Point::new(82, 40), Size::new(104, 14))
                     .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                     .draw(disp)?;
                 if snap.btc_price > 0 {
-                    let mut p_str: String<16> = String::new();
+                    let mut p_str: String<18> = String::new();
+                    let coin = if snap.coin == "bch" { "BCH " } else { "BTC " };
                     let cur = if snap.currency.as_str().eq_ignore_ascii_case("usd") {
-                        "USD $"
+                        "$"
                     } else if snap.currency.as_str().eq_ignore_ascii_case("eur") {
                         "EUR "
                     } else {
@@ -219,12 +224,13 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     if snap.btc_price >= 1000 {
                         let _ = write!(
                             p_str,
-                            "{}{:.1}K",
+                            "{}{}{:.1}K",
+                            coin,
                             cur,
                             (snap.btc_price as f32) / 1000.0
                         );
                     } else {
-                        let _ = write!(p_str, "{}{}", cur, snap.btc_price);
+                        let _ = write!(p_str, "{}{}{}", coin, cur, snap.btc_price);
                     }
                     Text::with_alignment(
                         p_str.as_str(),

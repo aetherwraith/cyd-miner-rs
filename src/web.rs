@@ -47,6 +47,7 @@ pub struct WebTelemetry {
     pub ota_slot: &'static str,
     pub accent_rgb: u32,
     pub currency: String<8>,
+    pub coin: &'static str,
 }
 
 #[derive(Deserialize, Default)]
@@ -102,6 +103,7 @@ pub struct ConfigPatch<'a> {
     pub accent_rgb: Option<u32>,
     pub auto_brightness: Option<bool>,
     pub brightness: Option<u8>,
+    pub coin: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +194,8 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<1024>) {
         t.btc_price
     );
     write_json_str(out, &t.currency);
+    let _ = out.push_str(",\"coin\":");
+    write_json_str(out, t.coin);
     let _ = write!(out, ",\"accent\":\"#{:06x}\"}}", t.accent_rgb & 0x00FF_FFFF);
 }
 
@@ -232,6 +236,8 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut String<1024>) {
     write_json_str(out, &cfg.mqtt_topic);
     let _ = out.push_str(",\"currency\":");
     write_json_str(out, &cfg.currency);
+    let _ = out.push_str(",\"coin\":");
+    write_json_str(out, &cfg.coin);
     let _ = out.push('}');
 }
 
@@ -372,6 +378,9 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bo
     }
     if let Some(v) = patch.brightness {
         cfg.brightness = v.min(100);
+    }
+    if let Some(v) = patch.coin {
+        set_str(&mut cfg.coin, v);
     }
 
     Ok((wifi_changed, pool_changed))

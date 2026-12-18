@@ -178,14 +178,21 @@ fn parse_u32_field(s: &str, key: &str) -> Option<u32> {
     num.parse::<u32>().ok()
 }
 
-pub async fn run_chain_task<F, G>(stack: Stack<'static>, get_currency: F, mut on_update: G) -> !
+pub async fn run_chain_task<F, C, G>(
+    stack: Stack<'static>,
+    get_currency: F,
+    get_coin: C,
+    mut on_update: G,
+) -> !
 where
     F: Fn() -> String<8>,
+    C: Fn() -> &'static str,
     G: FnMut(ChainStats),
 {
     let mut resp_buf = [0u8; 2048];
     let mut stats = ChainStats::default();
     let mut last_cur = get_currency();
+    let mut last_coin = get_coin();
 
     loop {
         if !stack.is_link_up() {
@@ -195,10 +202,16 @@ where
         stack.wait_config_up().await;
 
         let cur = get_currency();
-        if !cur.as_str().eq_ignore_ascii_case(last_cur.as_str()) {
-            stats.btc_price = 0;
+        let coin = get_coin();
+        if !cur.as_str().eq_ignore_ascii_case(last_cur.as_str()) || coin != last_coin {
+            if coin != last_coin {
+                stats = ChainStats::default();
+            } else {
+                stats.btc_price = 0;
+            }
             on_update(stats.clone());
             last_cur = cur.clone();
+            last_coin = coin;
         }
         let cur_upper = if cur.as_str().eq_ignore_ascii_case("usd") {
             "USD"
@@ -207,32 +220,53 @@ where
         } else {
             "GBP"
         };
+        let coin_upper = if coin == "bch" { "BCH" } else { "BTC" };
 
         {
             let mut tls_rx = vec![0u8; 16384];
             let mut tls_tx = vec![0u8; 1024];
 
-            https_fetch(
-                stack,
-                "blockstream.info",
-                &["/api/blocks/tip/height", "/api/fee-estimates"],
-                &mut tls_rx,
-                &mut tls_tx,
-                &mut resp_buf,
-                |idx, body| {
-                    if idx == 0 {
-                        if let Ok(h) = body.trim().parse::<u32>() {
+            if coin == "bch" {
+                https_fetch(
+                    stack,
+                    "api.bitcore.io",
+                    &["/api/BCH/mainnet/block/tip"],
+                    &mut tls_rx,
+                    &mut tls_tx,
+                    &mut resp_buf,
+                    |_, body| {
+                        if let Some(h) = parse_u32_field(body, "\"height\"") {
                             stats.block_height = h;
                         }
-                    } else if let Some(f) = parse_u32_field(body, "\"1\"") {
-                        stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
-                    }
-                },
-            )
-            .await;
+                        if let Some(f) = parse_u32_field(body, "\"median\"") {
+                            stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
+                        }
+                    },
+                )
+                .await;
+            } else {
+                https_fetch(
+                    stack,
+                    "blockstream.info",
+                    &["/api/blocks/tip/height", "/api/fee-estimates"],
+                    &mut tls_rx,
+                    &mut tls_tx,
+                    &mut resp_buf,
+                    |idx, body| {
+                        if idx == 0 {
+                            if let Ok(h) = body.trim().parse::<u32>() {
+                                stats.block_height = h;
+                            }
+                        } else if let Some(f) = parse_u32_field(body, "\"1\"") {
+                            stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
+                        }
+                    },
+                )
+                .await;
+            }
 
             let mut path: String<48> = String::new();
-            let _ = write!(path, "/v2/prices/BTC-{}/spot", cur_upper);
+            let _ = write!(path, "/v2/prices/{}-{}/spot", coin_upper, cur_upper);
             https_fetch(
                 stack,
                 "api.coinbase.com",
@@ -251,15 +285,18 @@ where
 
         if stats.block_height > 0 || stats.btc_price > 0 {
             info!(
-                "Chain stats: height={} fee={} sat/vB BTC={}",
-                stats.block_height, stats.fast_fee_sat, stats.btc_price
+                "Chain stats ({}): height={} fee={} sat/vB price={}",
+                coin_upper, stats.block_height, stats.fast_fee_sat, stats.btc_price
             );
             on_update(stats.clone());
-            // Sleep 120s total, waking early if user switches fiat currency
+            // Sleep 120s total, waking early if user switches fiat currency or coin
             for _ in 0..60 {
                 Timer::after(Duration::from_secs(2)).await;
                 let now_cur = get_currency();
-                if !now_cur.as_str().eq_ignore_ascii_case(last_cur.as_str()) {
+                let now_coin = get_coin();
+                if !now_cur.as_str().eq_ignore_ascii_case(last_cur.as_str())
+                    || now_coin != last_coin
+                {
                     break;
                 }
             }

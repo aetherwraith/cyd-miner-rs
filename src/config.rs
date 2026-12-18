@@ -49,6 +49,12 @@ fn default_pool_pw() -> String<32> {
     s
 }
 
+fn default_coin() -> String<8> {
+    let mut s = String::new();
+    let _ = s.push_str("auto");
+    s
+}
+
 #[derive(Clone)]
 pub struct PoolParams {
     pub host: String<64>,
@@ -107,6 +113,8 @@ pub struct MinerConfig {
     pub backup_suggest_diff: u32,
     #[serde(default)]
     pub backup_extranonce_sub: bool,
+    #[serde(default = "default_coin")]
+    pub coin: String<8>,
 }
 
 impl Default for MinerConfig {
@@ -150,6 +158,7 @@ impl Default for MinerConfig {
             backup_pool_pw: default_pool_pw(),
             backup_suggest_diff: 0,
             backup_extranonce_sub: false,
+            coin: default_coin(),
         }
     }
 }
@@ -167,6 +176,34 @@ fn format_stratum_user(wallet: &str, worker: &str) -> String<128> {
 }
 
 impl MinerConfig {
+    /// Detect `"btc"` vs `"bch"` from explicit `coin` setting or active pool host / CashAddr wallet.
+    pub fn resolved_coin(&self, use_backup: bool) -> &'static str {
+        if self.coin.as_str().eq_ignore_ascii_case("btc") {
+            return "btc";
+        }
+        if self.coin.as_str().eq_ignore_ascii_case("bch") {
+            return "bch";
+        }
+        let p = self.pool_params(use_backup);
+        let h = p.host.as_str();
+        // Match host indicators (bch.*, bitcoincash*)
+        if h.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"bch"))
+            || h.as_bytes()
+                .windows(11)
+                .any(|w| w.eq_ignore_ascii_case(b"bitcoincash"))
+        {
+            return "bch";
+        }
+        let u = p.user.as_str().split('.').next().unwrap_or("");
+        if u.len() >= 12
+            && (u.len() >= 12 && u[..12].eq_ignore_ascii_case("bitcoincash:")
+                || ((u.starts_with('q') || u.starts_with('p')) && u.len() >= 40))
+        {
+            return "bch";
+        }
+        "btc"
+    }
+
     /// Resolve active pool parameters (Primary or symmetric Backup) in AxeForge/Bitaxe style.
     pub fn pool_params(&self, use_backup: bool) -> PoolParams {
         if use_backup && !self.backup_pool_host.is_empty() {

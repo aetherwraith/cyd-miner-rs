@@ -439,6 +439,14 @@ async fn chain_task(stack: Stack<'static>) {
                 .and_then(|g| g.as_ref().map(|c| c.currency.clone()))
                 .unwrap_or_default()
         },
+        || {
+            let bkup = USING_BACKUP.load(Ordering::Relaxed);
+            SHARED_CFG
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.resolved_coin(bkup)))
+                .unwrap_or("btc")
+        },
         |st: ChainStats| {
             BLOCK_HEIGHT.store(st.block_height, Ordering::Relaxed);
             FAST_FEE_SAT.store(st.fast_fee_sat as u32, Ordering::Relaxed);
@@ -1067,7 +1075,26 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
                     esp_println::println!("ERR: usage: set auto <on|off>");
                 }
             }
-            _ => esp_println::println!("ERR: unknown set target (wifi|pool|backup|brightness|auto|accent|tz|timeout|led|mqtt|currency)"),
+            Some("coin") => {
+                if let Some(v) = parts.next() {
+                    if v.eq_ignore_ascii_case("auto")
+                        || v.eq_ignore_ascii_case("btc")
+                        || v.eq_ignore_ascii_case("bch")
+                    {
+                        cfg.coin.clear();
+                        for ch in v.chars().take(4) {
+                            let _ = cfg.coin.push(ch.to_ascii_lowercase());
+                        }
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                        esp_println::println!("OK: coin={}", cfg.coin);
+                    } else {
+                        esp_println::println!("ERR: coin must be auto, btc, or bch");
+                    }
+                } else {
+                    esp_println::println!("ERR: usage: set coin <auto|btc|bch>");
+                }
+            }
+            _ => esp_println::println!("ERR: unknown set target (wifi|pool|backup|brightness|auto|accent|tz|timeout|led|mqtt|currency|coin)"),
         },
         "save" => {
             CONFIG_DIRTY.store(true, Ordering::Relaxed);
@@ -1308,6 +1335,7 @@ async fn main(spawner: Spawner) -> ! {
     snap.pool_host.clear();
     let _ = snap.pool_host.push_str(&cfg.pool_host);
     snap.pool_port = cfg.pool_port;
+    snap.coin = cfg.resolved_coin(false);
     snap.accent = rgb888_to_rgb565(cfg.accent_rgb);
     snap.accent_dim = dim_rgb565(snap.accent);
     let _ = draw_full(&mut display, &snap);
@@ -1612,6 +1640,7 @@ async fn main(spawner: Spawner) -> ! {
             snap.jobs_recv = JOBS_RECV.load(Ordering::Relaxed);
             snap.btc_price = BTC_PRICE.load(Ordering::Relaxed);
             snap.currency = cfg.currency.clone();
+            snap.coin = cfg.resolved_coin(snap.using_backup);
 
             let base_unix = NTP_EPOCH_SECS.load(Ordering::Relaxed);
             if base_unix > 0 {
@@ -1681,6 +1710,7 @@ async fn main(spawner: Spawner) -> ! {
                     ota_slot: OTA_SLOT.try_lock().map(|g| *g).unwrap_or("factory"),
                     accent_rgb: cfg.accent_rgb,
                     currency: cfg.currency.clone(),
+                    coin: snap.coin,
                 });
             }
 
