@@ -1,6 +1,5 @@
 //! Zero-alloc `no_std` MQTT 3.1.1 client with auth, LWT, stream reassembly, and HA discovery.
 
-use crate::config::MinerConfig;
 use crate::web::WebTelemetry;
 use core::fmt::Write;
 use embassy_net::Stack;
@@ -9,6 +8,16 @@ use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as AsyncWrite;
 use heapless::String;
 use log::{info, warn};
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct MqttConnCfg {
+    pub host: String<64>,
+    pub port: u16,
+    pub topic: String<40>,
+    pub user: String<32>,
+    pub pass: String<64>,
+    pub hostname: String<24>,
+}
 
 pub enum MqttCmd {
     Identify,
@@ -135,15 +144,26 @@ async fn stream_publish(
     sock.write_all(&hdr[..pos]).await.is_ok() && sock.write_all(payload).await.is_ok()
 }
 
-const HA_SENSORS: &[(&str, &str, &str, &str, &str, &str)] = &[
-    ("hashrate", "Hashrate", "{{ value_json.rate_khs }}", "kH/s", "", "measurement"),
-    ("shares_ok", "Accepted Shares", "{{ value_json.shares_ok }}", "", "", "total_increasing"),
-    ("shares_stale", "Stale Shares", "{{ value_json.shares_stale }}", "", "", "total_increasing"),
-    ("best_diff", "Best Difficulty", "{{ value_json.best_diff }}", "", "", "measurement"),
-    ("blocks_found", "Blocks Found", "{{ value_json.blocks_found }}", "", "", "total_increasing"),
-    ("temp_c", "Chip Temperature", "{{ value_json.temp_c }}", "°C", "temperature", "measurement"),
-    ("wifi_rssi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength", "measurement"),
-    ("uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration", "total_increasing"),
+// (component, key, name, value_template, unit, device_class, state_class, extra_json)
+const HA_ENTITIES: &[(&str, &str, &str, &str, &str, &str, &str, &str)] = &[
+    ("sensor", "hashrate", "Hashrate", "{{ value_json.rate_khs }}", "kH/s", "", "measurement", ""),
+    ("sensor", "shares_ok", "Accepted Shares", "{{ value_json.shares_ok }}", "", "", "total_increasing", ""),
+    ("sensor", "shares_rej", "Rejected Shares", "{{ value_json.shares_rej }}", "", "", "total_increasing", ""),
+    ("sensor", "shares_stale", "Stale Shares", "{{ value_json.shares_stale }}", "", "", "total_increasing", ""),
+    ("sensor", "best_diff", "Best Difficulty", "{{ value_json.best_diff }}", "", "", "measurement", ""),
+    ("sensor", "blocks_found", "Blocks Found", "{{ value_json.blocks_found }}", "", "", "total_increasing", ""),
+    ("sensor", "pool_ping", "Pool Ping", "{{ value_json.pool_ping_ms }}", "ms", "duration", "measurement", ""),
+    ("sensor", "block_height", "Chain Height", "{{ value_json.block_height }}", "", "", "measurement", ""),
+    ("sensor", "temp_c", "Chip Temperature", "{{ value_json.temp_c }}", "°C", "temperature", "measurement", ""),
+    ("sensor", "wifi_rssi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength", "measurement", ""),
+    ("sensor", "uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration", "total_increasing", ""),
+    ("binary_sensor", "pool", "Pool Online", "{{ 'ON' if value_json.pool else 'OFF' }}", "", "connectivity", "", ""),
+    ("binary_sensor", "thermal", "Thermal Throttle", "{{ 'ON' if value_json.thermal_throttle else 'OFF' }}", "", "problem", "", ""),
+    ("switch", "screen", "Screen", "{{ 'ON' if value_json.screen_on else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"screen_on\",\"pl_off\":\"screen_off\""),
+    ("switch", "night_dim", "Night Dimming", "{{ 'ON' if value_json.night_dim else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"night_dim:true\",\"pl_off\":\"night_dim:false\""),
+    ("number", "brightness", "Brightness", "{{ value_json.brightness }}", "%", "", "", ",\"cmd_t\":\"~/cmd\",\"cmd_tpl\":\"brightness:{{ value | int }}\",\"min\":1,\"max\":100"),
+    ("button", "identify", "Identify LED", "", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"identify\""),
+    ("button", "reboot", "Reboot", "", "", "restart", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"reboot\""),
 ];
 
 async fn publish_ha_discovery(
@@ -153,28 +173,31 @@ async fn publish_ha_discovery(
     topic_buf: &mut String<80>,
     payload_buf: &mut String<512>,
 ) -> bool {
-    for &(key, label, tmpl, unit, dev_cls, st_cls) in HA_SENSORS {
+    for &(comp, key, label, tmpl, unit, dev_cls, st_cls, extra) in HA_ENTITIES {
         topic_buf.clear();
-        let _ = write!(topic_buf, "homeassistant/sensor/{}/{}/config", node_id, key);
+        let _ = write!(topic_buf, "homeassistant/{}/{}/{}/config", comp, node_id, key);
         payload_buf.clear();
-        let _ = write!(payload_buf, "{{\"name\":\"{}\",\"uniq_id\":", label);
+        let _ = write!(payload_buf, "{{\"~\":");
+        crate::write_json_str(payload_buf, base_topic);
+        let _ = write!(payload_buf, ",\"name\":\"{}\",\"uniq_id\":", label);
         let mut uid: String<64> = String::new();
         let _ = write!(uid, "{}_{}", node_id, key);
         crate::write_json_str(payload_buf, &uid);
-        let mut t_s: String<64> = String::new();
-        let _ = write!(t_s, "{}/state", base_topic);
-        let _ = write!(payload_buf, ",\"stat_t\":");
-        crate::write_json_str(payload_buf, &t_s);
-        t_s.clear();
-        let _ = write!(t_s, "{}/status", base_topic);
-        let _ = write!(payload_buf, ",\"avty_t\":");
-        crate::write_json_str(payload_buf, &t_s);
-        let _ = write!(payload_buf, ",\"val_tpl\":\"{}\",\"stat_cla\":\"{}\"", tmpl, st_cls);
+        let _ = write!(payload_buf, ",\"avty_t\":\"~/status\"");
+        if !tmpl.is_empty() {
+            let _ = write!(payload_buf, ",\"stat_t\":\"~/state\",\"val_tpl\":\"{}\"", tmpl);
+        }
+        if !st_cls.is_empty() {
+            let _ = write!(payload_buf, ",\"stat_cla\":\"{}\"", st_cls);
+        }
         if !unit.is_empty() {
             let _ = write!(payload_buf, ",\"unit_of_meas\":\"{}\"", unit);
         }
         if !dev_cls.is_empty() {
             let _ = write!(payload_buf, ",\"dev_cla\":\"{}\"", dev_cls);
+        }
+        if !extra.is_empty() {
+            let _ = payload_buf.push_str(extra);
         }
         let _ = write!(payload_buf, ",\"dev\":{{\"ids\":[");
         crate::write_json_str(payload_buf, node_id);
@@ -192,15 +215,17 @@ async fn publish_ha_discovery(
     true
 }
 
-pub async fn run_mqtt_client<K, F, G>(
+pub async fn run_mqtt_client<K, F, M, G>(
     stack: Stack<'static>,
     get_cfg_gen: K,
-    get_state: F,
+    get_tel: F,
+    get_conn: M,
     mut on_cmd: G,
 ) -> !
 where
     K: Fn() -> u32,
-    F: Fn() -> (WebTelemetry, MinerConfig),
+    F: Fn() -> WebTelemetry,
+    M: Fn() -> Option<MqttConnCfg>,
     G: FnMut(MqttCmd),
 {
     let mut rx_buf = [0u8; 1024];
@@ -216,29 +241,28 @@ where
         }
         stack.wait_config_up().await;
 
-        let (_, cfg) = get_state();
-        if !cfg.mqtt_enabled || cfg.mqtt_host.is_empty() {
+        let Some(conn_cfg) = get_conn() else {
             Timer::after(Duration::from_secs(5)).await;
             continue;
-        }
+        };
 
-        let Some(remote_ip) = crate::resolve_host(stack, cfg.mqtt_host.as_str()).await else {
+        let Some(remote_ip) = crate::resolve_host(stack, conn_cfg.host.as_str()).await else {
             Timer::after(Duration::from_secs(10)).await;
             continue;
         };
 
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         sock.set_timeout(Some(Duration::from_secs(30)));
-        if sock.connect((remote_ip, cfg.mqtt_port)).await.is_err() {
+        if sock.connect((remote_ip, conn_cfg.port)).await.is_err() {
             Timer::after(Duration::from_secs(10)).await;
             continue;
         }
 
-        let host_name = cfg.resolved_hostname();
-        let base_topic = if cfg.mqtt_topic.is_empty() {
+        let host_name = conn_cfg.hostname.as_str();
+        let base_topic = if conn_cfg.topic.is_empty() {
             host_name
         } else {
-            cfg.mqtt_topic.as_str()
+            conn_cfg.topic.as_str()
         };
 
         let mut cid_buf: String<40> = String::new();
@@ -255,8 +279,8 @@ where
             &cid_buf,
             &topic_buf,
             "offline",
-            &cfg.mqtt_user,
-            &cfg.mqtt_pass,
+            &conn_cfg.user,
+            &conn_cfg.pass,
             &mut rx_stream,
         ) else {
             Timer::after(Duration::from_secs(10)).await;
@@ -291,7 +315,7 @@ where
             Timer::after(Duration::from_secs(10)).await;
             continue;
         }
-        info!("MQTT connected to {}:{}", cfg.mqtt_host, cfg.mqtt_port);
+        info!("MQTT connected to {}:{}", conn_cfg.host, conn_cfg.port);
 
         let mut last_cfg_gen = get_cfg_gen();
         if !stream_publish(&mut sock, &topic_buf, b"online", true).await {
@@ -320,7 +344,7 @@ where
             }
         }
 
-        let mut last_pub = Instant::now() - Duration::from_secs(30);
+        let mut last_pub: Option<Instant> = None;
         let mut drain_rem = 0usize;
         let mut last_ping = Instant::now();
         let mut last_rx = Instant::now();
@@ -332,40 +356,39 @@ where
             let cur_gen = get_cfg_gen();
             if cur_gen != last_cfg_gen {
                 last_cfg_gen = cur_gen;
-                let (_, cur_cfg) = get_state();
-                if !cur_cfg.mqtt_enabled
-                    || cur_cfg.mqtt_host != cfg.mqtt_host
-                    || cur_cfg.mqtt_port != cfg.mqtt_port
-                    || cur_cfg.mqtt_topic != cfg.mqtt_topic
-                    || cur_cfg.mqtt_user != cfg.mqtt_user
-                    || cur_cfg.mqtt_pass != cfg.mqtt_pass
-                    || cur_cfg.resolved_hostname() != host_name
-                {
+                if get_conn().as_ref() != Some(&conn_cfg) {
                     let _ = sock.write_all(&[0xE0, 0x00]).await;
                     let _ = sock.flush().await;
                     break;
                 }
             }
 
-            if last_pub.elapsed() >= Duration::from_secs(30) {
-                last_pub = Instant::now();
-                let (tel, _) = get_state();
+            if last_pub.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                last_pub = Some(Instant::now());
+                let tel = get_tel();
                 topic_buf.clear();
                 let _ = write!(topic_buf, "{}/state", base_topic);
                 payload_buf.clear();
                 let _ = write!(
                     payload_buf,
-                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"temp_c\":{:.1},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{}}}",
+                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"brightness\":{}}}",
                     tel.total_khs,
                     tel.shares_ok,
+                    tel.shares_rej,
                     tel.shares_stale,
                     tel.best_diff,
                     tel.blocks_found,
+                    tel.pool_ping_ms,
+                    tel.block_height,
                     tel.temp_c,
+                    tel.thermal_throttle,
                     tel.wifi_rssi,
                     tel.uptime_secs,
                     tel.jobs_recv,
-                    tel.pool_connected
+                    tel.pool_connected,
+                    tel.screen_on,
+                    tel.night_dim_cfg,
+                    tel.brightness
                 );
                 if !stream_publish(&mut sock, &topic_buf, payload_buf.as_bytes(), false).await {
                     break;

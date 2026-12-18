@@ -293,7 +293,9 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
                         .next()
                         .unwrap_or("");
                     if let Ok(d) = num_str.parse::<f64>() {
-                        return StratumEvent::SetDifficulty(d);
+                        if d.is_finite() && d > 0.0 {
+                            return StratumEvent::SetDifficulty(d);
+                        }
                     }
                 }
             }
@@ -709,7 +711,7 @@ impl NotifyStream {
                 }
                 3 => self.field = 4,
                 4 => {
-                    if self.pos == 32 && self.job.merkle_branches.push(self.merkle_buf).is_err() {
+                    if self.pos != 32 || self.job.merkle_branches.push(self.merkle_buf).is_err() {
                         self.failed = true;
                     }
                 }
@@ -900,8 +902,12 @@ impl StratumLineDecoder {
         }
 
         if self.notify_tail_mode {
+            if self.line_buf.len() >= 768 {
+                self.line_buf.copy_within(64..768, 0);
+                self.line_buf.truncate(704);
+            }
             let _ = self.line_buf.push(b);
-            if self.line_buf.windows(15).any(|w| w == b"\"mining.notify\"") {
+            if self.line_buf.ends_with(b"\"mining.notify\"") {
                 self.notify_had_method = true;
             }
             return None;

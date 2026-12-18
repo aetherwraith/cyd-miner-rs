@@ -7,8 +7,9 @@
 
 use core::arch::global_asm;
 use core::ptr::read_volatile;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
+pub static HW_FALSE_HITS: AtomicU32 = AtomicU32::new(0);
 static HW_RUN_PTR: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Signal any active Core 1 `cyd_hw_mine_v2` loop to stop on the very next nonce check.
@@ -562,6 +563,7 @@ pub fn mine_chunk_hw_ctx(
             if hash[30] == 0 && hash[31] == 0 {
                 return (Some((hit_nonce, hash)), done);
             }
+            HW_FALSE_HITS.fetch_add(1, Ordering::Relaxed);
         }
         (None, done)
     }

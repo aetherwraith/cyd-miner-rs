@@ -33,6 +33,10 @@ pub async fn run_captive_dns(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
             match embassy_time::with_timeout(Duration::from_secs(5), sock.recv_from(&mut pkt)).await
             {
                 Ok(Ok((n, ep))) if n >= 12 && (pkt[2] & 0x80) == 0 => {
+                    let qd = u16::from_be_bytes([pkt[4], pkt[5]]);
+                    if qd == 0 {
+                        continue;
+                    }
                     // Find end of first question (QNAME + QTYPE + QCLASS)
                     let mut q_end = 12usize;
                     while q_end < n {
@@ -52,7 +56,7 @@ pub async fn run_captive_dns(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                     }
                     let qtype = u16::from_be_bytes([pkt[q_end], pkt[q_end + 1]]);
                     let q_len = (q_end + 4) - 12;
-                    pkt[2] = 0x81; // QR=1, RD=1
+                    pkt[2] = 0x80 | (pkt[2] & 0x01); // QR=1, preserve RD
                     pkt[3] = 0x80; // RA=1, RCODE=0
                     pkt[4..6].copy_from_slice(&[0x00, 0x01]); // QDCOUNT=1
                     pkt[8..12].fill(0);
@@ -90,6 +94,8 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
     let mut tx_buf = [0u8; 768];
     let mut pkt = [0u8; 576];
     let mut next_host: u8 = 2;
+    let mut leases: [([u8; 6], u8); 8] = [([0u8; 6], 0); 8];
+    let mut lease_wr = 0usize;
 
     loop {
         if !stack.is_link_up() {
@@ -150,28 +156,55 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                         [pkt[12], pkt[13], pkt[14], pkt[15]] // ciaddr on RENEW
                     };
 
+                    let mut mac = [0u8; 6];
+                    mac.copy_from_slice(&pkt[28..34]);
+                    let existing = leases.iter().find(|&&(m, h)| h >= 2 && m == mac).map(|&(_, h)| h);
+                    let in_use_by_other = |h: u8| {
+                        leases.iter().any(|&(m, lh)| lh == h && m != mac)
+                    };
+                    let mut alloc_host = || -> u8 {
+                        for _ in 0..19 {
+                            let h = next_host;
+                            next_host = if next_host >= 20 { 2 } else { next_host + 1 };
+                            if !in_use_by_other(h) {
+                                return h;
+                            }
+                        }
+                        let h = next_host;
+                        next_host = if next_host >= 20 { 2 } else { next_host + 1 };
+                        h
+                    };
+
                     let mut nak = false;
-                    let offer_last = if requested != [0u8; 4] {
-                        if requested[0] == ap_ip[0]
-                            && requested[1] == ap_ip[1]
-                            && requested[2] == ap_ip[2]
-                            && requested[3] >= 2
-                            && requested[3] <= 250
+                    let offer_last = if let Some(h) = existing {
+                        if requested != [0u8; 4]
+                            && (requested[0..3] != ap_ip[0..3] || requested[3] != h)
+                            && msg_type == 3
+                        {
+                            nak = true;
+                            0
+                        } else {
+                            h
+                        }
+                    } else if requested != [0u8; 4] {
+                        if requested[0..3] == ap_ip[0..3]
+                            && (2..=250).contains(&requested[3])
+                            && !in_use_by_other(requested[3])
                         {
                             requested[3]
                         } else if msg_type == 3 {
                             nak = true;
                             0
                         } else {
-                            let h = next_host;
-                            next_host = if next_host >= 20 { 2 } else { next_host + 1 };
-                            h
+                            alloc_host()
                         }
                     } else {
-                        let h = next_host;
-                        next_host = if next_host >= 20 { 2 } else { next_host + 1 };
-                        h
+                        alloc_host()
                     };
+                    if !nak && existing.is_none() {
+                        leases[lease_wr] = (mac, offer_last);
+                        lease_wr = (lease_wr + 1) % leases.len();
+                    }
                     let reply_type = if nak { 6u8 } else { reply_type };
                     let yiaddr = if nak {
                         [0u8; 4]
@@ -219,8 +252,8 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                         pkt[p..p + 2].copy_from_slice(&[6, 4]);
                         pkt[p + 2..p + 6].copy_from_slice(&ap_ip);
                         p += 6;
-                        // Option 114: RFC 8910 Captive Portal API URI ("http://192.168.4.1/")
-                        const CAP_URI: &[u8] = b"http://192.168.4.1/";
+                        // Option 114: RFC 8910 Captive Portal API URI ("http://192.168.4.1/api/captive")
+                        const CAP_URI: &[u8] = b"http://192.168.4.1/api/captive";
                         pkt[p] = 114;
                         pkt[p + 1] = CAP_URI.len() as u8;
                         pkt[p + 2..p + 2 + CAP_URI.len()].copy_from_slice(CAP_URI);

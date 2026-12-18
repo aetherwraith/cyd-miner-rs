@@ -28,10 +28,22 @@ pub use net_util::*;
 /// Shared gate preventing concurrent heavy TLS + Wi-Fi scan heap peaks (`chain_task`, OTA URL, scan).
 pub static TLS_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 
-/// Construct a bounded `heapless::String` truncated safely at char boundaries.
+/// Minimum TLS RX buffer size required by `embedded-tls` for full 16 KiB records (16 KiB + header/tag).
+pub const TLS_RX_BUF_LEN: usize = 16640;
+pub const TLS_TX_BUF_LEN: usize = 1024;
+
+/// Construct a bounded `heapless::String` truncated safely at UTF-8 byte & char boundaries.
 pub fn hstr<const N: usize>(s: &str) -> heapless::String<N> {
+    let mut end = 0usize;
+    for (i, ch) in s.char_indices() {
+        let next = i + ch.len_utf8();
+        if next > N {
+            break;
+        }
+        end = next;
+    }
     let mut out = heapless::String::new();
-    let _ = out.push_str(prefix_chars(s, N));
+    let _ = out.push_str(&s[..end]);
     out
 }
 

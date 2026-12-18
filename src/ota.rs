@@ -4,7 +4,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use crate::chain::HalRng;
+use crate::chain::{HalRng, alloc_tls_bufs, try_alloc_vec};
 use crate::sha256_miner::Sha256State;
 use core::fmt::Write;
 use embassy_net::Stack;
@@ -96,6 +96,7 @@ where
     if cur_url.push_str(url.trim()).is_err() {
         return Err("ota url too long");
     }
+    let mut tls_bufs: Option<(Vec<u8>, Vec<u8>)> = None;
 
     for _hop in 0..4 {
         let (is_tls, default_port, rest) = if let Some(r) = cur_url.strip_prefix("https://") {
@@ -117,16 +118,19 @@ where
             return Err("empty url host");
         }
 
-        let ip = crate::resolve_host(stack, host)
+        let ip = embassy_time::with_timeout(Duration::from_secs(6), crate::resolve_host(stack, host))
             .await
+            .ok()
+            .flatten()
             .ok_or("ota dns failed")?;
 
-        let mut rx_buf = alloc::vec![0u8; 2048];
-        let mut tx_buf = alloc::vec![0u8; 512];
+        let mut rx_buf = try_alloc_vec(2048, 0).ok_or("low heap for ota rx")?;
+        let mut tx_buf = try_alloc_vec(512, 0).ok_or("low heap for ota tx")?;
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         sock.set_timeout(Some(Duration::from_secs(15)));
-        sock.connect((ip, port))
+        embassy_time::with_timeout(Duration::from_secs(10), sock.connect((ip, port)))
             .await
+            .map_err(|_| "ota connect timeout")?
             .map_err(|_| "ota connect failed")?;
 
         let mut req: String<896> = String::new();
@@ -144,22 +148,23 @@ where
         }
 
         let out = if is_tls {
-            let mut tls_rx = Vec::new();
-            let mut tls_tx = Vec::new();
-            if tls_rx.try_reserve_exact(16384).is_err() || tls_tx.try_reserve_exact(1024).is_err() {
-                return Err("low heap for tls ota");
+            if tls_bufs.is_none() {
+                tls_bufs = Some(alloc_tls_bufs().ok_or("low heap for tls ota")?);
             }
-            tls_rx.resize(16384, 0);
-            tls_tx.resize(1024, 0);
+            let (tls_rx, tls_tx) = tls_bufs.as_mut().unwrap();
             let cfg = TlsConfig::new().with_server_name(host);
             let mut tls: TlsConnection<'_, TcpSocket<'_>, Aes128GcmSha256> =
-                TlsConnection::new(sock, &mut tls_rx, &mut tls_tx);
+                TlsConnection::new(sock, tls_rx, tls_tx);
             let mut rng = HalRng(Rng::new());
-            tls.open(TlsContext::new(
-                &cfg,
-                UnsecureProvider::new::<Aes128GcmSha256>(&mut rng),
-            ))
+            embassy_time::with_timeout(
+                Duration::from_secs(10),
+                tls.open(TlsContext::new(
+                    &cfg,
+                    UnsecureProvider::new::<Aes128GcmSha256>(&mut rng),
+                )),
+            )
             .await
+            .map_err(|_| "ota tls handshake timeout")?
             .map_err(|_| "ota tls handshake failed")?;
             send_and_stream_ota(
                 &mut tls,
@@ -187,11 +192,17 @@ where
         match out {
             HdrStreamRes::Written(w) => return Ok(w),
             HdrStreamRes::Redirect(loc) => {
+                let scheme = if is_tls { "https" } else { "http" };
                 if loc.starts_with("http://") || loc.starts_with("https://") {
                     cur_url = loc;
+                } else if let Some(after) = loc.strip_prefix("//") {
+                    let mut next: String<768> = String::new();
+                    if write!(next, "{}://{}", scheme, after).is_err() {
+                        return Err("redirect url too long");
+                    }
+                    cur_url = next;
                 } else if loc.starts_with('/') {
                     let mut next: String<768> = String::new();
-                    let scheme = if is_tls { "https" } else { "http" };
                     if write!(next, "{}://{}{}", scheme, host_port, loc).is_err() {
                         return Err("redirect url too long");
                     }
@@ -516,7 +527,7 @@ async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMu
     }
     on_progress(0);
 
-    let mut pt_vec = alloc::vec![0u8; PARTITION_TABLE_MAX_LEN];
+    let mut pt_vec = try_alloc_vec(PARTITION_TABLE_MAX_LEN, 0).ok_or("low heap for partition table")?;
     let pt_arr: &mut [u8; PARTITION_TABLE_MAX_LEN] = (&mut pt_vec[..]).try_into().unwrap();
     enter_flash().await;
     let ota_init = OtaUpdater::new(flash, pt_arr);
@@ -549,12 +560,13 @@ async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMu
     }
     info!("OTA write starting -> slot {:?}", next_slot);
 
-    let mut sector_buf = alloc::vec![0xFFu8; 4096];
+    let mut sector_buf = try_alloc_vec(4096, 0xFF).ok_or("low heap for sector buffer")?;
     let mut sector_fill = 0usize;
     let mut flash_off = 0u32;
     let mut last_pct = 0u8;
     let mut sha = expected_sha256.map(|_| Sha256State::new());
     let mut first_byte = true;
+    let est_total = content_length.unwrap_or(part_cap);
 
     if chunked {
         let mut cr = ChunkedReader::new(sock, initial_body);
@@ -575,22 +587,19 @@ async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMu
             }
             sector_fill += n;
             if sector_fill == 4096 {
-                if (flash_off as usize) + 4096 > part_cap {
-                    return Err("image overflowed partition");
-                }
-                write_sector_paused(&mut region, flash_off, &sector_buf, enter_flash, exit_flash)
-                    .await?;
-                embassy_futures::yield_now().await;
-                flash_off += 4096;
-                sector_fill = 0;
-                let pct = ((flash_off as u64 * 100) / (part_cap as u64).max(1)).min(99) as u8;
-                if pct != last_pct {
-                    last_pct = pct;
-                    on_progress(pct);
-                }
-                if flash_off % 131_072 == 0 {
-                    info!("OTA: written {} KB", flash_off / 1024);
-                }
+                commit_sector(
+                    &mut region,
+                    &sector_buf,
+                    part_cap,
+                    est_total,
+                    &mut flash_off,
+                    &mut sector_fill,
+                    &mut last_pct,
+                    enter_flash,
+                    exit_flash,
+                    on_progress,
+                )
+                .await?;
             }
         }
     } else if boundary.is_none() {
@@ -641,39 +650,39 @@ async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMu
             sector_fill += n;
             total_rx += n;
             if sector_fill == 4096 {
-                if (flash_off as usize) + 4096 > part_cap {
-                    return Err("image overflowed partition");
-                }
-                write_sector_paused(&mut region, flash_off, &sector_buf, enter_flash, exit_flash)
-                    .await?;
-                embassy_futures::yield_now().await;
-                flash_off += 4096;
-                sector_fill = 0;
-                let pct = ((flash_off as u64 * 100) / (cl as u64).max(1)).min(99) as u8;
-                if pct != last_pct {
-                    last_pct = pct;
-                    on_progress(pct);
-                }
-                if flash_off % 131_072 == 0 {
-                    info!("OTA: written {} KB", flash_off / 1024);
-                }
+                commit_sector(
+                    &mut region,
+                    &sector_buf,
+                    part_cap,
+                    cl,
+                    &mut flash_off,
+                    &mut sector_fill,
+                    &mut last_pct,
+                    enter_flash,
+                    exit_flash,
+                    on_progress,
+                )
+                .await?;
             }
         }
     } else {
         // Multipart upload: buffer sliding window to strip `\r\n\r\n` header & trailing `\r\n--<boundary>`.
         let cl = content_length.unwrap();
-        let mut stream_buf = alloc::vec![0u8; initial_body.len().max(2560)];
-        let mut buf_len = initial_body.len();
+        let init_n = initial_body.len().min(cl);
+        let mut stream_buf =
+            try_alloc_vec(init_n.max(2560), 0).ok_or("low heap for multipart buffer")?;
+        let mut buf_len = init_n;
         let mut total_rx = buf_len;
-        stream_buf[..buf_len].copy_from_slice(initial_body);
+        stream_buf[..buf_len].copy_from_slice(&initial_body[..init_n]);
 
         while crate::find_http_header_end(&stream_buf[..buf_len]).is_none() {
             if buf_len >= stream_buf.len() || total_rx >= cl {
                 return Err("malformed multipart header");
             }
+            let want = (cl - total_rx).min(stream_buf.len() - buf_len);
             match embassy_time::with_timeout(
                 Duration::from_secs(5),
-                sock.read(&mut stream_buf[buf_len..]),
+                sock.read(&mut stream_buf[buf_len..buf_len + want]),
             )
             .await
             {
@@ -690,7 +699,8 @@ async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMu
         buf_len = rem;
 
         if buf_len == 0 && total_rx < cl {
-            match embassy_time::with_timeout(Duration::from_secs(5), sock.read(&mut stream_buf)).await {
+            let want = (cl - total_rx).min(stream_buf.len());
+            match embassy_time::with_timeout(Duration::from_secs(5), sock.read(&mut stream_buf[..want])).await {
                 Ok(Ok(n)) if n > 0 => {
                     buf_len = n;
                     total_rx += n;
@@ -709,12 +719,14 @@ async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMu
         let keep_tail = tail_marker.len().max(136);
 
         loop {
-            let at_eof = total_rx >= cl;
-            if at_eof && !tail_marker.is_empty() {
+            let mut hit_boundary = false;
+            if !tail_marker.is_empty() {
                 if let Some(pos) = find_subslice(&stream_buf[..buf_len], tail_marker.as_bytes()) {
                     buf_len = pos;
+                    hit_boundary = true;
                 }
             }
+            let at_eof = total_rx >= cl || hit_boundary;
             let flush_len = if at_eof {
                 buf_len
             } else {
@@ -741,7 +753,18 @@ async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMu
                 stream_buf.copy_within(flush_len..buf_len, 0);
                 buf_len = rem;
             }
-            if at_eof {
+            if hit_boundary {
+                // Drain remaining multipart fields/epilogue quickly so client gets clean HTTP 200.
+                while total_rx < cl {
+                    let want = (cl - total_rx).min(stream_buf.len());
+                    match embassy_time::with_timeout(Duration::from_secs(2), sock.read(&mut stream_buf[..want])).await {
+                        Ok(Ok(n)) if n > 0 => total_rx += n,
+                        _ => break,
+                    }
+                }
+                break;
+            }
+            if total_rx >= cl {
                 break;
             }
             let want = (cl - total_rx).min(stream_buf.len() - buf_len);
@@ -768,6 +791,9 @@ async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMu
         return Err("image too small");
     }
     if sector_fill > 0 {
+        if flash_off == 0 {
+            validate_esp32_image_header(&sector_buf[..sector_fill])?;
+        }
         sector_buf[sector_fill..4096].fill(0xFF);
         if (flash_off as usize) + 4096 > part_cap {
             return Err("image overflowed partition");
@@ -793,6 +819,51 @@ async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMu
     on_progress(100);
     info!("OTA complete ({} bytes written), rebooting...", flash_off);
     Ok(flash_off as usize)
+}
+
+fn validate_esp32_image_header(first_sector: &[u8]) -> Result<(), &'static str> {
+    if first_sector.len() < 24 || first_sector[0] != 0xE9 {
+        return Err("invalid ESP32 firmware magic (expected 0xE9)");
+    }
+    let chip_id = u16::from_le_bytes([first_sector[12], first_sector[13]]);
+    if chip_id != 0x0000 {
+        return Err("firmware is not built for ESP32");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_sector<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
+    region: &mut esp_bootloader_esp_idf::partitions::AutoFlashRegion<'_, '_>,
+    sector_buf: &[u8],
+    part_cap: usize,
+    est_total: usize,
+    flash_off: &mut u32,
+    sector_fill: &mut usize,
+    last_pct: &mut u8,
+    enter_flash: &mut E,
+    exit_flash: &mut X,
+    on_progress: &mut P,
+) -> Result<(), &'static str> {
+    if *flash_off == 0 {
+        validate_esp32_image_header(sector_buf)?;
+    }
+    if (*flash_off as usize) + 4096 > part_cap {
+        return Err("image overflowed partition");
+    }
+    write_sector_paused(region, *flash_off, sector_buf, enter_flash, exit_flash).await?;
+    embassy_futures::yield_now().await;
+    *flash_off += 4096;
+    *sector_fill = 0;
+    let pct = ((*flash_off as u64 * 100) / (est_total as u64).max(1)).min(99) as u8;
+    if pct != *last_pct {
+        *last_pct = pct;
+        on_progress(pct);
+    }
+    if *flash_off % 131_072 == 0 {
+        info!("OTA: written {} KB", *flash_off / 1024);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -830,21 +901,19 @@ async fn flush_ota_slice<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
         *sector_fill += take;
         idx += take;
         if *sector_fill == 4096 {
-            if (*flash_off as usize) + 4096 > part_cap {
-                return Err("image overflowed partition");
-            }
-            write_sector_paused(region, *flash_off, sector_buf, enter_flash, exit_flash).await?;
-            embassy_futures::yield_now().await;
-            *flash_off += 4096;
-            *sector_fill = 0;
-            let pct = ((*flash_off as u64 * 100) / (est_total as u64).max(1)).min(99) as u8;
-            if pct != *last_pct {
-                *last_pct = pct;
-                on_progress(pct);
-            }
-            if *flash_off % 131_072 == 0 {
-                info!("OTA: written {} KB", *flash_off / 1024);
-            }
+            commit_sector(
+                region,
+                sector_buf,
+                part_cap,
+                est_total,
+                flash_off,
+                sector_fill,
+                last_pct,
+                enter_flash,
+                exit_flash,
+                on_progress,
+            )
+            .await?;
         }
     }
     Ok(())

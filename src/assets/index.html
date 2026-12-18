@@ -102,7 +102,8 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <span id="tmp" class="slot-b">--&deg;C</span>
     <span id="up" class="meta">0s</span>
     <button type="button" id="tokBtn" class="sec sm" style="display:none" onclick="setTok()">Auth</button>
-    <a class="nav-btn" href="/api/logs" target="_blank">Logs</a>
+    <button type="button" class="nav-btn" onclick="openLogs()">Logs</button>
+    <button type="button" class="nav-btn" onclick="toggleFleet()">Fleet</button>
     <a class="nav-btn" href="/metrics" target="_blank">Metrics</a>
     <a class="nav-btn" href="/update">OTA Update</a>
   </div>
@@ -147,7 +148,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div class="sec-h"><span>WiFi, Identity &amp; Time</span></div>
     <div><label for="f_hn">Device Hostname (mDNS)</label><input id="f_hn" placeholder="blank = worker"></div>
     <div><label for="f_ssid">WiFi SSID</label><div style="display:flex;gap:6px"><input id="f_ssid"><select id="f_scan" style="width:110px;padding:6px;font-size:12px"><option value="">APs...</option></select><button type="button" class="sec sm" onclick="loadScan(true)">Scan</button></div></div>
-    <div><label for="f_wpw">WiFi Password</label><input id="f_wpw" type="password" placeholder="leave blank to keep"></div>
+    <div><label for="f_wpw">WiFi Password <label style="display:inline;margin:0;color:var(--mut)"><input id="f_wpw_clr" type="checkbox" style="width:auto;vertical-align:middle"> open AP</label></label><input id="f_wpw" type="password" placeholder="leave blank to keep"></div>
     <div><label for="f_tzs">Timezone (IANA / POSIX) <a href="#" onclick="useLoc();return false" style="color:var(--cyan);text-decoration:none;float:right">Auto TZ/Loc</a></label><input id="f_tzs" list="tzl" placeholder="Europe/London or UTC0"><datalist id="tzl"><option value="UTC0"><option value="Europe/London"><option value="Europe/Paris"><option value="Europe/Berlin"><option value="Europe/Rome"><option value="Europe/Madrid"><option value="Europe/Athens"><option value="America/New_York"><option value="America/Chicago"><option value="America/Denver"><option value="America/Los_Angeles"><option value="America/Sao_Paulo"><option value="Asia/Tokyo"><option value="Asia/Shanghai"><option value="Asia/Singapore"><option value="Asia/Kolkata"><option value="Asia/Dubai"><option value="Australia/Sydney"><option value="Australia/Perth"><option value="Pacific/Auckland"></datalist></div>
     <div><label for="f_tz">Legacy Offset (mins)</label><input id="f_tz" type="number"></div>
     <div><label for="f_cur">Fiat Currency</label><select id="f_cur"><option value="gbp">GBP (&pound;)</option><option value="usd">USD ($)</option><option value="eur">EUR (&euro;)</option></select></div>
@@ -163,7 +164,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_mqp">Port</label><input id="f_mqp" type="number" min="1" max="65535" value="1883"></div>
     <div><label for="f_mqt">Base Topic</label><input id="f_mqt" placeholder="blank = hostname"></div>
     <div><label for="f_mqu">Username</label><input id="f_mqu" placeholder="optional"></div>
-    <div><label for="f_mqpw">Password</label><input id="f_mqpw" type="password" placeholder="leave blank to keep"></div>
+    <div><label for="f_mqpw">Password <label style="display:inline;margin:0;color:var(--mut)"><input id="f_mqpw_clr" type="checkbox" style="width:auto;vertical-align:middle"> clear</label></label><input id="f_mqpw" type="password" placeholder="leave blank to keep"></div>
 
     <div class="sec-h"><span>Display, RGB LED &amp; Thermal Guard</span></div>
     <div><label for="f_ac">UI Accent Colour</label><input id="f_ac" type="color" value="#00f2fe" oninput="prv({accent_rgb:parseInt(this.value.slice(1),16)})"></div>
@@ -202,6 +203,28 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
       <span id="msg"></span>
     </div>
   </form>
+</div>
+<div id="fleet_box" class="card" style="display:none;margin-top:16px">
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+    <b style="font-size:12px;color:var(--cyan);letter-spacing:.5px">LAN FLEET MONITOR</b>
+    <input id="fl_sub" style="width:120px" placeholder="192.168.4.">
+    <button type="button" class="sm" onclick="scanFleet()">Scan /24</button>
+    <button type="button" class="sec sm" onclick="fleetCmd('/api/identify')">Identify All</button>
+    <span id="fl_sum" style="font-size:12px;color:var(--mut);margin-inline-start:auto"></span>
+  </div>
+  <div id="fl_list" style="font-family:ui-monospace,monospace;font-size:12px;overflow-x:auto"></div>
+</div>
+<div id="hist_box" class="card" style="display:none;margin-top:16px">
+  <div style="font-size:11px;color:var(--mut);letter-spacing:.8px;margin-bottom:6px">NOTABLE SHARES &amp; 1H TREND <span id="luck_s" style="float:right;color:var(--gold)"></span></div>
+  <div id="sh_list" style="font-family:ui-monospace,monospace;font-size:12px;color:var(--txt)"></div>
+</div>
+<div id="log_box" class="card" style="display:none;margin-top:16px">
+  <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+    <b style="font-size:12px;color:var(--cyan)">DEVICE LOGS</b>
+    <button type="button" class="sec sm" onclick="openLogs()">Refresh</button>
+    <button type="button" class="sec sm" onclick="$('log_box').style.display='none'">Close</button>
+  </div>
+  <pre id="log_pre" style="max-height:240px;overflow:auto;font-size:11px;color:var(--mut);white-space:pre-wrap;word-break:break-word"></pre>
 </div>
 <script>
 const $=id=>document.getElementById(id),hist=[];
@@ -252,16 +275,18 @@ function applyTel(d){
   const tts=d.tts_secs?' \u2022 ~'+fmtDur(d.tts_secs):'';
   $('pd').textContent='diff '+(d.pool_diff<10?d.pool_diff.toFixed(2):Math.round(d.pool_diff))+(d.pool_ping_ms?' '+d.pool_ping_ms+'ms':'')+tts+(d.last_share_err?' ['+d.last_share_err+']':'');
   $('sb').textContent=d.session_best.toFixed(2);
-  $('ab').textContent='all '+d.best_diff.toFixed(2)+(d.blocks_found?' \u2022 BLK:'+d.blocks_found:'');
+  $('ab').textContent='all '+d.best_diff.toFixed(2)+(d.blocks_found?' \u2022 BLK:'+d.blocks_found:'')+(d.pool_luck_pct?' \u2022 luck '+d.pool_luck_pct+'%':'');
   $('jb').textContent='#'+d.jobs;
   const odds=fmtOdds(d.rate_khs,d.net_diff);
   $('ip').textContent=d.ip+(odds?' \u2022 '+odds:'');
+  if(d.ip&&!$('fl_sub').value&&d.ip!=='--')$('fl_sub').value=d.ip.split('.').slice(0,3).join('.')+'.';
 }
 function setTok(){
   const t=prompt('Enter admin password/token (blank to clear):',localStorage.getItem('cyd_tok')||'');
   if(t===null)return;
   if(t)localStorage.setItem('cyd_tok',t);else localStorage.removeItem('cyd_tok');
   $('tokBtn').textContent=t?'Auth ✓':'Auth';
+  loadCfg();
 }
 async function apiReq(url,opts={}){
   const send=()=>{
@@ -285,13 +310,15 @@ const apiPost=(u,o={})=>apiReq(u,Object.assign({method:'POST'},o));
 async function poll(){
   try{const r=await fetch('/api/status');if(r.ok)applyTel(await r.json());}catch(e){}
 }
-let pollTimer=null;
+let pollTimer=null,sseRetryTimer=null,es=null;
 function startLive(){
   if(!window.EventSource){poll();pollTimer=setInterval(poll,2000);return;}
-  const es=new EventSource('/events');
+  if(es)es.close();
+  es=new EventSource('/events');
   es.addEventListener('state',e=>{
     $('sse_m').textContent='LIVE';
     if(pollTimer){clearInterval(pollTimer);pollTimer=null;}
+    if(sseRetryTimer){clearTimeout(sseRetryTimer);sseRetryTimer=null;}
     try{applyTel(JSON.parse(e.data));}catch(err){}
   });
   es.addEventListener('share',()=>{const m=$('msg');if(!m.textContent){m.textContent='Share accepted!';setTimeout(()=>{if(m.textContent==='Share accepted!')m.textContent='';},1800);}});
@@ -299,20 +326,38 @@ function startLive(){
   es.onerror=()=>{
     $('sse_m').textContent='POLL';
     if(!pollTimer){poll();pollTimer=setInterval(poll,2000);}
+    if(es.readyState===2&&!sseRetryTimer){sseRetryTimer=setTimeout(()=>{sseRetryTimer=null;startLive();},15000);}
   };
 }
 let prvT=null;
 function prv(p){clearTimeout(prvT);prvT=setTimeout(()=>{apiPost('/api/preview',{headers:{'Content-Type':'application/json'},body:JSON.stringify(p)}).catch(()=>{});},120);}
 function numOr(v,d){const n=parseFloat(v);return Number.isFinite(n)?n:d;}
-let hasAuth=false;
+let hasAuth=false,lastBody=null,isImported=false;
 const SFIELDS=[['f_hn','hostname'],['f_ssid','ssid'],['f_bw','backup_wallet'],['f_bk','backup_worker'],['f_mqh','mqtt_host'],['f_mqt','mqtt_topic'],['f_mqu','mqtt_user'],['f_sip','static_ip'],['f_sgw','static_gw'],['f_smk','static_mask'],['f_sdn','static_dns']];
 const NFIELDS=[['f_sd','pool_suggest_diff',0,0,null],['f_bsd','backup_suggest_diff',0,0,null],['f_tz','tz_offset_mins',0,null,null],['f_to','screen_timeout_mins',0,0,null],['f_br','brightness',25,1,100],['f_lb','led_brightness',40,1,100],['f_tl','temp_limit',85,0,95],['f_toff','temp_offset',0,-30,30],['f_nbr','night_brightness',8,0,100],['f_nf','night_fade_mins',30,0,120]];
 const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_nd','night_dim',false],['f_auth','auth_enabled',false]];
-function fillForm(c){
+function buildBody(){
+  const acNum=parseInt($('f_ac').value.slice(1),16),lcNum=parseInt($('f_lc').value.slice(1),16);
+  const clampP=(id,def)=>Math.min(65535,Math.max(1,numOr($(id).value,def)|0));
+  const b={
+    pool_host:$('f_ph').value.trim(),pool_port:clampP('f_pp',3351),wallet:$('f_wl').value.trim(),worker:$('f_wk').value.trim(),
+    backup_pool_host:$('f_bh').value.trim(),backup_pool_port:clampP('f_bp',3333),
+    mqtt_port:clampP('f_mqp',1883),timezone:$('f_tzs').value.trim()||'UTC0',
+    led_mode:$('f_lm').value,led_color:Number.isFinite(lcNum)?lcNum:0xf2fe,
+    accent_rgb:Number.isFinite(acNum)?acNum:0xf2fe,currency:$('f_cur').value,coin:$('f_coin').value,
+    latitude:numOr($('f_lat').value,51.5074),longitude:numOr($('f_lon').value,-0.1278)
+  };
+  SFIELDS.forEach(([id,k])=>b[k]=id==='f_ssid'?$('f_ssid').value:$(id).value.trim());
+  NFIELDS.forEach(([id,k,def,lo,hi])=>{let v=numOr($(id).value,def)|0;if(lo!=null)v=Math.max(lo,v);if(hi!=null)v=Math.min(hi,v);b[k]=v;});
+  BFIELDS.forEach(([id,k])=>b[k]=$(id).checked);
+  return b;
+}
+function fillForm(c,imported=false){
   SFIELDS.forEach(([id,k])=>$(id).value=c[k]||'');
   NFIELDS.forEach(([id,k,def])=>$(id).value=c[k]??def);
   BFIELDS.forEach(([id,k,def])=>$(id).checked=def?c[k]!==false:!!c[k]);
   ['f_wpw','f_pw','f_bpw','f_mqpw','f_apw'].forEach(id=>$(id).value='');
+  $('f_wpw_clr').checked=false;$('f_mqpw_clr').checked=false;
   $('f_ph').value=c.pool_host||c.stratumURL||'';$('f_pp').value=c.pool_port||c.stratumPort||3351;
   if(c.stratumUser&&!c.wallet){const sp=c.stratumUser.split('.');$('f_wl').value=sp[0]||'';$('f_wk').value=sp.slice(1).join('.')||'';}else{$('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';}
   $('f_bh').value=c.backup_pool_host||c.fallbackStratumURL||'';$('f_bp').value=c.backup_pool_port||c.fallbackStratumPort||3333;
@@ -328,7 +373,8 @@ function fillForm(c){
   const lc=c.led_color??c.ledColor;
   $('f_lc').value=typeof lc==='number'?'#'+lc.toString(16).padStart(6,'0'):(lc||ac||'#00f2fe');
   $('f_lat').value=c.latitude??51.5074;$('f_lon').value=c.longitude??-0.1278;
-  hasAuth=!!c.auth_enabled;
+  isImported=imported;
+  if(!imported){hasAuth=!!c.auth_enabled;lastBody=buildBody();}
   syncCitySelect();
 }
 let CITIES=[];
@@ -379,30 +425,26 @@ function useLoc(){
 }
 $('cfg').onsubmit=async e=>{
   e.preventDefault();
-  const authOn=$('f_auth').checked,newPw=$('f_apw').value;
-  if(authOn&&!newPw.trim()&&!hasAuth){$('msg').textContent='Enter Admin Password to enable Auth';return;}
-  const acNum=parseInt($('f_ac').value.slice(1),16),lcNum=parseInt($('f_lc').value.slice(1),16);
-  const clampP=(id,def)=>Math.min(65535,Math.max(1,numOr($(id).value,def)|0));
-  const body={
-    pool_host:$('f_ph').value,pool_port:clampP('f_pp',3351),wallet:$('f_wl').value,worker:$('f_wk').value,
-    backup_pool_host:$('f_bh').value,backup_pool_port:clampP('f_bp',3333),
-    mqtt_port:clampP('f_mqp',1883),timezone:$('f_tzs').value.trim()||'UTC0',
-    led_mode:$('f_lm').value,led_color:Number.isFinite(lcNum)?lcNum:0xf2fe,
-    accent_rgb:Number.isFinite(acNum)?acNum:0xf2fe,currency:$('f_cur').value,coin:$('f_coin').value,
-    latitude:numOr($('f_lat').value,51.5074),longitude:numOr($('f_lon').value,-0.1278)
-  };
-  SFIELDS.forEach(([id,k])=>body[k]=id==='f_ssid'?$('f_ssid').value:$(id).value.trim());
-  NFIELDS.forEach(([id,k,def,lo,hi])=>{let v=numOr($(id).value,def)|0;if(lo!=null)v=Math.max(lo,v);if(hi!=null)v=Math.min(hi,v);body[k]=v;});
-  BFIELDS.forEach(([id,k])=>body[k]=$(id).checked);
+  const authOn=$('f_auth').checked,newPw=$('f_apw').value.trim();
+  if(authOn&&!newPw&&!hasAuth){$('msg').textContent='Enter Admin Password to enable Auth';return;}
+  const full=buildBody(),body={};
+  for(const k in full){
+    if(isImported||!lastBody||full[k]!==lastBody[k])body[k]=full[k];
+  }
   [['f_wpw','wifi_pw'],['f_pw','pool_pw'],['f_bpw','backup_pool_pw'],['f_mqpw','mqtt_pass'],['f_apw','auth_pass']].forEach(([id,k])=>{if($(id).value)body[k]=$(id).value;});
+  if($('f_wpw_clr').checked)body.wifi_pw='';
+  if($('f_mqpw_clr').checked)body.mqtt_pass='';
+  if(!Object.keys(body).length){$('msg').textContent='No changes';setTimeout(()=>$('msg').textContent='',1500);return;}
   try{
     const r=await apiPost('/api/config',{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(r.ok){
       document.documentElement.style.setProperty('--cyan',$('f_ac').value);
-      hasAuth=authOn;
+      lastBody=full;isImported=false;hasAuth=authOn;
       if(newPw&&authOn)localStorage.setItem('cyd_tok',newPw);
+      if(!authOn)localStorage.removeItem('cyd_tok');
       $('tokBtn').style.display=hasAuth?'':'none';
       $('tokBtn').textContent=localStorage.getItem('cyd_tok')?'Auth ✓':'Auth';
+      $('f_wpw_clr').checked=false;$('f_mqpw_clr').checked=false;
       $('msg').textContent='Saved!';
     }else{let err='';try{err=(await r.json()).error||'';}catch(ex){}$('msg').textContent='Error ('+r.status+(err?': '+err:'')+')';}
   }catch(err){$('msg').textContent='Save failed';}
@@ -418,15 +460,57 @@ async function exportCfg(){
 }
 $('imp').onchange=async e=>{
   const f=e.target.files[0];if(!f)return;
-  try{const c=JSON.parse(await f.text());fillForm(c);$('msg').textContent='Loaded JSON — click Save';}catch(err){$('msg').textContent='Invalid JSON';}
+  try{const c=JSON.parse(await f.text());fillForm(c,true);$('msg').textContent='Loaded JSON — click Save';}catch(err){$('msg').textContent='Invalid JSON';}
   e.target.value='';
 };
+async function openLogs(){
+  const b=$('log_box');b.style.display='';
+  try{const r=await apiReq('/api/logs');$('log_pre').textContent=r.ok?await r.text():'Auth required ('+r.status+')';}catch(e){$('log_pre').textContent='Log fetch failed';}
+  b.scrollIntoView({behavior:'smooth'});
+}
+async function loadHist(){
+  try{
+    const r=await fetch('/api/history');if(!r.ok)return;
+    const h=await r.json();
+    if(h.rate_1m&&h.rate_1m.length){hist.length=0;h.rate_1m.slice(-24).forEach(v=>hist.push(v));drawSpark();}
+    if(h.shares&&h.shares.length){
+      $('hist_box').style.display='';
+      $('sh_list').innerHTML=h.shares.slice().reverse().map(s=>'<div>'+fmtDur(s.up)+' ago | diff <b>'+s.diff.toFixed(2)+'</b> | '+(s.ok?'<span style="color:var(--ok)">OK</span>':'<span style="color:var(--err)">REJ</span>')+'</div>').join('');
+    }
+  }catch(e){}
+}
+let fleet=[];
+function toggleFleet(){const b=$('fleet_box');b.style.display=b.style.display?'':'none';if(!b.style.display)b.scrollIntoView({behavior:'smooth'});}
+async function scanFleet(){
+  const pre=$('fl_sub').value.trim();if(!pre)return;
+  fleet=[];$('fl_sum').textContent='Scanning '+pre+'1..254...';$('fl_list').textContent='';
+  let nxt=1;
+  async function worker(){
+    while(nxt<=254){
+      const ip=pre+(nxt++);
+      try{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),700);
+        const r=await fetch('http://'+ip+'/probe',{signal:ac.signal});clearTimeout(tm);
+        if(r.ok){const d=await r.json();if(d&&d.version)fleet.push(d);}
+      }catch(e){}
+    }
+  }
+  await Promise.all(Array.from({length:16},worker));
+  fleet.sort((a,b)=>(a.hostname||'').localeCompare(b.hostname||''));
+  const tot=fleet.reduce((s,d)=>s+(d.rate_khs||0),0);
+  $('fl_sum').textContent=fleet.length+' node(s) \u2022 '+(tot>=1000?(tot/1000).toFixed(2)+' MH/s':tot.toFixed(1)+' KH/s');
+  $('fl_list').innerHTML=fleet.map(d=>'<div><a href="http://'+d.ip+'/" target="_blank" style="color:var(--cyan)">'+d.ip+'</a> '+(d.hostname||'?')+' | '+d.version+' | '+(d.rate_khs||0).toFixed(1)+'kH/s | best '+(d.best_diff||0).toFixed(1)+' | '+(d.temp_c?d.temp_c.toFixed(0)+'C':'--')+'</div>').join('')||'None found';
+}
+async function fleetCmd(ep){
+  const tok=localStorage.getItem('cyd_tok'),h=tok?{'Authorization':'Bearer '+tok}:{};
+  await Promise.all(fleet.map(d=>fetch('http://'+d.ip+ep,{method:'POST',headers:h}).catch(()=>{})));
+  $('fl_sum').textContent='Sent '+ep+' to '+fleet.length+' nodes';
+}
 async function toggleScr(){try{const r=await apiPost('/api/screen');if(r.ok){const d=await r.json();$('scrBtn').textContent=d.screen_on?'Screen: ON':'Screen: OFF';}}catch(e){}}
 async function calTouch(){try{const r=await apiPost('/api/touch/calibrate');$('msg').textContent=r.ok?'Tap corners on CYD screen...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',4000);}
 async function ident(){try{const r=await apiPost('/api/identify');$('msg').textContent=r.ok?'Identifying 10s...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',2500);}
 async function rebootDev(){try{const r=await apiPost('/api/reboot');$('msg').textContent=r.ok?'Rebooting...':'Failed';}catch(e){$('msg').textContent='Error';}}
 async function resetDev(){if(!confirm('Factory reset WiFi & stats?'))return;try{const r=await apiPost('/api/reset');$('msg').textContent=r.ok?'Resetting...':'Failed';}catch(e){$('msg').textContent='Error';}}
-loadCfg();loadCities();if(location.hostname==='192.168.4.1')loadScan(false);startLive();
+loadCfg();loadCities();loadHist();if(location.hostname==='192.168.4.1')loadScan(false);startLive();
 </script>
 </body>
 </html>

@@ -36,7 +36,10 @@ a:hover{color:var(--txt)}
   </form>
   <form id="fu" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--bd)">
     <input type="url" id="url" class="inp" placeholder="Or pull firmware URL (http:// or https://...)">
-    <button type="submit">Pull &amp; Flash URL</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="submit">Pull &amp; Flash URL</button>
+      <button type="button" id="ghBtn" style="background:rgba(255,255,255,.08);color:var(--txt);border:1px solid var(--bd)">Check GitHub Release</button>
+    </div>
     <div class="sub" style="margin:6px 0 0">Tip: provide SHA-256 above when pulling over HTTPS URL.</div>
   </form>
   <div class="bar"><div class="fill" id="pg"></div></div>
@@ -44,14 +47,38 @@ a:hover{color:var(--txt)}
   <a href="/">&larr; Back to Dashboard</a>
 </div>
 <script>
+let needAuth=false;
 fetch('/api/system/update').then(r=>r.json()).then(d=>{
+  needAuth=!!d.authEnabled;
   document.getElementById('slot').textContent='Active slot: '+d.slot+' | Version: '+d.version+(d.hasDualOta?'':' (No Dual-OTA)');
   if(!d.hasDualOta){document.querySelectorAll('button').forEach(b=>b.disabled=true);document.getElementById('st').textContent='OTA disabled: single-partition layout';}
 }).catch(()=>{});
+document.getElementById('ghBtn').onclick=async()=>{
+  const st=document.getElementById('st');
+  st.textContent='Checking GitHub releases...';
+  try{
+    const r=await fetch('https://api.github.com/repos/aetherwraith/cyd-miner-rs/releases/latest');
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const rel=await r.json();
+    const bin=(rel.assets||[]).find(a=>a.name.endsWith('.bin'));
+    const shaAsset=(rel.assets||[]).find(a=>a.name.endsWith('.sha256'));
+    if(bin)document.getElementById('url').value=bin.browser_download_url;
+    if(shaAsset){
+      const sr=await fetch(shaAsset.browser_download_url);
+      if(sr.ok){const m=(await sr.text()).match(/[a-fA-F0-9]{64}/);if(m)document.getElementById('sha').value=m[0];}
+    }
+    st.textContent='Latest '+rel.tag_name+(bin?' ready — click Pull & Flash URL':' (no .bin asset in release)');
+  }catch(e){st.textContent='GitHub check failed: '+e.message;}
+};
 document.getElementById('f').onsubmit=e=>{
   e.preventDefault();
   const btn=document.querySelector('#f button');
   const file=document.getElementById('bin').files[0];if(!file)return;
+  if(needAuth&&!localStorage.getItem('cyd_tok')){
+    const t=prompt('Admin password required:');
+    if(!t)return;
+    localStorage.setItem('cyd_tok',t);
+  }
   const st=document.getElementById('st'),pg=document.getElementById('pg');
   const sha=document.getElementById('sha').value.trim();
   const sendUpload=allowRetry=>{

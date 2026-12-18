@@ -194,21 +194,22 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
         let qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
         pos += 4; // QTYPE + QCLASS
 
-        if first_len == hostname.len()
+        if lbl_idx == 2
+            && first_len == hostname.len()
             && first_lbl[..first_len].eq_ignore_ascii_case(hostname)
             && second_lbl[..second_len].eq_ignore_ascii_case(b"local")
-            && third_len == 0
             && (qtype == 1 || qtype == 255)
         {
             want_a = true;
-        } else if (first_lbl[..first_len].eq_ignore_ascii_case(b"_nerdminer")
-            || first_lbl[..first_len].eq_ignore_ascii_case(b"_http"))
+        } else if (lbl_idx == 2 || (lbl_idx == 3 && third_lbl[..third_len].eq_ignore_ascii_case(b"local")))
+            && (first_lbl[..first_len].eq_ignore_ascii_case(b"_nerdminer")
+                || first_lbl[..first_len].eq_ignore_ascii_case(b"_http"))
             && second_lbl[..second_len].eq_ignore_ascii_case(b"_tcp")
-            && (third_len == 0 || third_lbl[..third_len].eq_ignore_ascii_case(b"local"))
             && (qtype == 12 || qtype == 33 || qtype == 255)
         {
             want_ptr = true;
-        } else if first_len == hostname.len()
+        } else if lbl_idx == 4
+            && first_len == hostname.len()
             && first_lbl[..first_len].eq_ignore_ascii_case(hostname)
             && (second_lbl[..second_len].eq_ignore_ascii_case(b"_nerdminer")
                 || second_lbl[..second_len].eq_ignore_ascii_case(b"_http"))
@@ -259,12 +260,12 @@ where
         let host = get_hostname();
         info!("mDNS active: {}.local -> {}.{}.{}.{}", host, ip[0], ip[1], ip[2], ip[3]);
 
-        // Unsolicited announcement on boot/connect
-        let mut resp = [0u8; 448];
-        send_mdns_records(&sock, host.as_bytes(), ip, true, true, &mut resp).await;
+        // Unsolicited announcement on boot/connect (reuse single 768 B buffer for both RX & TX)
+        let mut buf = [0u8; 768];
+        send_mdns_records(&sock, host.as_bytes(), ip, true, true, &mut buf).await;
 
         let mut last_host = host;
-        let mut pkt = [0u8; 768];
+        let mut last_ip = ip;
         loop {
             if !stack.is_link_up() {
                 break;
@@ -272,24 +273,27 @@ where
             let cur_ip = stack
                 .config_v4()
                 .map(|c| c.address.address().octets())
-                .unwrap_or(ip);
+                .unwrap_or(last_ip);
             let h_now = get_hostname();
-            if h_now != last_host && !h_now.is_empty() {
-                last_host = h_now;
-                send_mdns_records(&sock, last_host.as_bytes(), cur_ip, true, true, &mut resp).await;
+            if (h_now != last_host && !h_now.is_empty()) || cur_ip != last_ip {
+                if !h_now.is_empty() {
+                    last_host = h_now;
+                }
+                last_ip = cur_ip;
+                send_mdns_records(&sock, last_host.as_bytes(), last_ip, true, true, &mut buf).await;
             }
-            match embassy_time::with_timeout(Duration::from_secs(30), sock.recv_from(&mut pkt)).await
+            match embassy_time::with_timeout(Duration::from_secs(30), sock.recv_from(&mut buf)).await
             {
                 Ok(Ok((n, _))) => {
                     let h = get_hostname();
-                    let (want_a, want_ptr) = query_matches(&pkt[..n], h.as_bytes());
+                    let (want_a, want_ptr) = query_matches(&buf[..n], h.as_bytes());
                     send_mdns_records(
                         &sock,
                         h.as_bytes(),
                         cur_ip,
                         want_a && !want_ptr,
                         want_ptr,
-                        &mut resp,
+                        &mut buf,
                     )
                     .await;
                 }
@@ -307,7 +311,7 @@ async fn send_mdns_records(
     ip: [u8; 4],
     send_a: bool,
     send_ptr: bool,
-    resp: &mut [u8; 448],
+    resp: &mut [u8],
 ) {
     if send_a {
         let len = build_a_response(host, ip, resp);

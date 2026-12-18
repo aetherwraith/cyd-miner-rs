@@ -17,21 +17,40 @@ fn build_cities_gz(src: &str, out_name: &str) {
     let body_end = slice[body_start..].find("];").expect("CITIES end") + body_start;
     let mut json = String::from("[");
     for raw_line in slice[body_start..body_end].lines() {
-        let t = raw_line.trim().trim_end_matches(',');
+        let no_comment = raw_line.split("//").next().unwrap_or("").trim();
+        let t = no_comment.trim_end_matches(',');
         if let Some(inner) = t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
             let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-            if parts.len() == 4 {
-                if json.len() > 1 {
-                    json.push(',');
-                }
-                let lat: f32 = parts[1].parse().expect("city lat");
-                let lon: f32 = parts[2].parse().expect("city lon");
-                json.push_str(&format!("[{},{:.4},{:.4},{}]", parts[0], lat, lon, parts[3]));
+            assert_eq!(parts.len(), 4, "malformed CITIES entry: {raw_line}");
+            if json.len() > 1 {
+                json.push(',');
             }
+            let lat: f32 = parts[1].parse().expect("city lat");
+            let lon: f32 = parts[2].parse().expect("city lon");
+            json.push_str(&format!("[{},{:.4},{:.4},{}]", parts[0], lat, lon, parts[3]));
         }
     }
     json.push(']');
     assert!(json.len() > 20, "parsed empty CITIES json");
+    gzip_bytes(json.as_bytes(), out_name);
+}
+
+fn gzip_asset(src: &str, out_name: &str) {
+    println!("cargo:rerun-if-changed={src}");
+    let raw = std::fs::read_to_string(src).expect("read web asset");
+    let mut mini = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || (t.starts_with("<!--") && t.ends_with("-->")) {
+            continue;
+        }
+        mini.push_str(t);
+        mini.push('\n');
+    }
+    gzip_bytes(mini.as_bytes(), out_name);
+}
+
+fn gzip_bytes(data: &[u8], out_name: &str) {
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let dst = std::path::Path::new(&out_dir).join(out_name);
     let mut child = std::process::Command::new("gzip")
@@ -39,28 +58,16 @@ fn build_cities_gz(src: &str, out_name: &str) {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
-        .expect("spawn gzip for cities");
+        .expect("spawn gzip");
     use std::io::Write;
     child
         .stdin
         .as_mut()
         .expect("stdin")
-        .write_all(json.as_bytes())
-        .expect("write cities stdin");
-    let out = child.wait_with_output().expect("wait gzip cities");
-    assert!(out.status.success(), "gzip failed for cities.json");
-    std::fs::write(dst, out.stdout).expect("write cities.json.gz");
-}
-
-fn gzip_asset(src: &str, out_name: &str) {
-    println!("cargo:rerun-if-changed={src}");
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
-    let dst = std::path::Path::new(&out_dir).join(out_name);
-    let out = std::process::Command::new("gzip")
-        .args(["-9", "-n", "-c", src])
-        .output()
-        .expect("gzip web asset");
-    assert!(out.status.success(), "gzip failed for {src}");
+        .write_all(data)
+        .expect("write gzip stdin");
+    let out = child.wait_with_output().expect("wait gzip");
+    assert!(out.status.success(), "gzip failed for {out_name}");
     std::fs::write(dst, out.stdout).expect("write gzipped asset");
 }
 

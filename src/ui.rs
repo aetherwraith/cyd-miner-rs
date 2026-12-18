@@ -98,6 +98,8 @@ pub struct UiSnapshot {
     pub safe_mode: bool,
     pub brightness: u8,
     pub auto_brightness: bool,
+    pub hw_false_hits: u32,
+    pub reset_reason: &'static str,
 }
 
 impl Default for UiSnapshot {
@@ -160,6 +162,8 @@ impl Default for UiSnapshot {
             safe_mode: false,
             brightness: 25,
             auto_brightness: true,
+            hw_false_hits: 0,
+            reset_reason: "unknown",
         }
     }
 }
@@ -298,38 +302,42 @@ pub fn draw_full<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot)
     Ok(())
 }
 
-fn draw_header_status<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    Rectangle::new(Point::new(184, 3), Size::new(132, 21))
-        .into_styled(PrimitiveStyle::with_fill(CARD_TOP))
-        .draw(disp)?;
-
-    let (status_txt, status_col) = if snap.safe_mode {
-        ("SAFE", AMBER)
-    } else if snap.ap_mode {
-        ("SETUP", AMBER)
-    } else if snap.thermal_throttle {
-        ("HOT!", AMBER)
-    } else if snap.pool_connected {
-        if snap.using_backup {
-            ("BKUP", AMBER)
-        } else {
-            ("POOL", EMERALD)
-        }
-    } else if snap.wifi_connected {
-        ("WIFI", BLUE)
+fn draw_header_status<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+    clock_only: bool,
+) -> Result<(), D::Error> {
+    if clock_only {
+        fill_rect(disp, 240, 5, 74, 18, CARD_TOP)?;
     } else {
-        ("BENCH", AMBER)
-    };
-    Rectangle::new(Point::new(192, 11), Size::new(5, 5))
-        .into_styled(PrimitiveStyle::with_fill(status_col))
+        fill_rect(disp, 184, 3, 132, 21, CARD_TOP)?;
+
+        let (status_txt, status_col) = if snap.safe_mode {
+            ("SAFE", AMBER)
+        } else if snap.ap_mode {
+            ("SETUP", AMBER)
+        } else if snap.thermal_throttle {
+            ("HOT!", AMBER)
+        } else if snap.pool_connected {
+            if snap.using_backup {
+                ("BKUP", AMBER)
+            } else {
+                ("POOL", EMERALD)
+            }
+        } else if snap.wifi_connected {
+            ("WIFI", BLUE)
+        } else {
+            ("BENCH", AMBER)
+        };
+        fill_rect(disp, 192, 11, 5, 5, status_col)?;
+        Text::with_alignment(
+            status_txt,
+            Point::new(236, 17),
+            MonoTextStyle::new(&FONT_6X10, status_col),
+            Alignment::Right,
+        )
         .draw(disp)?;
-    Text::with_alignment(
-        status_txt,
-        Point::new(236, 17),
-        MonoTextStyle::new(&FONT_6X10, status_col),
-        Alignment::Right,
-    )
-    .draw(disp)?;
+    }
 
     let mut up: String<12> = String::new();
     if let Some((hh, mm)) = snap.clock_hhmm {
@@ -364,18 +372,20 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
     if hdr_worker_dirty {
         draw_header(disp, snap)?;
     } else {
-        let hdr_dirty = prev.map_or(true, |p| {
+        let pill_dirty = prev.map_or(true, |p| {
             p.safe_mode != snap.safe_mode
                 || p.ap_mode != snap.ap_mode
                 || p.thermal_throttle != snap.thermal_throttle
                 || p.pool_connected != snap.pool_connected
                 || p.using_backup != snap.using_backup
                 || p.wifi_connected != snap.wifi_connected
-                || p.clock_hhmm != snap.clock_hhmm
+        });
+        let clock_dirty = prev.map_or(true, |p| {
+            p.clock_hhmm != snap.clock_hhmm
                 || (snap.clock_hhmm.is_none() && p.uptime_secs != snap.uptime_secs)
         });
-        if hdr_dirty {
-            draw_header_status(disp, snap)?;
+        if pill_dirty || clock_dirty {
+            draw_header_status(disp, snap, !pill_dirty)?;
         }
     }
     if prev.map_or(false, |p| p.pool_host != snap.pool_host || p.accent != snap.accent) {
@@ -391,9 +401,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || p.coin != snap.coin
             });
             if price_dirty {
-                Rectangle::new(Point::new(82, 40), Size::new(104, 14))
-                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                    .draw(disp)?;
+                fill_rect(disp, 82, 40, 104, 14, CARD_BG)?;
                 if snap.btc_price > 0 {
                     let mut p_str: String<18> = String::new();
                     let coin = if snap.coin == "bch" { "BCH " } else { "BTC " };
@@ -432,16 +440,15 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || p.accent != snap.accent
                     || p.block_alert != snap.block_alert
             });
-            let sub2_dirty = hero_dirty
-                || prev.map_or(true, |p| {
-                    p.fast_fee_sat != snap.fast_fee_sat
-                        || (p.net_diff - snap.net_diff).abs() >= 1.0
-                        || p.blocks_found != snap.blocks_found
-                });
+            let sub2_dirty = prev.map_or(true, |p| {
+                p.fast_fee_sat != snap.fast_fee_sat
+                    || (p.net_diff - snap.net_diff).abs() >= 1.0
+                    || p.blocks_found != snap.blocks_found
+                    || (p.total_khs == 0.0) != (snap.total_khs == 0.0)
+                    || (p.total_khs - snap.total_khs).abs() >= 5.0
+            });
             if hero_dirty {
-                Rectangle::new(Point::new(14, 54), Size::new(172, 46))
-                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                    .draw(disp)?;
+                fill_rect(disp, 14, 54, 172, 46, CARD_BG)?;
 
                 let mut hr_str: String<18> = String::new();
                 if snap.block_alert {
@@ -555,9 +562,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || p.pool_ping_ms != snap.pool_ping_ms
             });
             if shares_dirty {
-                Rectangle::new(Point::new(12, 150), Size::new(86, 40))
-                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                    .draw(disp)?;
+                fill_rect(disp, 12, 150, 90, 40, CARD_BG)?;
                 let mut ok_s: String<8> = String::new();
                 format_count_compact(snap.shares_ok, &mut ok_s);
                 let mut sh: String<16> = String::new();
@@ -566,7 +571,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 } else {
                     let _ = write!(sh, "{}/{}", ok_s, snap.shares_rej);
                 }
-                Text::new(crate::prefix_chars(sh.as_str(), 9), Point::new(14, 165), val_style)
+                Text::new(crate::prefix_chars(sh.as_str(), 11), Point::new(14, 165), val_style)
                     .draw(disp)?;
                 let mut pd: String<18> = String::new();
                 if snap.pool_ping_ms > 0 {
@@ -651,8 +656,11 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || p.shares_ok != snap.shares_ok
                     || p.shares_rej != snap.shares_rej
                     || p.shares_stale != snap.shares_stale
+                    || p.using_backup != snap.using_backup
                     || p.failover_retry_s != snap.failover_retry_s
                     || p.failover_reason != snap.failover_reason
+                    || p.hw_false_hits != snap.hw_false_hits
+                    || p.reset_reason != snap.reset_reason
                     || p.last_share_err != snap.last_share_err
                     || p.night_dimming != snap.night_dimming
                     || p.night_dim != snap.night_dim
@@ -704,7 +712,7 @@ fn draw_header<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
     let worker_style = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
     Text::new(crate::prefix_chars(&snap.worker, 15), Point::new(78, 18), worker_style).draw(disp)?;
 
-    draw_header_status(disp, snap)?;
+    draw_header_status(disp, snap, false)?;
     Ok(())
 }
 
@@ -947,23 +955,37 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
     fill_rect(disp, 14, 62, 292, 16, CARD_BG)?;
     Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 74), txt).draw(disp)?;
 
-    line.clear();
-    if snap.wifi_rssi < 0 {
+    fill_rect(disp, 14, 80, 292, 16, CARD_BG)?;
+    if !snap.last_share_err.is_empty() && snap.hw_false_hits > 0 {
         let _ = write!(
             line,
-            "Temp:{:.0}C | WiFi:{}dBm | Ping:{}ms",
-            snap.temp_c, snap.wifi_rssi, snap.pool_ping_ms
+            "Temp:{:.0}C | WiFi:{}dBm | HWerr:{}",
+            snap.temp_c, snap.wifi_rssi, snap.hw_false_hits
+        );
+    } else if snap.reset_reason == "brownout" {
+        let _ = write!(
+            line,
+            "Temp:{:.0}C | WiFi:{}dBm | BROWNOUT!",
+            snap.temp_c, snap.wifi_rssi
         );
     } else {
-        let _ = write!(
-            line,
-            "Temp:{:.0}C | Ping:{}ms | {}",
-            snap.temp_c,
-            snap.pool_ping_ms,
-            if snap.invert_colors { "Inv" } else { "Norm" }
-        );
+        line.clear();
+        if snap.wifi_rssi < 0 {
+            let _ = write!(
+                line,
+                "Temp:{:.0}C | WiFi:{}dBm | Ping:{}ms",
+                snap.temp_c, snap.wifi_rssi, snap.pool_ping_ms
+            );
+        } else {
+            let _ = write!(
+                line,
+                "Temp:{:.0}C | Ping:{}ms | {}",
+                snap.temp_c,
+                snap.pool_ping_ms,
+                if snap.invert_colors { "Inv" } else { "Norm" }
+            );
+        }
     }
-    fill_rect(disp, 14, 80, 292, 16, CARD_BG)?;
     Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 92), txt).draw(disp)?;
 
     line.clear();

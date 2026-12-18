@@ -36,9 +36,9 @@ impl ByteRing {
         }
     }
 
-    fn copy_raw_to(&self, dst: &mut [u8; RING_CAP]) -> usize {
+    fn copy_raw_to(&self, dst: &mut [u8; RING_CAP]) -> (usize, usize) {
         if self.len == 0 {
-            return 0;
+            return (0, 0);
         }
         let first_len = self.len.min(RING_CAP - self.head);
         dst[..first_len].copy_from_slice(&self.buf[self.head..self.head + first_len]);
@@ -46,15 +46,7 @@ impl ByteRing {
         if rem > 0 {
             dst[first_len..first_len + rem].copy_from_slice(&self.buf[..rem]);
         }
-        let total = first_len + rem;
-        if self.len == RING_CAP {
-            if let Some(nl) = dst[..total].iter().position(|&b| b == b'\n') {
-                let start = nl + 1;
-                dst.copy_within(start..total, 0);
-                return total - start;
-            }
-        }
-        total
+        (first_len + rem, self.len)
     }
 }
 
@@ -104,9 +96,18 @@ pub fn init_logger(level: LevelFilter) {
 /// Copy complete buffered log lines into `out`.
 pub fn read_logs<const N: usize>(out: &mut String<N>) {
     let mut raw = [0u8; RING_CAP];
-    let n = critical_section::with(|cs| LOG_RING.borrow(cs).borrow().copy_raw_to(&mut raw));
+    let (total, len_was) =
+        critical_section::with(|cs| LOG_RING.borrow(cs).borrow().copy_raw_to(&mut raw));
+    let start = if len_was == RING_CAP {
+        raw[..total]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(0, |nl| nl + 1)
+    } else {
+        0
+    };
     out.clear();
-    for chunk in raw[..n].utf8_chunks() {
+    for chunk in raw[start..total].utf8_chunks() {
         if out.push_str(chunk.valid()).is_err() {
             break;
         }

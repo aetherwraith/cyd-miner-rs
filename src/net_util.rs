@@ -141,6 +141,126 @@ pub fn decode_base64(input: &str, out: &mut [u8]) -> Option<usize> {
     Some(out_len)
 }
 
+/// Case-insensitively strip `prefix` from `s`, returning the remaining tail.
+#[inline]
+pub fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    (s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()))
+        .then(|| &s[prefix.len()..])
+}
+
+/// Extract the raw value token after `"key":` from a flat JSON object (`body`), ignoring substrings inside values.
+fn find_json_val<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0i32;
+    let b = body.as_bytes();
+    let kb = key.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                let mut end = start;
+                let mut k_esc = false;
+                while end < b.len() {
+                    if k_esc {
+                        k_esc = false;
+                    } else if b[end] == b'\\' {
+                        k_esc = true;
+                    } else if b[end] == b'"' {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end >= b.len() {
+                    return None;
+                }
+                if depth == 1 && &b[start..end] == kb {
+                    let after_q = body[end + 1..].trim_start();
+                    if let Some(val) = after_q.strip_prefix(':') {
+                        return Some(val.trim_start());
+                    }
+                }
+                i = end + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Extract a string value (rejecting unescaped or backslash-escaped? handles `\"` and `\\`) for `"key"` or alias.
+pub fn json_str<'a>(body: &'a str, keys: &[&str]) -> Option<&'a str> {
+    for &k in keys {
+        if let Some(rest) = find_json_val(body, k) {
+            if let Some(inner) = rest.strip_prefix('"') {
+                // Fast slice when no escapes; simple scan up to closing unescaped `"`
+                let ib = inner.as_bytes();
+                let mut idx = 0usize;
+                while idx < ib.len() {
+                    if ib[idx] == b'\\' {
+                        idx += 2;
+                        continue;
+                    }
+                    if ib[idx] == b'"' {
+                        return Some(&inner[..idx]);
+                    }
+                    idx += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract a `u32` (decimal) for the first matching JSON key/alias.
+pub fn json_u32(body: &str, keys: &[&str]) -> Option<u32> {
+    for &k in keys {
+        if let Some(rest) = find_json_val(body, k) {
+            let tok = rest.split([',', '}', ']', ' ', '\t', '\r', '\n']).next()?;
+            if let Ok(v) = tok.parse::<u32>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Extract a JSON boolean for the first matching key/alias.
+pub fn json_bool(body: &str, keys: &[&str]) -> Option<bool> {
+    for &k in keys {
+        if let Some(rest) = find_json_val(body, k) {
+            if rest.starts_with("true") {
+                return Some(true);
+            }
+            if rest.starts_with("false") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
 /// Step arbitrary (even non-contiguous) BIP-310 version-rolling bits inside `mask`.
 #[inline(always)]
 pub const fn step_version_mask(cur_bits: u32, mask: u32) -> u32 {
@@ -182,15 +302,12 @@ pub fn check_http_auth(hdr_bytes: &[u8], expected_pass: &str) -> bool {
     let Some(auth) = find_http_header(hdr_bytes, "authorization") else {
         return false;
     };
-    if let Some(rest) = auth.get(..7).filter(|p| p.eq_ignore_ascii_case("bearer ")) {
-        let _ = rest;
-        let tok = auth[7..].trim();
-        return ct_eq(tok.as_bytes(), expected_pass.as_bytes());
+    if let Some(rest) = strip_prefix_ascii_case(auth, "bearer ") {
+        return ct_eq(rest.trim().as_bytes(), expected_pass.as_bytes());
     }
-    if let Some(rest) = auth.get(..6).filter(|p| p.eq_ignore_ascii_case("basic ")) {
-        let _ = rest;
+    if let Some(rest) = strip_prefix_ascii_case(auth, "basic ") {
         let mut raw = [0u8; 160];
-        if let Some(n) = decode_base64(auth[6..].trim(), &mut raw) {
+        if let Some(n) = decode_base64(rest.trim(), &mut raw) {
             if let Ok(decoded) = core::str::from_utf8(&raw[..n]) {
                 let pw = decoded.split_once(':').map(|(_, p)| p).unwrap_or(decoded);
                 return ct_eq(pw.as_bytes(), expected_pass.as_bytes());
@@ -269,5 +386,10 @@ mod tests {
         let (t2, _) = next_cli_arg(r1).unwrap();
         assert_eq!(t1, "My WiFi");
         assert_eq!(t2, "pass 123");
+
+        let obj = r#"{"url":"https://example.com/fw.bin","port":3333,"on":true,"nested":{"on":false}}"#;
+        assert_eq!(json_str(obj, &["url"]), Some("https://example.com/fw.bin"));
+        assert_eq!(json_u32(obj, &["port"]), Some(3333));
+        assert_eq!(json_bool(obj, &["on"]), Some(true));
     }
 }

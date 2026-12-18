@@ -3,11 +3,12 @@
 //! Stores a CRC32-verified JSON blob in a dedicated flash sector at `0x3F0000`
 //! (near the end of the 4 MB flash), avoiding SPIFFS overhead.
 
+use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use esp_hal::Blocking;
 use esp_hal::flash::Flash;
 use heapless::String;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 pub const CONFIG_FLASH_OFFSET: u32 = 0x3F_0000;
 pub const CONFIG_FLASH_OFFSET_B: u32 = 0x3F_1000;
@@ -111,7 +112,7 @@ pub struct PoolParams {
     pub extranonce_sub: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct MinerConfig {
     pub ssid: String<32>,
     pub wifi_pw: String<64>,
@@ -292,7 +293,7 @@ impl Default for MinerConfig {
 fn format_stratum_user(wallet: &str, worker: &str) -> String<128> {
     let mut user: String<128> = String::new();
     let base = if !worker.is_empty() {
-        wallet.split('.').next().unwrap_or(wallet)
+        wallet.rsplit_once('.').map(|(a, _)| a).unwrap_or(wallet)
     } else {
         wallet
     };
@@ -459,12 +460,160 @@ impl MinerConfig {
         }
     }
 
+    pub fn set_coin(&mut self, v: &str) -> bool {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("auto")
+            || t.eq_ignore_ascii_case("btc")
+            || t.eq_ignore_ascii_case("bch")
+        {
+            self.coin.clear();
+            for ch in t.chars().take(4) {
+                let _ = self.coin.push(ch.to_ascii_lowercase());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_currency(&mut self, v: &str) -> bool {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("gbp")
+            || t.eq_ignore_ascii_case("usd")
+            || t.eq_ignore_ascii_case("eur")
+        {
+            self.currency.clear();
+            for ch in t.chars().take(4) {
+                let _ = self.currency.push(ch.to_ascii_lowercase());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn sync_stats(&mut self, best_diff: f64, ok: u32, rej: u32, stale: u32) {
         self.best_diff = self.best_diff.max(best_diff);
         self.best_diff_milli = (self.best_diff * 1000.0).min(u32::MAX as f64) as u32;
         self.shares_ok_total = ok;
         self.shares_rej_total = rej;
         self.shares_stale_total = stale;
+    }
+
+    /// Serialize config as JSON either for `/api/config` (`masked_web = true`) or NVS flash (`false`).
+    pub fn write_json<W: Write>(&self, masked_web: bool, out: &mut W) -> fmt::Result {
+        fn w_str<W: Write>(out: &mut W, first: bool, k: &str, v: &str) -> fmt::Result {
+            write!(out, "{}\"{}\":\"", if first { "" } else { "," }, k)?;
+            crate::write_json_escaped(out, v);
+            out.write_char('"')
+        }
+        fn mask_or<'a>(masked_web: bool, s: &'a str) -> &'a str {
+            if masked_web { "********" } else { s }
+        }
+        let lat = if self.latitude.is_finite() { self.latitude } else { 51.5074 };
+        let lon = if self.longitude.is_finite() { self.longitude } else { -0.1278 };
+
+        out.write_char('{')?;
+        w_str(out, true, "ssid", &self.ssid)?;
+        w_str(out, false, "wifi_pw", mask_or(masked_web, &self.wifi_pw))?;
+        w_str(out, false, "pool_host", &self.pool_host)?;
+        write!(out, ",\"pool_port\":{}", self.pool_port)?;
+        w_str(out, false, "wallet", &self.wallet)?;
+        w_str(out, false, "worker", &self.worker)?;
+        w_str(out, false, "pool_pw", mask_or(masked_web, &self.pool_pw))?;
+        write!(
+            out,
+            ",\"pool_suggest_diff\":{},\"pool_extranonce_sub\":{}",
+            self.pool_suggest_diff, self.pool_extranonce_sub
+        )?;
+        w_str(out, false, "backup_pool_host", &self.backup_pool_host)?;
+        write!(out, ",\"backup_pool_port\":{}", self.backup_pool_port)?;
+        w_str(out, false, "backup_wallet", &self.backup_wallet)?;
+        w_str(out, false, "backup_worker", &self.backup_worker)?;
+        w_str(out, false, "backup_pool_pw", mask_or(masked_web, &self.backup_pool_pw))?;
+        write!(
+            out,
+            ",\"backup_suggest_diff\":{},\"backup_extranonce_sub\":{},\"tz_offset_mins\":{},\"screen_timeout_mins\":{},\"brightness\":{},\"led_enabled\":{},\"auto_brightness\":{}",
+            self.backup_suggest_diff,
+            self.backup_extranonce_sub,
+            self.tz_offset_mins,
+            self.screen_timeout_mins,
+            self.brightness,
+            self.led_enabled,
+            self.auto_brightness
+        )?;
+        if masked_web {
+            write!(
+                out,
+                ",\"accent\":\"#{:06x}\",\"led_color\":\"#{:06x}\"",
+                self.accent_rgb & 0x00FF_FFFF,
+                self.led_color & 0x00FF_FFFF
+            )?;
+        } else {
+            write!(
+                out,
+                ",\"accent_rgb\":{},\"led_color\":{}",
+                self.accent_rgb & 0x00FF_FFFF,
+                self.led_color & 0x00FF_FFFF
+            )?;
+        }
+        w_str(out, false, "mqtt_host", &self.mqtt_host)?;
+        write!(out, ",\"mqtt_port\":{}", self.mqtt_port)?;
+        w_str(out, false, "mqtt_topic", &self.mqtt_topic)?;
+        w_str(out, false, "currency", &self.currency)?;
+        w_str(out, false, "coin", &self.coin)?;
+        write!(
+            out,
+            ",\"flip_display\":{},\"invert_colors\":{}",
+            self.flip_display, self.invert_colors
+        )?;
+        w_str(out, false, "timezone", &self.timezone)?;
+        write!(
+            out,
+            ",\"night_dim\":{},\"night_brightness\":{},\"night_fade_mins\":{},\"latitude\":{:.5},\"longitude\":{:.5},\"blocks_found\":{}",
+            self.night_dim,
+            self.night_brightness,
+            self.night_fade_mins,
+            lat,
+            lon,
+            self.blocks_found
+        )?;
+        w_str(out, false, "hostname", &self.hostname)?;
+        write!(out, ",\"mqtt_enabled\":{}", self.mqtt_enabled)?;
+        w_str(out, false, "mqtt_user", &self.mqtt_user)?;
+        w_str(out, false, "mqtt_pass", mask_or(masked_web, &self.mqtt_pass))?;
+        w_str(out, false, "led_mode", &self.led_mode)?;
+        write!(
+            out,
+            ",\"led_brightness\":{},\"led_screen_off\":{},\"temp_limit\":{},\"temp_offset\":{},\"touch_cal\":[{},{},{},{}]",
+            self.led_brightness,
+            self.led_screen_off,
+            self.temp_limit,
+            self.temp_offset,
+            self.touch_cal[0],
+            self.touch_cal[1],
+            self.touch_cal[2],
+            self.touch_cal[3]
+        )?;
+        w_str(out, false, "static_ip", &self.static_ip)?;
+        w_str(out, false, "static_gw", &self.static_gw)?;
+        w_str(out, false, "static_mask", &self.static_mask)?;
+        w_str(out, false, "static_dns", &self.static_dns)?;
+        write!(out, ",\"auth_enabled\":{}", self.auth_enabled)?;
+        w_str(out, false, "auth_pass", mask_or(masked_web, &self.auth_pass))?;
+        if !masked_web {
+            let bd = if self.best_diff.is_finite() && self.best_diff >= 0.0 {
+                self.best_diff
+            } else {
+                0.0
+            };
+            write!(
+                out,
+                ",\"best_diff\":{:.6},\"shares_ok_total\":{},\"shares_rej_total\":{},\"shares_stale_total\":{}",
+                bd, self.shares_ok_total, self.shares_rej_total, self.shares_stale_total
+            )?;
+        }
+        out.write_char('}')
     }
 }
 
@@ -551,6 +700,23 @@ pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
     }
 }
 
+struct SliceWrite<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl fmt::Write for SliceWrite<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let b = s.as_bytes();
+        if self.pos + b.len() > self.buf.len() {
+            return Err(fmt::Error);
+        }
+        self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
+        self.pos += b.len();
+        Ok(())
+    }
+}
+
 pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
     let next_slot = 1 - ACTIVE_SLOT.load(Ordering::Relaxed);
     let offset = if next_slot == 0 {
@@ -569,7 +735,14 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
         buf[4..6].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
         buf[8..12].copy_from_slice(&seq.to_le_bytes());
 
-        let len = serde_json_core::to_slice(cfg, &mut buf[12..SECTOR_SIZE - 4]).map_err(|_| ())?;
+        let len = {
+            let mut sw = SliceWrite {
+                buf: &mut buf[12..SECTOR_SIZE - 4],
+                pos: 0,
+            };
+            cfg.write_json(false, &mut sw).map_err(|_| ())?;
+            sw.pos
+        };
         buf[6..8].copy_from_slice(&(len as u16).to_le_bytes());
         let sum = crc32(&buf[12..12 + len]);
         buf[12 + len..16 + len].copy_from_slice(&sum.to_le_bytes());

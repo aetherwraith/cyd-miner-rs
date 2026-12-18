@@ -221,12 +221,16 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
             }
             Some("currency") => {
                 if let Some(c) = next_arg() {
-                    if !cfg.currency.as_str().eq_ignore_ascii_case(c) {
-                        fx.clear_price = true;
+                    let prev = cfg.currency.clone();
+                    if cfg.set_currency(c) {
+                        if cfg.currency != prev {
+                            fx.clear_price = true;
+                        }
+                        fx.config_dirty = true;
+                        esp_println::println!("OK: Currency {}", cfg.currency);
+                    } else {
+                        esp_println::println!("ERR: currency must be gbp, usd, or eur");
                     }
-                    cfg.currency = crate::hstr(c);
-                    fx.config_dirty = true;
-                    esp_println::println!("OK: Currency {}", cfg.currency);
                 } else {
                     esp_println::println!("ERR: usage: set currency <gbp|usd|eur>");
                 }
@@ -253,14 +257,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
             }
             Some("coin") => {
                 if let Some(v) = next_arg() {
-                    if v.eq_ignore_ascii_case("auto")
-                        || v.eq_ignore_ascii_case("btc")
-                        || v.eq_ignore_ascii_case("bch")
-                    {
-                        cfg.coin.clear();
-                        for ch in v.chars().take(4) {
-                            let _ = cfg.coin.push(ch.to_ascii_lowercase());
-                        }
+                    if cfg.set_coin(v) {
                         fx.clear_price = true;
                         fx.config_dirty = true;
                         esp_println::println!("OK: coin={}", cfg.coin);
@@ -331,10 +328,15 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                         fx.config_dirty = true;
                         esp_println::println!("OK: Optional web/OTA auth disabled");
                     } else {
-                        cfg.auth_enabled = true;
-                        cfg.auth_pass = crate::hstr(v);
-                        fx.config_dirty = true;
-                        esp_println::println!("OK: Optional web/OTA auth enabled");
+                        let pw = v.trim();
+                        if pw.is_empty() {
+                            esp_println::println!("ERR: auth password cannot be blank");
+                        } else {
+                            cfg.auth_enabled = true;
+                            cfg.auth_pass = crate::hstr(pw);
+                            fx.config_dirty = true;
+                            esp_println::println!("OK: Optional web/OTA auth enabled");
+                        }
                     }
                 } else {
                     esp_println::println!("ERR: usage: set auth <password|off>");
