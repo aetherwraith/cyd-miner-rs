@@ -2,7 +2,7 @@
 edition      = "2024"
 name         = "cyd-miner-rs"
 rust-version = "1.100"
-version      = "0.6.0"
+version      = "0.6.1"
 
 [[bin]]
 name = "cyd-miner-rs"

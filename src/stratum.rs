@@ -137,17 +137,33 @@ pub fn format_subscribe(id: u32, out: &mut String<256>) {
     out.clear();
     let _ = write!(
         out,
-        "{{\"id\":{},\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/0.1.0\"]}}\n",
+        "{{\"id\":{},\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/0.6.0\"]}}\n",
         id
     );
 }
 
-pub fn format_authorize(id: u32, wallet: &str, worker: &str, pw: &str, out: &mut String<256>) {
+pub fn format_extranonce_subscribe(id: u32, out: &mut String<256>) {
+    out.clear();
+    let _ = write!(
+        out,
+        "{{\"id\":{},\"method\":\"mining.extranonce.subscribe\",\"params\":[]}}\n",
+        id
+    );
+}
+
+pub fn format_suggest_difficulty(id: u32, diff: u32, out: &mut String<256>) {
+    out.clear();
+    let _ = write!(
+        out,
+        "{{\"id\":{},\"method\":\"mining.suggest_difficulty\",\"params\":[{}]}}\n",
+        id, diff
+    );
+}
+
+pub fn format_authorize(id: u32, user: &str, pw: &str, out: &mut String<256>) {
     out.clear();
     let _ = write!(out, "{{\"id\":{},\"method\":\"mining.authorize\",\"params\":[\"", id);
-    crate::write_json_escaped(out, wallet);
-    let _ = out.push('.');
-    crate::write_json_escaped(out, worker);
+    crate::write_json_escaped(out, user);
     let _ = out.push_str("\",\"");
     crate::write_json_escaped(out, pw);
     let _ = out.push_str("\"]}\n");
@@ -155,8 +171,7 @@ pub fn format_authorize(id: u32, wallet: &str, worker: &str, pw: &str, out: &mut
 
 pub fn format_submit(
     id: u32,
-    wallet: &str,
-    worker: &str,
+    user: &str,
     job_id: &str,
     en2_hex: &str,
     ntime_hex: &str,
@@ -165,9 +180,7 @@ pub fn format_submit(
 ) {
     out.clear();
     let _ = write!(out, "{{\"id\":{},\"method\":\"mining.submit\",\"params\":[\"", id);
-    crate::write_json_escaped(out, wallet);
-    let _ = out.push('.');
-    crate::write_json_escaped(out, worker);
+    crate::write_json_escaped(out, user);
     let _ = out.push_str("\",\"");
     crate::write_json_escaped(out, job_id);
     let _ = write!(out, "\",\"{}\",\"{}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce);

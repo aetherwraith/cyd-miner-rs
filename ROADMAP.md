@@ -67,7 +67,7 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 - [ ] **SSE Live Monitor Stream (`web.rs`):** Lightweight `/events` Server-Sent Events stream pushing 2s telemetry + share events to the browser dashboard without polling.
 
 ### `v0.8.0` — Network, LED & Persistence Parity
-- [ ] **Pool, Hostname & MQTT Settings (`config.rs`, `mqtt.rs`, `mdns.rs`):** Separate `hostname` (decoupled from `worker`), `backupPoolPassword`, `mqttEnabled` / `mqttUser` / `mqttPass`, Home Assistant MQTT auto-discovery payloads, and Stratum `mining.ping` / `client.reconnect` support.
+- [ ] **Hostname & MQTT Settings (`config.rs`, `mqtt.rs`, `mdns.rs`):** Separate `hostname` (decoupled from `worker`), `mqttEnabled` / `mqttUser` / `mqttPass`, Home Assistant MQTT auto-discovery payloads, and Stratum `mining.ping` / `client.reconnect` support. *(Symmetric AxeForge/Bitaxe Primary & Fallback pool config + `suggest_diff` + `extranonce.subscribe` + `/api/pools/test` already landed in `v0.6.1`.)*
 - [ ] **RGB LED Modes & Per-Sector OTA Parking (`config.rs`, `ota.rs`, `main.rs`):** Full `ledMode` (`off` / `status` / `steady`), `ledColor` (`0xRRGGBB`), `ledBrightness`, `ledScreenOff` behaviour, and Core 1 flash parking scoped per-4 KB erase/write sector during OTA.
 - [ ] **Thermal Guard, Watchdog & Power-Safe Persistence:** `tempLimit` thermal auto-dim/throttle threshold, `esp_hal` hardware `Wdt` watchdog, ping-pong dual-sector config flash (`0x3F0000`/`0x3F1000`) for power-loss safety, `saveStatsToNVS` periodic persistence, and separate `shares_stale` counter.
 

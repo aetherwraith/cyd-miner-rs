@@ -10,9 +10,10 @@
 
 use crate::config::MinerConfig;
 use core::fmt::Write;
-use embassy_net::Stack;
+use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::TcpSocket;
-use embassy_time::{Duration, Timer};
+use embassy_net::{IpAddress, Stack};
+use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as AsyncWrite;
 use heapless::String;
 use serde::Deserialize;
@@ -56,8 +57,41 @@ pub struct ConfigPatch<'a> {
     pub pool_port: Option<u16>,
     pub wallet: Option<&'a str>,
     pub worker: Option<&'a str>,
+    pub pool_pw: Option<&'a str>,
+    pub pool_suggest_diff: Option<u32>,
+    pub pool_extranonce_sub: Option<bool>,
     pub backup_pool_host: Option<&'a str>,
     pub backup_pool_port: Option<u16>,
+    pub backup_wallet: Option<&'a str>,
+    pub backup_worker: Option<&'a str>,
+    pub backup_pool_pw: Option<&'a str>,
+    pub backup_suggest_diff: Option<u32>,
+    pub backup_extranonce_sub: Option<bool>,
+    // AxeForge / ESP-Miner (Bitaxe) camelCase aliases
+    #[serde(rename = "stratumURL")]
+    pub stratum_url: Option<&'a str>,
+    #[serde(rename = "stratumPort")]
+    pub stratum_port: Option<u16>,
+    #[serde(rename = "stratumUser")]
+    pub stratum_user: Option<&'a str>,
+    #[serde(rename = "stratumPassword")]
+    pub stratum_password: Option<&'a str>,
+    #[serde(rename = "stratumSuggestedDifficulty")]
+    pub stratum_suggested_difficulty: Option<u32>,
+    #[serde(rename = "stratumExtranonceSubscribe")]
+    pub stratum_extranonce_subscribe: Option<bool>,
+    #[serde(rename = "fallbackStratumURL")]
+    pub fallback_stratum_url: Option<&'a str>,
+    #[serde(rename = "fallbackStratumPort")]
+    pub fallback_stratum_port: Option<u16>,
+    #[serde(rename = "fallbackStratumUser")]
+    pub fallback_stratum_user: Option<&'a str>,
+    #[serde(rename = "fallbackStratumPassword")]
+    pub fallback_stratum_password: Option<&'a str>,
+    #[serde(rename = "fallbackStratumSuggestedDifficulty")]
+    pub fallback_stratum_suggested_difficulty: Option<u32>,
+    #[serde(rename = "fallbackStratumExtranonceSubscribe")]
+    pub fallback_stratum_extranonce_subscribe: Option<bool>,
     pub tz_offset_mins: Option<i16>,
     pub screen_timeout_mins: Option<u8>,
     pub led_enabled: Option<bool>,
@@ -70,9 +104,15 @@ pub struct ConfigPatch<'a> {
     pub brightness: Option<u8>,
 }
 
+#[derive(Deserialize)]
+struct PoolTestReq<'a> {
+    host: &'a str,
+    port: u16,
+}
+
 pub enum WebAction {
     UpdateConfig {
-        patch_json: String<512>,
+        patch_json: String<1024>,
     },
     Identify,
     Reboot,
@@ -82,10 +122,10 @@ pub enum WebAction {
 const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
 const UPDATE_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/update.html.gz"));
 
-fn write_json_str(out: &mut String<768>, s: &str) {
-    let _ = out.push('"');
+fn write_json_str(out: &mut impl core::fmt::Write, s: &str) {
+    let _ = out.write_char('"');
     crate::write_json_escaped(out, s);
-    let _ = out.push('"');
+    let _ = out.write_char('"');
 }
 
 fn set_str<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
@@ -97,7 +137,7 @@ fn set_str<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
     true
 }
 
-pub fn format_probe_json(t: &WebTelemetry, out: &mut String<768>) {
+pub fn format_probe_json(t: &WebTelemetry, out: &mut String<1024>) {
     out.clear();
     let _ = out.push_str("{\"version\":\"0.6.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
     write_json_str(out, &t.worker);
@@ -116,7 +156,7 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut String<768>) {
     );
 }
 
-pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
+pub fn format_status_json(t: &WebTelemetry, out: &mut String<1024>) {
     out.clear();
     let _ = out.push_str("{\"version\":\"0.6.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
     write_json_str(out, &t.worker);
@@ -155,7 +195,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
     let _ = write!(out, ",\"accent\":\"#{:06x}\"}}", t.accent_rgb & 0x00FF_FFFF);
 }
 
-pub fn format_config_json(cfg: &MinerConfig, out: &mut String<768>) {
+pub fn format_config_json(cfg: &MinerConfig, out: &mut String<1024>) {
     out.clear();
     let _ = out.push_str("{\"ssid\":");
     write_json_str(out, &cfg.ssid);
@@ -165,12 +205,21 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut String<768>) {
     write_json_str(out, &cfg.wallet);
     let _ = out.push_str(",\"worker\":");
     write_json_str(out, &cfg.worker);
-    let _ = out.push_str(",\"backup_pool_host\":");
-    write_json_str(out, &cfg.backup_pool_host);
     let _ = write!(
         out,
-        ",\"backup_pool_port\":{},\"tz_offset_mins\":{},\"screen_timeout_mins\":{},\"brightness\":{},\"led_enabled\":{},\"auto_brightness\":{},\"accent\":\"#{:06x}\",\"mqtt_host\":",
-        cfg.backup_pool_port,
+        ",\"pool_pw\":\"********\",\"pool_suggest_diff\":{},\"pool_extranonce_sub\":{},\"backup_pool_host\":",
+        cfg.pool_suggest_diff, cfg.pool_extranonce_sub
+    );
+    write_json_str(out, &cfg.backup_pool_host);
+    let _ = write!(out, ",\"backup_pool_port\":{},\"backup_wallet\":", cfg.backup_pool_port);
+    write_json_str(out, &cfg.backup_wallet);
+    let _ = out.push_str(",\"backup_worker\":");
+    write_json_str(out, &cfg.backup_worker);
+    let _ = write!(
+        out,
+        ",\"backup_pool_pw\":\"********\",\"backup_suggest_diff\":{},\"backup_extranonce_sub\":{},\"tz_offset_mins\":{},\"screen_timeout_mins\":{},\"brightness\":{},\"led_enabled\":{},\"auto_brightness\":{},\"accent\":\"#{:06x}\",\"mqtt_host\":",
+        cfg.backup_suggest_diff,
+        cfg.backup_extranonce_sub,
         cfg.tz_offset_mins,
         cfg.screen_timeout_mins,
         cfg.brightness,
@@ -184,6 +233,24 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut String<768>) {
     let _ = out.push_str(",\"currency\":");
     write_json_str(out, &cfg.currency);
     let _ = out.push('}');
+}
+
+fn apply_user_split(wallet: &mut String<96>, worker: &mut String<24>, full_user: &str) -> bool {
+    if let Some((u, w)) = full_user.rsplit_once('.') {
+        if w.len() <= worker.capacity() && u.len() <= wallet.capacity() {
+            let c1 = set_str(wallet, u);
+            let c2 = set_str(worker, w);
+            return c1 || c2;
+        }
+    }
+    let c1 = set_str(wallet, full_user);
+    let c2 = if !worker.is_empty() {
+        worker.clear();
+        true
+    } else {
+        false
+    };
+    c1 || c2
 }
 
 pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bool), ()> {
@@ -201,14 +268,19 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bo
             wifi_changed = true;
         }
     }
-    if let Some(v) = patch.pool_host {
+    if let Some(v) = patch.pool_host.or(patch.stratum_url) {
         if set_str(&mut cfg.pool_host, v) {
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.pool_port {
+    if let Some(v) = patch.pool_port.or(patch.stratum_port) {
         if cfg.pool_port != v {
             cfg.pool_port = v;
+            pool_changed = true;
+        }
+    }
+    if let Some(v) = patch.stratum_user {
+        if apply_user_split(&mut cfg.wallet, &mut cfg.worker, v) {
             pool_changed = true;
         }
     }
@@ -222,11 +294,54 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bo
             pool_changed = true;
         }
     }
-    if let Some(v) = patch.backup_pool_host {
+    if let Some(v) = patch.pool_pw.or(patch.stratum_password) {
+        if !v.is_empty() && v != "********" && set_str(&mut cfg.pool_pw, v) {
+            pool_changed = true;
+        }
+    }
+    if let Some(v) = patch.pool_suggest_diff.or(patch.stratum_suggested_difficulty) {
+        if cfg.pool_suggest_diff != v {
+            cfg.pool_suggest_diff = v;
+            pool_changed = true;
+        }
+    }
+    if let Some(v) = patch.pool_extranonce_sub.or(patch.stratum_extranonce_subscribe) {
+        if cfg.pool_extranonce_sub != v {
+            cfg.pool_extranonce_sub = v;
+            pool_changed = true;
+        }
+    }
+    if let Some(v) = patch.backup_pool_host.or(patch.fallback_stratum_url) {
         set_str(&mut cfg.backup_pool_host, v);
     }
-    if let Some(v) = patch.backup_pool_port {
+    if let Some(v) = patch.backup_pool_port.or(patch.fallback_stratum_port) {
         cfg.backup_pool_port = v;
+    }
+    if let Some(v) = patch.fallback_stratum_user {
+        apply_user_split(&mut cfg.backup_wallet, &mut cfg.backup_worker, v);
+    }
+    if let Some(v) = patch.backup_wallet {
+        set_str(&mut cfg.backup_wallet, v);
+    }
+    if let Some(v) = patch.backup_worker {
+        set_str(&mut cfg.backup_worker, v);
+    }
+    if let Some(v) = patch.backup_pool_pw.or(patch.fallback_stratum_password) {
+        if !v.is_empty() && v != "********" {
+            set_str(&mut cfg.backup_pool_pw, v);
+        }
+    }
+    if let Some(v) = patch
+        .backup_suggest_diff
+        .or(patch.fallback_stratum_suggested_difficulty)
+    {
+        cfg.backup_suggest_diff = v;
+    }
+    if let Some(v) = patch
+        .backup_extranonce_sub
+        .or(patch.fallback_stratum_extranonce_subscribe)
+    {
+        cfg.backup_extranonce_sub = v;
     }
     if let Some(v) = patch.tz_offset_mins {
         cfg.tz_offset_mins = v.clamp(-720, 840);
@@ -308,8 +423,8 @@ where
 {
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 1024];
-    let mut req_buf = [0u8; 1536];
-    let mut json_buf: String<768> = String::new();
+    let mut req_buf = [0u8; 2048];
+    let mut json_buf: String<1024> = String::new();
 
     loop {
         if !stack.is_link_up() {
@@ -377,6 +492,7 @@ where
                 }
                 ("GET", "/probe") => {
                     let (tel, _) = get_state();
+                    json_buf.clear();
                     format_probe_json(&tel, &mut json_buf);
                     write_http_response(
                         &mut sock,
@@ -388,6 +504,7 @@ where
                 }
                 ("GET", "/api/status") | ("GET", "/status") => {
                     let (tel, _) = get_state();
+                    json_buf.clear();
                     format_status_json(&tel, &mut json_buf);
                     write_http_response(
                         &mut sock,
@@ -411,7 +528,7 @@ where
                 ("POST", "/api/config") => {
                     if let Some(hdr_end) = crate::find_http_header_end(&req_buf[..total]) {
                         let body = core::str::from_utf8(&req_buf[hdr_end..total]).unwrap_or("");
-                        let mut p: String<512> = String::new();
+                        let mut p: String<1024> = String::new();
                         if serde_json_core::from_str::<ConfigPatch>(body).is_ok()
                             && p.push_str(body).is_ok()
                         {
@@ -518,6 +635,53 @@ where
                             "400 Bad Request",
                             "application/json",
                             b"{\"error\":\"missing headers\"}",
+                        )
+                        .await;
+                    }
+                }
+                ("POST", "/api/pools/test") => {
+                    let body = crate::find_http_header_end(&req_buf[..total])
+                        .and_then(|h| core::str::from_utf8(&req_buf[h..total]).ok())
+                        .unwrap_or("");
+                    if let Ok((req, _)) = serde_json_core::from_str::<PoolTestReq>(body) {
+                        let ip_opt: Option<IpAddress> = match req.host.parse() {
+                            Ok(ip) => Some(ip),
+                            Err(_) => stack
+                                .dns_query(req.host, DnsQueryType::A)
+                                .await
+                                .ok()
+                                .and_then(|a| a.first().copied()),
+                        };
+                        json_buf.clear();
+                        if let Some(ip) = ip_opt {
+                            let mut trx = [0u8; 256];
+                            let mut ttx = [0u8; 256];
+                            let mut tsock = TcpSocket::new(stack, &mut trx, &mut ttx);
+                            tsock.set_timeout(Some(Duration::from_secs(4)));
+                            let t0 = Instant::now();
+                            if tsock.connect((ip, req.port)).await.is_ok() {
+                                let ms = t0.elapsed().as_millis();
+                                tsock.abort();
+                                let _ = write!(json_buf, "{{\"ok\":true,\"latency_ms\":{}}}", ms);
+                            } else {
+                                let _ = json_buf.push_str("{\"ok\":false,\"error\":\"connect failed\"}");
+                            }
+                        } else {
+                            let _ = json_buf.push_str("{\"ok\":false,\"error\":\"dns failed\"}");
+                        }
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            json_buf.as_bytes(),
+                        )
+                        .await;
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "400 Bad Request",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"invalid json\"}",
                         )
                         .await;
                     }

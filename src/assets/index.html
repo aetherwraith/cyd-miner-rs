@@ -75,6 +75,11 @@ input{
 input:focus-visible{border-color:var(--cyan);box-shadow:0 0 0 3px color-mix(in srgb,var(--cyan) 16%,transparent)}
 input[type=color]{padding:3px 6px;height:38px;cursor:pointer}
 .row{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:4px}
+.sec-h{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:700;color:var(--cyan);text-transform:uppercase;letter-spacing:.08em;padding-top:8px;border-top:1px solid var(--bd);margin-top:4px}
+.sec-h:first-child{border-top:none;padding-top:0;margin-top:0}
+.chk{display:flex;align-items:center;gap:8px;padding-top:20px}
+.chk input{width:17px;height:17px;accent-color:var(--cyan)}
+button.sm{padding:4px 10px;font-size:11px;border-radius:6px}
 button{
   background:linear-gradient(135deg,var(--cyan),var(--blue));color:#041018;
   border:none;padding:9px 16px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;
@@ -106,21 +111,34 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
   <div class="card blue"><div class="lbl">Jobs &amp; Network</div><div class="val" id="jb">#0</div><div class="sub" id="ip">--</div></div>
 </div>
 <div class="card cfg-card">
-  <div class="lbl" style="margin-bottom:12px">Miner &amp; WiFi Configuration</div>
   <form id="cfg">
-    <div><label for="f_ssid">WiFi SSID</label><div style="display:flex;gap:6px"><input name="ssid" id="f_ssid"><select id="f_scan" style="width:120px;background:rgba(6,9,16,.85);border:1px solid var(--bd);color:var(--txt);padding:6px;border-radius:8px;font-size:12px"><option value="">Scan...</option></select></div></div>
-    <div><label for="f_wpw">WiFi Password</label><input name="wifi_pw" id="f_wpw" type="password" placeholder="leave blank to keep"></div>
-    <div><label for="f_ph">Pool Host</label><input name="pool_host" id="f_ph"></div>
-    <div><label for="f_pp">Pool Port</label><input name="pool_port" id="f_pp" type="number"></div>
-    <div><label for="f_wl">Wallet</label><input name="wallet" id="f_wl"></div>
-    <div><label for="f_wk">Worker</label><input name="worker" id="f_wk"></div>
-    <div><label for="f_bh">Backup Host</label><input name="backup_pool_host" id="f_bh"></div>
-    <div><label for="f_bp">Backup Port</label><input name="backup_pool_port" id="f_bp" type="number"></div>
-    <div><label for="f_tz">Timezone (mins)</label><input name="tz_offset_mins" id="f_tz" type="number"></div>
-    <div><label for="f_to">Screen Timeout (mins)</label><input name="screen_timeout_mins" id="f_to" type="number"></div>
+    <div class="sec-h"><span>Primary Pool</span><button type="button" class="sec sm" onclick="testPool('f_ph','f_pp','pt1')">Test <span id="pt1"></span></button></div>
+    <div><label for="f_ph">Stratum Host</label><input id="f_ph"></div>
+    <div><label for="f_pp">Port</label><input id="f_pp" type="number"></div>
+    <div><label for="f_wl">Wallet / User</label><input id="f_wl"></div>
+    <div><label for="f_wk">Worker</label><input id="f_wk"></div>
+    <div><label for="f_pw">Pool Password</label><input id="f_pw" type="password" placeholder="x"></div>
+    <div><label for="f_sd">Suggest Diff (0=auto)</label><input id="f_sd" type="number" min="0"></div>
+    <div class="chk"><input id="f_es" type="checkbox"><label for="f_es" style="margin:0">Extranonce Subscribe</label></div>
+
+    <div class="sec-h"><span>Fallback Pool</span><button type="button" class="sec sm" onclick="testPool('f_bh','f_bp','pt2')">Test <span id="pt2"></span></button></div>
+    <div><label for="f_bh">Fallback Host</label><input id="f_bh" placeholder="optional"></div>
+    <div><label for="f_bp">Fallback Port</label><input id="f_bp" type="number"></div>
+    <div><label for="f_bw">Fallback Wallet / User</label><input id="f_bw" placeholder="blank = use primary"></div>
+    <div><label for="f_bk">Fallback Worker</label><input id="f_bk" placeholder="optional"></div>
+    <div><label for="f_bpw">Fallback Password</label><input id="f_bpw" type="password" placeholder="x"></div>
+    <div><label for="f_bsd">Fallback Suggest Diff</label><input id="f_bsd" type="number" min="0"></div>
+    <div class="chk"><input id="f_bes" type="checkbox"><label for="f_bes" style="margin:0">Fallback Extranonce Sub</label></div>
+
+    <div class="sec-h"><span>WiFi &amp; Device</span></div>
+    <div><label for="f_ssid">WiFi SSID</label><div style="display:flex;gap:6px"><input id="f_ssid"><select id="f_scan" style="width:120px;background:rgba(6,9,16,.85);border:1px solid var(--bd);color:var(--txt);padding:6px;border-radius:8px;font-size:12px"><option value="">Scan...</option></select></div></div>
+    <div><label for="f_wpw">WiFi Password</label><input id="f_wpw" type="password" placeholder="leave blank to keep"></div>
+    <div><label for="f_tz">Timezone (mins)</label><input id="f_tz" type="number"></div>
+    <div><label for="f_to">Screen Timeout (mins)</label><input id="f_to" type="number"></div>
     <div><label for="f_ac">Accent / LED Colour</label><input id="f_ac" type="color" value="#00f2fe"></div>
     <div><label for="f_cur">Fiat Currency</label><select id="f_cur" style="width:100%;background:rgba(6,9,16,.85);border:1px solid var(--bd);color:var(--txt);padding:9px 11px;border-radius:8px;font-family:var(--mono);font-size:13px"><option value="gbp">GBP (&pound;)</option><option value="usd">USD ($)</option><option value="eur">EUR (&euro;)</option></select></div>
-    <div><label for="f_ab">Auto Backlight (LDR)</label><input id="f_ab" type="checkbox" style="width:18px;height:18px;margin-top:8px"></div>
+    <div class="chk"><input id="f_ab" type="checkbox"><label for="f_ab" style="margin:0">Auto Backlight (LDR)</label></div>
+
     <div class="row">
       <button type="submit">Save &amp; Apply</button>
       <button type="button" class="sec" onclick="ident()">Identify LED</button>
@@ -168,12 +186,25 @@ async function loadCfg(){
   const r=await fetch('/api/config');const c=await r.json();
   $('f_ssid').value=c.ssid||'';$('f_wpw').value='';
   $('f_ph').value=c.pool_host||'';$('f_pp').value=c.pool_port||3351;
-  $('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';
+  $('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';$('f_pw').value='';
+  $('f_sd').value=c.pool_suggest_diff||0;$('f_es').checked=!!c.pool_extranonce_sub;
   $('f_bh').value=c.backup_pool_host||'';$('f_bp').value=c.backup_pool_port||3333;
+  $('f_bw').value=c.backup_wallet||'';$('f_bk').value=c.backup_worker||'';$('f_bpw').value='';
+  $('f_bsd').value=c.backup_suggest_diff||0;$('f_bes').checked=!!c.backup_extranonce_sub;
   $('f_tz').value=c.tz_offset_mins||0;$('f_to').value=c.screen_timeout_mins||0;
   if(c.accent){$('f_ac').value=c.accent;document.documentElement.style.setProperty('--cyan',c.accent);}
   if(c.currency)$('f_cur').value=c.currency.toLowerCase();
   $('f_ab').checked=c.auto_brightness!==false;
+}
+async function testPool(hId,pId,outId){
+  const host=$(hId).value.trim(),port=+$(pId).value||3333,el=$(outId);
+  if(!host){el.textContent='(empty)';return;}
+  el.textContent='...';
+  try{
+    const r=await fetch('/api/pools/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host,port})});
+    const d=await r.json();
+    el.textContent=d.ok?'('+d.latency_ms+'ms OK)':'('+(d.error||'fail')+')';
+  }catch(e){el.textContent='(err)';}
 }
 async function loadScan(){
   try{
@@ -191,11 +222,16 @@ $('cfg').onsubmit=async e=>{
     ssid:$('f_ssid').value,
     pool_host:$('f_ph').value,pool_port:+$('f_pp').value,
     wallet:$('f_wl').value,worker:$('f_wk').value,
-    backup_pool_host:$('f_bh').value,backup_pool_port:+$('f_bp').value,
+    pool_suggest_diff:+$('f_sd').value||0,pool_extranonce_sub:$('f_es').checked,
+    backup_pool_host:$('f_bh').value,backup_pool_port:+$('f_bp').value||3333,
+    backup_wallet:$('f_bw').value,backup_worker:$('f_bk').value,
+    backup_suggest_diff:+$('f_bsd').value||0,backup_extranonce_sub:$('f_bes').checked,
     tz_offset_mins:+$('f_tz').value,screen_timeout_mins:+$('f_to').value,
     accent_rgb:parseInt(acHex,16)||0xf2fe,currency:$('f_cur').value,auto_brightness:$('f_ab').checked
   };
   if($('f_wpw').value)body.wifi_pw=$('f_wpw').value;
+  if($('f_pw').value)body.pool_pw=$('f_pw').value;
+  if($('f_bpw').value)body.backup_pool_pw=$('f_bpw').value;
   document.documentElement.style.setProperty('--cyan',$('f_ac').value);
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   $('msg').textContent=r.ok?'Saved!':'Error';setTimeout(()=>$('msg').textContent='',2500);

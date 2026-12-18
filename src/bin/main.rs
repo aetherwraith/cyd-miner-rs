@@ -21,8 +21,8 @@ use cyd_miner_rs::sha256_miner::{
     sha256d,
 };
 use cyd_miner_rs::stratum::{
-    PreparedWork, StratumEvent, build_header, format_authorize, format_submit,
-    format_subscribe, parse_line,
+    PreparedWork, StratumEvent, build_header, format_authorize, format_extranonce_subscribe,
+    format_submit, format_subscribe, format_suggest_difficulty, parse_line,
 };
 use cyd_miner_rs::ui::{
     ScreenTab, UiSnapshot, dim_rgb565, draw_full, draw_update_diff, rgb888_to_rgb565,
@@ -170,7 +170,7 @@ async fn with_flash_paused<R, F: core::future::Future<Output = R>>(f: F) -> R {
 
 static SHARED_CFG: Mutex<CriticalSectionRawMutex, Option<MinerConfig>> = Mutex::new(None);
 static SHARED_TELEMETRY: Mutex<CriticalSectionRawMutex, Option<WebTelemetry>> = Mutex::new(None);
-static PENDING_WEB_PATCH: Mutex<CriticalSectionRawMutex, Option<String<512>>> = Mutex::new(None);
+static PENDING_WEB_PATCH: Mutex<CriticalSectionRawMutex, Option<String<1024>>> = Mutex::new(None);
 static CURRENT_WORK: Mutex<CriticalSectionRawMutex, Option<PreparedWork>> = Mutex::new(None);
 static SHARE_QUEUE: Mutex<CriticalSectionRawMutex, Vec<ShareSubmit, 8>> = Mutex::new(Vec::new());
 
@@ -653,18 +653,11 @@ async fn stratum_task(stack: Stack<'static>) {
             primary_fails = 0;
         }
         let has_backup = !cfg.backup_pool_host.is_empty();
-        let (active_host, active_port, active_wallet) = if use_backup && has_backup {
-            let w = if cfg.backup_wallet.is_empty() {
-                cfg.wallet.as_str()
-            } else {
-                cfg.backup_wallet.as_str()
-            };
-            (cfg.backup_pool_host.as_str(), cfg.backup_pool_port, w)
-        } else {
+        if !has_backup {
             use_backup = false;
-            (cfg.pool_host.as_str(), cfg.pool_port, cfg.wallet.as_str())
-        };
-        USING_BACKUP.store(use_backup, Ordering::Relaxed);
+        }
+        let p = cfg.pool_params(use_backup);
+        USING_BACKUP.store(use_backup && has_backup, Ordering::Relaxed);
 
         let record_fail = |use_backup: &mut bool,
                            primary_fails: &mut u8,
@@ -682,12 +675,12 @@ async fn stratum_task(stack: Stack<'static>) {
             }
         };
 
-        let remote_ip: IpAddress = match active_host.parse() {
+        let remote_ip: IpAddress = match p.host.as_str().parse() {
             Ok(ip) => ip,
-            Err(_) => match stack.dns_query(active_host, DnsQueryType::A).await {
+            Err(_) => match stack.dns_query(p.host.as_str(), DnsQueryType::A).await {
                 Ok(addrs) if !addrs.is_empty() => addrs[0],
                 _ => {
-                    warn!("DNS lookup failed for {}", active_host);
+                    warn!("DNS lookup failed for {}", p.host);
                     record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at);
                     Timer::after(Duration::from_secs(5)).await;
                     continue;
@@ -697,15 +690,15 @@ async fn stratum_task(stack: Stack<'static>) {
 
         let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         socket.set_timeout(Some(Duration::from_secs(30)));
-        if let Err(e) = socket.connect((remote_ip, active_port)).await {
-            warn!("Stratum TCP connect failed ({}): {:?}", active_host, e);
+        if let Err(e) = socket.connect((remote_ip, p.port)).await {
+            warn!("Stratum TCP connect failed ({}): {:?}", p.host, e);
             record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at);
             Timer::after(Duration::from_secs(5)).await;
             continue;
         }
 
         primary_fails = 0;
-        info!("Stratum connected to {}:{}", active_host, active_port);
+        info!("Stratum connected to {}:{}", p.host, p.port);
         let mut msg_id = 1u32;
         format_subscribe(msg_id, &mut tx_msg);
         if socket.write_all(tx_msg.as_bytes()).await.is_err() {
@@ -713,12 +706,22 @@ async fn stratum_task(stack: Stack<'static>) {
             continue;
         }
         msg_id += 1;
-        format_authorize(msg_id, active_wallet, &cfg.worker, &cfg.pool_pw, &mut tx_msg);
+        format_authorize(msg_id, &p.user, &p.pass, &mut tx_msg);
         if socket.write_all(tx_msg.as_bytes()).await.is_err() {
             Timer::after(Duration::from_secs(3)).await;
             continue;
         }
         msg_id += 1;
+        if p.extranonce_sub {
+            format_extranonce_subscribe(msg_id, &mut tx_msg);
+            let _ = socket.write_all(tx_msg.as_bytes()).await;
+            msg_id += 1;
+        }
+        if p.suggest_diff > 0 {
+            format_suggest_difficulty(msg_id, p.suggest_diff, &mut tx_msg);
+            let _ = socket.write_all(tx_msg.as_bytes()).await;
+            msg_id += 1;
+        }
 
         let mut sub_info = None;
         let mut pool_diff = 1.0_f64;
@@ -742,8 +745,7 @@ async fn stratum_task(stack: Stack<'static>) {
             if let Some(sh) = pending_share {
                 format_submit(
                     msg_id,
-                    active_wallet,
-                    &cfg.worker,
+                    &p.user,
                     &sh.job_id,
                     &sh.en2_hex,
                     &sh.ntime_hex,
@@ -959,13 +961,20 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
                             cfg.backup_wallet.clear();
                             let _ = cfg.backup_wallet.push_str(w);
                         }
+                        if let Some(pw) = parts.next() {
+                            cfg.backup_pool_pw.clear();
+                            let _ = cfg.backup_pool_pw.push_str(pw);
+                        }
+                        if let Some(sd) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                            cfg.backup_suggest_diff = sd;
+                        }
                         CONFIG_DIRTY.store(true, Ordering::Relaxed);
                         esp_println::println!("OK: Backup pool {}:{}", cfg.backup_pool_host, port);
                     } else {
                         esp_println::println!("ERR: invalid port");
                     }
                 } else {
-                    esp_println::println!("ERR: usage: set backup <host> <port> [wallet]");
+                    esp_println::println!("ERR: usage: set backup <host> <port> [user] [pw] [sdiff]");
                 }
             }
             Some("tz") => {
@@ -1591,6 +1600,13 @@ async fn main(spawner: Spawner) -> ! {
             snap.pool_diff = (POOL_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.pool_ping_ms = POOL_PING_MS.load(Ordering::Relaxed);
             snap.using_backup = USING_BACKUP.load(Ordering::Relaxed);
+            if snap.using_backup && !cfg.backup_pool_host.is_empty() {
+                snap.pool_host = cfg.backup_pool_host.clone();
+                snap.pool_port = cfg.backup_pool_port;
+            } else {
+                snap.pool_host = cfg.pool_host.clone();
+                snap.pool_port = cfg.pool_port;
+            }
             snap.session_best = (SESSION_BEST_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.best_diff = (BEST_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.jobs_recv = JOBS_RECV.load(Ordering::Relaxed);

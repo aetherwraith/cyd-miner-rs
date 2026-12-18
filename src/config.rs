@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_FLASH_OFFSET: u32 = 0x3F_0000;
 const MAGIC: [u8; 4] = *b"CYDR";
 const SCHEMA_VERSION: u16 = 1;
-const SECTOR_SIZE: usize = 1024;
+const SECTOR_SIZE: usize = 1536;
 
 fn default_brightness() -> u8 {
     25
@@ -41,6 +41,22 @@ fn default_accent_rgb() -> u32 {
 
 fn default_auto_brightness() -> bool {
     true
+}
+
+fn default_pool_pw() -> String<32> {
+    let mut s = String::new();
+    let _ = s.push_str("x");
+    s
+}
+
+#[derive(Clone)]
+pub struct PoolParams {
+    pub host: String<64>,
+    pub port: u16,
+    pub user: String<128>,
+    pub pass: String<32>,
+    pub suggest_diff: u32,
+    pub extranonce_sub: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,6 +95,18 @@ pub struct MinerConfig {
     pub accent_rgb: u32,
     #[serde(default = "default_auto_brightness")]
     pub auto_brightness: bool,
+    #[serde(default)]
+    pub pool_suggest_diff: u32,
+    #[serde(default)]
+    pub pool_extranonce_sub: bool,
+    #[serde(default)]
+    pub backup_worker: String<24>,
+    #[serde(default = "default_pool_pw")]
+    pub backup_pool_pw: String<32>,
+    #[serde(default)]
+    pub backup_suggest_diff: u32,
+    #[serde(default)]
+    pub backup_extranonce_sub: bool,
 }
 
 impl Default for MinerConfig {
@@ -116,11 +144,72 @@ impl Default for MinerConfig {
             currency: default_currency(),
             accent_rgb: default_accent_rgb(),
             auto_brightness: true,
+            pool_suggest_diff: 0,
+            pool_extranonce_sub: false,
+            backup_worker: String::new(),
+            backup_pool_pw: default_pool_pw(),
+            backup_suggest_diff: 0,
+            backup_extranonce_sub: false,
         }
     }
 }
 
+fn format_stratum_user(wallet: &str, worker: &str) -> String<128> {
+    let mut user: String<128> = String::new();
+    let _ = user.push_str(wallet);
+    if !worker.is_empty() && !wallet.contains('.') {
+        if !user.is_empty() {
+            let _ = user.push('.');
+        }
+        let _ = user.push_str(worker);
+    }
+    user
+}
+
 impl MinerConfig {
+    /// Resolve active pool parameters (Primary or symmetric Backup) in AxeForge/Bitaxe style.
+    pub fn pool_params(&self, use_backup: bool) -> PoolParams {
+        if use_backup && !self.backup_pool_host.is_empty() {
+            let user = if self.backup_wallet.is_empty() {
+                let w = if self.backup_worker.is_empty() {
+                    self.worker.as_str()
+                } else {
+                    self.backup_worker.as_str()
+                };
+                format_stratum_user(&self.wallet, w)
+            } else {
+                format_stratum_user(&self.backup_wallet, &self.backup_worker)
+            };
+            let pass = if self.backup_pool_pw.is_empty() {
+                default_pool_pw()
+            } else {
+                self.backup_pool_pw.clone()
+            };
+            PoolParams {
+                host: self.backup_pool_host.clone(),
+                port: self.backup_pool_port,
+                user,
+                pass,
+                suggest_diff: self.backup_suggest_diff,
+                extranonce_sub: self.backup_extranonce_sub,
+            }
+        } else {
+            let pass = if self.pool_pw.is_empty() {
+                default_pool_pw()
+            } else {
+                self.pool_pw.clone()
+            };
+            PoolParams {
+                host: self.pool_host.clone(),
+                port: self.pool_port,
+                user: format_stratum_user(&self.wallet, &self.worker),
+                pass,
+                suggest_diff: self.pool_suggest_diff,
+                extranonce_sub: self.pool_extranonce_sub,
+            }
+        }
+    }
+
     /// Blank WiFi + cleared stats config used by `POST /api/reset` to enter AP setup mode.
     pub fn factory_blank() -> Self {
         let mut cfg = Self::default();
