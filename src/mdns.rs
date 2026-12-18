@@ -51,17 +51,17 @@ fn build_a_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
 }
 
 fn build_ptr_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
-    if out.len() < 160 {
+    if out.len() < 64 {
         return 0;
     }
-    // Header: AN=2 (PTR _nerdminer._tcp.local, PTR _http._tcp.local), AR=2 (SRV + A)
+    // Header: AN=2 (PTR _nerdminer._tcp.local, PTR _http._tcp.local), AR=3 (2x SRV + A)
     out[0..12].copy_from_slice(&[
-        0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03,
     ]);
     let mut pos = 12;
 
     // 1. PTR _nerdminer._tcp.local -> <host>._nerdminer._tcp.local
-    if !encode_dns_name(&[b"_nerdminer", b"_tcp", b"local"], out, &mut pos) {
+    if !encode_dns_name(&[b"_nerdminer", b"_tcp", b"local"], out, &mut pos) || pos + 10 > out.len() {
         return 0;
     }
     let rd_pos = pos + 8;
@@ -75,7 +75,7 @@ fn build_ptr_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
     out[rd_pos..rd_pos + 2].copy_from_slice(&len1.to_be_bytes());
 
     // 2. PTR _http._tcp.local -> <host>._http._tcp.local
-    if !encode_dns_name(&[b"_http", b"_tcp", b"local"], out, &mut pos) {
+    if !encode_dns_name(&[b"_http", b"_tcp", b"local"], out, &mut pos) || pos + 10 > out.len() {
         return 0;
     }
     let rd_pos2 = pos + 8;
@@ -89,14 +89,16 @@ fn build_ptr_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
     out[rd_pos2..rd_pos2 + 2].copy_from_slice(&len2.to_be_bytes());
 
     // 3. SRV <host>._nerdminer._tcp.local -> port 80, target <host>.local
-    if !encode_dns_name(&[hostname, b"_nerdminer", b"_tcp", b"local"], out, &mut pos) {
+    if !encode_dns_name(&[hostname, b"_nerdminer", b"_tcp", b"local"], out, &mut pos)
+        || pos + 16 > out.len()
+    {
         return 0;
     }
     let rd_pos3 = pos + 8;
     out[pos..pos + 8].copy_from_slice(&[0x00, 0x21, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78]);
     pos += 10;
     let start3 = pos;
-    out[pos..pos + 6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x50]); // prio=0, weight=0, port=80
+    out[pos..pos + 6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x50]);
     pos += 6;
     if !encode_dns_name(&[hostname, b"local"], out, &mut pos) {
         return 0;
@@ -104,11 +106,26 @@ fn build_ptr_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
     let len3 = (pos - start3) as u16;
     out[rd_pos3..rd_pos3 + 2].copy_from_slice(&len3.to_be_bytes());
 
-    // 4. A <host>.local -> ip
+    // 4. SRV <host>._http._tcp.local -> port 80, target <host>.local
+    if !encode_dns_name(&[hostname, b"_http", b"_tcp", b"local"], out, &mut pos)
+        || pos + 16 > out.len()
+    {
+        return 0;
+    }
+    let rd_pos4 = pos + 8;
+    out[pos..pos + 8].copy_from_slice(&[0x00, 0x21, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78]);
+    pos += 10;
+    let start4 = pos;
+    out[pos..pos + 6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x50]);
+    pos += 6;
     if !encode_dns_name(&[hostname, b"local"], out, &mut pos) {
         return 0;
     }
-    if pos + 14 > out.len() {
+    let len4 = (pos - start4) as u16;
+    out[rd_pos4..rd_pos4 + 2].copy_from_slice(&len4.to_be_bytes());
+
+    // 5. A <host>.local -> ip
+    if !encode_dns_name(&[hostname, b"local"], out, &mut pos) || pos + 14 > out.len() {
         return 0;
     }
     out[pos..pos + 10].copy_from_slice(&[0x00, 0x01, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04]);
@@ -136,27 +153,48 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
         let mut second_lbl: [u8; 16] = [0; 16];
         let mut second_len = 0usize;
 
-        while pos < pkt.len() {
-            let l = pkt[pos] as usize;
-            pos += 1;
+        let mut cur = pos;
+        let mut jumped = false;
+        let mut hops = 0u8;
+        while cur < pkt.len() && hops < 4 {
+            let l = pkt[cur] as usize;
             if l == 0 {
+                if !jumped {
+                    pos = cur + 1;
+                }
                 break;
             }
             if (l & 0xC0) == 0xC0 {
-                pos += 1;
-                break;
+                if cur + 1 >= pkt.len() {
+                    return (false, false);
+                }
+                let ptr = (((l & 0x3F) << 8) | (pkt[cur + 1] as usize)) as usize;
+                if !jumped {
+                    pos = cur + 2;
+                    jumped = true;
+                }
+                if ptr >= pkt.len() {
+                    return (false, false);
+                }
+                cur = ptr;
+                hops += 1;
+                continue;
             }
-            if pos + l > pkt.len() {
+            cur += 1;
+            if cur + l > pkt.len() {
                 return (false, false);
             }
             if lbl_idx == 0 && l <= first_lbl.len() {
-                first_lbl[..l].copy_from_slice(&pkt[pos..pos + l]);
+                first_lbl[..l].copy_from_slice(&pkt[cur..cur + l]);
                 first_len = l;
             } else if lbl_idx == 1 && l <= second_lbl.len() {
-                second_lbl[..l].copy_from_slice(&pkt[pos..pos + l]);
+                second_lbl[..l].copy_from_slice(&pkt[cur..cur + l]);
                 second_len = l;
             }
-            pos += l;
+            cur += l;
+            if !jumped {
+                pos = cur;
+            }
             lbl_idx += 1;
         }
         if pos + 4 > pkt.len() {
@@ -213,7 +251,7 @@ where
         info!("mDNS active: {}.local -> {}.{}.{}.{}", host, ip[0], ip[1], ip[2], ip[3]);
 
         // Unsolicited announcement on boot/connect
-        let mut resp = [0u8; 256];
+        let mut resp = [0u8; 384];
         let n_a = build_a_response(host.as_bytes(), ip, &mut resp);
         if n_a > 0 {
             let _ = sock.send_to(&resp[..n_a], (MDNS_ADDR, MDNS_PORT)).await;
@@ -228,19 +266,23 @@ where
             if !stack.is_link_up() {
                 break;
             }
+            let cur_ip = stack
+                .config_v4()
+                .map(|c| c.address.address().octets())
+                .unwrap_or(ip);
             match embassy_time::with_timeout(Duration::from_secs(30), sock.recv_from(&mut pkt)).await
             {
                 Ok(Ok((n, _))) => {
                     let h = get_hostname();
                     let (want_a, want_ptr) = query_matches(&pkt[..n], h.as_bytes());
                     if want_a {
-                        let len = build_a_response(h.as_bytes(), ip, &mut resp);
+                        let len = build_a_response(h.as_bytes(), cur_ip, &mut resp);
                         if len > 0 {
                             let _ = sock.send_to(&resp[..len], (MDNS_ADDR, MDNS_PORT)).await;
                         }
                     }
                     if want_ptr {
-                        let len = build_ptr_response(h.as_bytes(), ip, &mut resp);
+                        let len = build_ptr_response(h.as_bytes(), cur_ip, &mut resp);
                         if len > 0 {
                             let _ = sock.send_to(&resp[..len], (MDNS_ADDR, MDNS_PORT)).await;
                         }

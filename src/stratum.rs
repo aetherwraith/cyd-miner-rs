@@ -10,8 +10,8 @@ pub const MAX_MERKLE_BRANCHES: usize = 24;
 pub struct StratumJob {
     pub job_id: String<32>,
     pub prevhash: [u8; 32],
-    pub coinb1: Vec<u8, 128>,
-    pub coinb2: Vec<u8, 128>,
+    pub coinb1: Vec<u8, 256>,
+    pub coinb2: Vec<u8, 256>,
     pub merkle_branches: Vec<[u8; 32], MAX_MERKLE_BRANCHES>,
     pub version: [u8; 4],
     pub nbits: [u8; 4],
@@ -142,13 +142,32 @@ pub fn format_subscribe(id: u32, out: &mut String<256>) {
     );
 }
 
+fn push_json_escaped(out: &mut String<256>, s: &str) {
+    for c in s.chars() {
+        match c {
+            '"' => {
+                let _ = out.push_str("\\\"");
+            }
+            '\\' => {
+                let _ = out.push_str("\\\\");
+            }
+            c if (c as u32) < 0x20 => {}
+            c => {
+                let _ = out.push(c);
+            }
+        }
+    }
+}
+
 pub fn format_authorize(id: u32, wallet: &str, worker: &str, pw: &str, out: &mut String<256>) {
     out.clear();
-    let _ = write!(
-        out,
-        "{{\"id\":{},\"method\":\"mining.authorize\",\"params\":[\"{}.{}\",\"{}\"]}}\n",
-        id, wallet, worker, pw
-    );
+    let _ = write!(out, "{{\"id\":{},\"method\":\"mining.authorize\",\"params\":[\"", id);
+    push_json_escaped(out, wallet);
+    let _ = out.push('.');
+    push_json_escaped(out, worker);
+    let _ = out.push_str("\",\"");
+    push_json_escaped(out, pw);
+    let _ = out.push_str("\"]}\n");
 }
 
 pub fn format_submit(
@@ -162,11 +181,13 @@ pub fn format_submit(
     out: &mut String<256>,
 ) {
     out.clear();
-    let _ = write!(
-        out,
-        "{{\"id\":{},\"method\":\"mining.submit\",\"params\":[\"{}.{}\",\"{}\",\"{}\",\"{}\",\"{:08x}\"]}}\n",
-        id, wallet, worker, job_id, en2_hex, ntime_hex, nonce
-    );
+    let _ = write!(out, "{{\"id\":{},\"method\":\"mining.submit\",\"params\":[\"", id);
+    push_json_escaped(out, wallet);
+    let _ = out.push('.');
+    push_json_escaped(out, worker);
+    let _ = out.push_str("\",\"");
+    push_json_escaped(out, job_id);
+    let _ = write!(out, "\",\"{}\",\"{}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce);
 }
 
 /// Parse a single JSON-RPC line from a Stratum V1 server without heap allocation.
@@ -211,6 +232,7 @@ pub fn parse_line(line: &str) -> StratumEvent {
                     return StratumEvent::SubscribeOk(info);
                 }
             }
+            return StratumEvent::Unknown;
         }
         let accepted = find_json_bool(trimmed, "\"result\"") == Some(true)
             && !trimmed.contains("\"error\":[");
@@ -303,20 +325,21 @@ fn parse_subscribe_result(arr: &str) -> Option<SubscribeInfo> {
     let inner = arr.strip_prefix('[')?.trim_start();
     let rest = if inner.starts_with('[') {
         let mut depth = 0usize;
-        let mut end_idx = 0usize;
+        let mut end_idx = None;
         for (i, b) in inner.bytes().enumerate() {
             match b {
                 b'[' => depth += 1,
                 b']' => {
                     depth -= 1;
                     if depth == 0 {
-                        end_idx = i;
+                        end_idx = Some(i);
                         break;
                     }
                 }
                 _ => {}
             }
         }
+        let end_idx = end_idx?;
         &inner[end_idx + 1..]
     } else {
         inner
@@ -355,24 +378,25 @@ fn parse_notify_params(arr: &str) -> Option<StratumJob> {
     }
 
     let cb1 = next_quoted_str(&mut cur)?;
-    let mut tmp1 = [0u8; 128];
+    let mut tmp1 = [0u8; 256];
     let l1 = hex_to_bytes(cb1, &mut tmp1).ok()?;
     let _ = job.coinb1.extend_from_slice(&tmp1[..l1]);
 
     let cb2 = next_quoted_str(&mut cur)?;
-    let mut tmp2 = [0u8; 128];
+    let mut tmp2 = [0u8; 256];
     let l2 = hex_to_bytes(cb2, &mut tmp2).ok()?;
     let _ = job.coinb2.extend_from_slice(&tmp2[..l2]);
 
     // Merkle branch array `[...]`
     let br_start = cur.find('[')?;
-    let mut br_end = br_start;
+    let mut br_end = None;
     for (i, b) in cur[br_start..].bytes().enumerate() {
         if b == b']' {
-            br_end = br_start + i;
+            br_end = Some(br_start + i);
             break;
         }
     }
+    let br_end = br_end?;
     let mut br_slice = &cur[br_start..=br_end];
     while let Some(b_hex) = next_quoted_str(&mut br_slice) {
         let mut branch = [0u8; 32];

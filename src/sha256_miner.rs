@@ -261,7 +261,7 @@ pub fn mine_chunk_sw(
     job: &PreparedHeader,
     start_nonce: u32,
     count: u32,
-) -> Option<(u32, [u8; 32])> {
+) -> (Option<(u32, [u8; 32])>, u32) {
     let mut tail16 = [0u8; 16];
     tail16[0..12].copy_from_slice(&job.header[64..76]);
 
@@ -281,12 +281,13 @@ pub fn mine_chunk_sw(
             verify_hdr[76..80].copy_from_slice(&nonce.to_le_bytes());
             let hash = sha256d(&verify_hdr);
             if hash[30] == 0 && hash[31] == 0 {
-                return Some((nonce, hash));
+                let done = nonce.wrapping_sub(start_nonce).wrapping_add(1);
+                return (Some((nonce, hash)), done);
             }
         }
         nonce = nonce.wrapping_add(1);
     }
-    None
+    (None, count)
 }
 
 // ---------------------------------------------------------------------------
@@ -302,7 +303,7 @@ const SHA_SHA256_BUSY_REG: *const u32 = 0x3FF0_309C as *const u32;
 /// the SHA peripheral clock via `esp-hal`).
 /// `#[repr(C)]` context matching the exact field offsets of `cyd_hw_mine_v2`.
 #[repr(C)]
-struct PlCtx {
+pub struct PlCtx {
     /// Header words 0..15 (big-endian u32s) + words 16..18 (bytes 64..76).
     hdr: [u32; 19],
     /// Padding/unused alignment word (offset 76) -> wait:
@@ -470,39 +471,46 @@ unsafe extern "C" {
     fn cyd_hw_mine_v2(sha_text_base: *mut u32, ctx: *mut PlCtx) -> u32;
 }
 
-/// Pipelined HW SHA-256d miner using `core::arch::global_asm!` (`cyd_hw_mine_v2`).
-///
-/// Returns `(Option<(hit_nonce, hash)>, actual_hashes_done)`.
-/// Caller must keep `esp_hal::sha::Sha<'_>` alive so the SHA peripheral clock stays enabled.
+impl PlCtx {
+    pub fn from_header(header: &[u8; 80]) -> Self {
+        let mut ctx = Self {
+            hdr: [0u32; 19],
+            _pad0: 0,
+            nonce: 0,
+            budget: 0,
+            run: 1,
+            pad80: 0x8000_0000,
+            chk: 0,
+        };
+        for i in 0..19 {
+            let off = i * 4;
+            ctx.hdr[i] = u32::from_be_bytes([
+                header[off],
+                header[off + 1],
+                header[off + 2],
+                header[off + 3],
+            ]);
+        }
+        ctx
+    }
+}
+
+/// Pipelined HW SHA-256d miner using a pre-packed `PlCtx`.
 #[esp_hal::ram]
-pub fn mine_chunk_hw(
+pub fn mine_chunk_hw_ctx(
     _sha_guard: &mut esp_hal::sha::Sha<'_>,
+    ctx: &mut PlCtx,
     header: &[u8; 80],
     start_nonce: u32,
     count: u32,
 ) -> (Option<(u32, [u8; 32])>, u32) {
-    let mut ctx = PlCtx {
-        hdr: [0u32; 19],
-        _pad0: 0,
-        nonce: start_nonce.swap_bytes(),
-        budget: count,
-        run: 1,
-        pad80: 0x8000_0000,
-        chk: 0,
-    };
-    for i in 0..19 {
-        let off = i * 4;
-        ctx.hdr[i] = u32::from_be_bytes([
-            header[off],
-            header[off + 1],
-            header[off + 2],
-            header[off + 3],
-        ]);
-    }
+    ctx.nonce = start_nonce.swap_bytes();
+    ctx.budget = count;
+    ctx.run = 1;
 
     unsafe {
         while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
-        let hit = cyd_hw_mine_v2(SHA_TEXT_BASE as *mut u32, &mut ctx as *mut PlCtx);
+        let hit = cyd_hw_mine_v2(SHA_TEXT_BASE as *mut u32, ctx as *mut PlCtx);
         let done = count.saturating_sub(ctx.budget);
         if hit != 0 {
             let hit_nonce = ctx.nonce.wrapping_sub(1).swap_bytes();
@@ -515,6 +523,21 @@ pub fn mine_chunk_hw(
         }
         (None, done)
     }
+}
+
+/// Pipelined HW SHA-256d miner using `core::arch::global_asm!` (`cyd_hw_mine_v2`).
+///
+/// Returns `(Option<(hit_nonce, hash)>, actual_hashes_done)`.
+/// Caller must keep `esp_hal::sha::Sha<'_>` alive so the SHA peripheral clock stays enabled.
+#[esp_hal::ram]
+pub fn mine_chunk_hw(
+    sha_guard: &mut esp_hal::sha::Sha<'_>,
+    header: &[u8; 80],
+    start_nonce: u32,
+    count: u32,
+) -> (Option<(u32, [u8; 32])>, u32) {
+    let mut ctx = PlCtx::from_header(header);
+    mine_chunk_hw_ctx(sha_guard, &mut ctx, header, start_nonce, count)
 }
 
 /// Convert a 32-byte SHA-256d hash (little-endian 256-bit integer as used by Bitcoin)

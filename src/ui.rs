@@ -30,6 +30,17 @@ pub const RUST_ORANGE: Rgb565 = CYAN; // alias for legacy callers if any
 pub const TEXT_PRIMARY: Rgb565 = Rgb565::new(30, 61, 31); // #F0F4F8 crisp white
 pub const TEXT_MUTED: Rgb565 = Rgb565::new(17, 38, 21); // #8A99AD slate muted
 
+pub const fn rgb888_to_rgb565(rgb: u32) -> Rgb565 {
+    let r = ((rgb >> 16) & 0xFF) as u8;
+    let g = ((rgb >> 8) & 0xFF) as u8;
+    let b = (rgb & 0xFF) as u8;
+    Rgb565::new(r >> 3, g >> 2, b >> 3)
+}
+
+pub fn dim_rgb565(c: Rgb565) -> Rgb565 {
+    Rgb565::new(c.r() >> 2, c.g() >> 2, c.b() >> 2)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ScreenTab {
     Dash,
@@ -61,6 +72,8 @@ pub struct UiSnapshot {
     pub genesis_ok: bool,
     pub history_khs: [u16; 24],
     pub tab: ScreenTab,
+    pub accent: Rgb565,
+    pub accent_dim: Rgb565,
 }
 
 impl Default for UiSnapshot {
@@ -94,6 +107,8 @@ impl Default for UiSnapshot {
             genesis_ok: false,
             history_khs: [0; 24],
             tab: ScreenTab::Dash,
+            accent: CYAN,
+            accent_dim: BAR_DIM,
         }
     }
 }
@@ -111,9 +126,7 @@ pub fn draw_full<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot)
     Ok(())
 }
 
-/// Refresh only the dynamic values without redrawing static card frames/borders/footer.
-pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    // 1. Header status dot+pill + clock/uptime (x=184..316, y=3..24)
+fn draw_header_status<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     Rectangle::new(Point::new(184, 3), Size::new(132, 21))
         .into_styled(PrimitiveStyle::with_fill(CARD_TOP))
         .draw(disp)?;
@@ -160,6 +173,12 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
         Alignment::Right,
     )
     .draw(disp)?;
+    Ok(())
+}
+
+/// Refresh only the dynamic values without redrawing static card frames/borders/footer.
+pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+    draw_header_status(disp, snap)?;
 
     match snap.tab {
         ScreenTab::Dash => {
@@ -177,7 +196,7 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
             Text::with_baseline(
                 hr_str.as_str(),
                 Point::new(16, 58),
-                MonoTextStyle::new(&FONT_10X20, CYAN),
+                MonoTextStyle::new(&FONT_10X20, snap.accent),
                 Baseline::Top,
             )
             .draw(disp)?;
@@ -203,13 +222,7 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
                 let bar_h = ((val as u32 * 52) / max_val as u32).max(2) as u32;
                 let bx = 190 + (idx as i32) * 5;
                 let by = 104 - (bar_h as i32);
-                let col = if idx == 23 {
-                    CYAN
-                } else if idx >= 18 {
-                    BLUE
-                } else {
-                    BAR_DIM
-                };
+                let col = if idx == 23 { snap.accent } else { snap.accent_dim };
                 Rectangle::new(Point::new(bx, by), Size::new(3, bar_h))
                     .into_styled(PrimitiveStyle::with_fill(col))
                     .draw(disp)?;
@@ -231,7 +244,8 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
             } else {
                 let _ = write!(pd, "diff {:.0}", snap.pool_diff);
             }
-            Text::new(pd.as_str(), Point::new(14, 185), lbl_style).draw(disp)?;
+            let pd_len = pd.len().min(14);
+            Text::new(&pd.as_str()[..pd_len], Point::new(14, 185), lbl_style).draw(disp)?;
 
             Rectangle::new(Point::new(117, 150), Size::new(88, 40))
                 .into_styled(PrimitiveStyle::with_fill(CARD_BG))
@@ -261,15 +275,16 @@ pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsho
             }
             Text::new(ab.as_str(), Point::new(119, 185), lbl_style).draw(disp)?;
 
-            Rectangle::new(Point::new(222, 150), Size::new(88, 40))
+            Rectangle::new(Point::new(222, 150), Size::new(86, 40))
                 .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                 .draw(disp)?;
             let mut jb: String<14> = String::new();
             let _ = write!(jb, "#{}", snap.jobs_recv);
             Text::new(jb.as_str(), Point::new(224, 165), val_style).draw(disp)?;
-            Text::new(snap.ip_str.as_str(), Point::new(224, 185), lbl_style).draw(disp)?;
+            let ip_len = snap.ip_str.len().min(14);
+            Text::new(&snap.ip_str.as_str()[..ip_len], Point::new(224, 185), lbl_style).draw(disp)?;
         }
-        ScreenTab::Bench => draw_bench(disp, snap)?,
+        ScreenTab::Bench => draw_bench_values(disp, snap)?,
         ScreenTab::Info => {}
     }
     Ok(())
@@ -284,56 +299,23 @@ fn draw_header<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
         .into_styled(PrimitiveStyle::with_fill(CARD_BORDER))
         .draw(disp)?;
 
-    // Electric cyan badge
+    // Electric cyan badge (uses configured accent)
     RoundedRectangle::with_equal_corners(
         Rectangle::new(Point::new(6, 4), Size::new(64, 19)),
         Size::new(5, 5),
     )
-    .into_styled(PrimitiveStyle::with_fill(CYAN))
+    .into_styled(PrimitiveStyle::with_fill(snap.accent))
     .draw(disp)?;
 
     let badge_style = MonoTextStyle::new(&FONT_7X13_BOLD, BG);
     Text::with_alignment("CYD-RS", Point::new(38, 17), badge_style, Alignment::Center).draw(disp)?;
 
-    // Worker name
+    // Worker name (clamped to 15 chars to avoid colliding with status dot)
     let worker_style = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
-    Text::new(snap.worker.as_str(), Point::new(78, 18), worker_style).draw(disp)?;
+    let w_len = snap.worker.len().min(15);
+    Text::new(&snap.worker.as_str()[..w_len], Point::new(78, 18), worker_style).draw(disp)?;
 
-    // Status dot + pill
-    let (status_txt, status_col) = if snap.pool_connected {
-        if snap.using_backup {
-            ("BKUP", AMBER)
-        } else {
-            ("POOL", EMERALD)
-        }
-    } else if snap.wifi_connected {
-        ("WIFI", BLUE)
-    } else {
-        ("BENCH", AMBER)
-    };
-    Rectangle::new(Point::new(192, 11), Size::new(5, 5))
-        .into_styled(PrimitiveStyle::with_fill(status_col))
-        .draw(disp)?;
-    let status_style = MonoTextStyle::new(&FONT_6X10, status_col);
-    Text::with_alignment(status_txt, Point::new(236, 17), status_style, Alignment::Right).draw(disp)?;
-
-    // Clock HH:MM (once NTP synced) or Uptime MM:SS
-    let mut up: String<12> = String::new();
-    if let Some((hh, mm)) = snap.clock_hhmm {
-        let _ = write!(up, "{:02}:{:02}", hh, mm);
-    } else {
-        let h = snap.uptime_secs / 3600;
-        let m = (snap.uptime_secs % 3600) / 60;
-        let s = snap.uptime_secs % 60;
-        if h > 0 {
-            let _ = write!(up, "{:02}:{:02}:{:02}", h, m, s);
-        } else {
-            let _ = write!(up, "{:02}:{:02}", m, s);
-        }
-    }
-    let up_style = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
-    Text::with_alignment(up.as_str(), Point::new(312, 18), up_style, Alignment::Right).draw(disp)?;
-
+    draw_header_status(disp, snap)?;
     Ok(())
 }
 
@@ -359,10 +341,10 @@ fn draw_card<D: DrawTarget<Color = Rgb565>>(
 }
 
 fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    // Hero Hashrate Card (y: 34..120) with left cyan accent bar
+    // Hero Hashrate Card (y: 34..120) with left accent bar
     draw_card(disp, 6, 34, 308, 86)?;
     Rectangle::new(Point::new(7, 42), Size::new(3, 70))
-        .into_styled(PrimitiveStyle::with_fill(CYAN))
+        .into_styled(PrimitiveStyle::with_fill(snap.accent))
         .draw(disp)?;
 
     let lbl_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
@@ -374,7 +356,7 @@ fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     } else {
         let _ = write!(hr_str, "{:.1} KH/s", snap.total_khs);
     }
-    let hero_style = MonoTextStyle::new(&FONT_10X20, CYAN);
+    let hero_style = MonoTextStyle::new(&FONT_10X20, snap.accent);
     Text::with_baseline(hr_str.as_str(), Point::new(16, 58), hero_style, Baseline::Top).draw(disp)?;
 
     let mut split_str: String<32> = String::new();
@@ -391,13 +373,7 @@ fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
         let bar_h = ((val as u32 * 52) / max_val as u32).max(2) as u32;
         let bx = 190 + (idx as i32) * 5;
         let by = 104 - (bar_h as i32);
-        let col = if idx == 23 {
-            CYAN
-        } else if idx >= 18 {
-            BLUE
-        } else {
-            BAR_DIM
-        };
+        let col = if idx == 23 { snap.accent } else { snap.accent_dim };
         Rectangle::new(Point::new(bx, by), Size::new(3, bar_h))
             .into_styled(PrimitiveStyle::with_fill(col))
             .draw(disp)?;
@@ -471,35 +447,45 @@ fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
 
 fn draw_bench<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     draw_card(disp, 6, 34, 308, 162)?;
-    let hdr = MonoTextStyle::new(&FONT_9X15_BOLD, RUST_ORANGE);
+    let hdr = MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent);
     let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
-    let mut line: String<40> = String::new();
 
     Text::new("PURE RUST SHA-256d BENCH", Point::new(16, 56), hdr).draw(disp)?;
-
-    let _ = write!(line, "HW SHA Engine : {:>6.1} KH/s", snap.hw_khs);
-    Text::new(line.as_str(), Point::new(16, 86), txt).draw(disp)?;
-
-    line.clear();
-    let _ = write!(line, "SW Core (Rust): {:>6.1} KH/s", snap.sw_khs);
-    Text::new(line.as_str(), Point::new(16, 110), txt).draw(disp)?;
-
-    line.clear();
-    let _ = write!(line, "Combined Rate : {:>6.1} KH/s", snap.total_khs);
-    Text::new(line.as_str(), Point::new(16, 134), MonoTextStyle::new(&FONT_7X13_BOLD, EMERALD)).draw(disp)?;
-
+    Text::new("HW SHA Engine :", Point::new(16, 86), txt).draw(disp)?;
+    Text::new("SW Core (Rust):", Point::new(16, 110), txt).draw(disp)?;
+    Text::new("Combined Rate :", Point::new(16, 134), MonoTextStyle::new(&FONT_7X13_BOLD, EMERALD)).draw(disp)?;
     let gtxt = if snap.genesis_ok {
         "Genesis Vector: VERIFIED"
     } else {
         "Genesis Vector: FAILED"
     };
-    Text::new(gtxt, Point::new(16, 162), MonoTextStyle::new(&FONT_7X13_BOLD, CYAN)).draw(disp)?;
+    Text::new(gtxt, Point::new(16, 162), MonoTextStyle::new(&FONT_7X13_BOLD, snap.accent)).draw(disp)?;
+    draw_bench_values(disp, snap)
+}
+
+fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+    Rectangle::new(Point::new(130, 72), Size::new(168, 72))
+        .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+        .draw(disp)?;
+    let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
+    let mut line: String<24> = String::new();
+
+    let _ = write!(line, "{:>6.1} KH/s", snap.hw_khs);
+    Text::new(line.as_str(), Point::new(132, 86), txt).draw(disp)?;
+
+    line.clear();
+    let _ = write!(line, "{:>6.1} KH/s", snap.sw_khs);
+    Text::new(line.as_str(), Point::new(132, 110), txt).draw(disp)?;
+
+    line.clear();
+    let _ = write!(line, "{:>6.1} KH/s", snap.total_khs);
+    Text::new(line.as_str(), Point::new(132, 134), MonoTextStyle::new(&FONT_7X13_BOLD, EMERALD)).draw(disp)?;
     Ok(())
 }
 
 fn draw_info<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     draw_card(disp, 6, 34, 308, 162)?;
-    let hdr = MonoTextStyle::new(&FONT_9X15_BOLD, CYAN);
+    let hdr = MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent);
     let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
     Text::new("CYD-MINER-RS DEVICE INFO", Point::new(16, 56), hdr).draw(disp)?;
     Text::new("Board : ESP32-2432S028R (CYD)", Point::new(16, 84), txt).draw(disp)?;
@@ -522,7 +508,8 @@ fn draw_footer<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
         .draw(disp)?;
 
     let pool_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
-    Text::new(snap.pool_host.as_str(), Point::new(8, 226), pool_style).draw(disp)?;
+    let ph_len = snap.pool_host.len().min(25);
+    Text::new(&snap.pool_host.as_str()[..ph_len], Point::new(8, 226), pool_style).draw(disp)?;
 
     let tabs = [
         (ScreenTab::Dash, "DASH", 174),
@@ -531,9 +518,9 @@ fn draw_footer<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
     ];
     for (tab, label, x) in tabs {
         let active = snap.tab == tab;
-        let bg = if active { CYAN } else { CARD_BG };
+        let bg = if active { snap.accent } else { CARD_BG };
         let fg = if active { BG } else { TEXT_PRIMARY };
-        let border = if active { CYAN } else { CARD_BORDER };
+        let border = if active { snap.accent } else { CARD_BORDER };
         RoundedRectangle::with_equal_corners(
             Rectangle::new(Point::new(x, 211), Size::new(44, 23)),
             Size::new(5, 5),

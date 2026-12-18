@@ -67,4 +67,4 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 ### `v0.8.0` — Network, LED & Persistence Parity
 - [ ] **Pool, Hostname & MQTT Settings (`config.rs`, `mqtt.rs`, `mdns.rs`):** Separate `hostname` (decoupled from `worker`), `backupPoolPassword`, and `mqttEnabled` / `mqttUser` / `mqttPass`.
 - [ ] **RGB LED Modes (`config.rs`, `main.rs`):** Full `ledMode` (`off` / `status` / `steady`), `ledColor` (`0xRRGGBB`), `ledBrightness`, and `ledScreenOff` behaviour.
-- [ ] **Thermal Guard & Stats Persistence:** `tempLimit` thermal auto-dim/throttle threshold and `saveStatsToNVS` periodic persistence for total hashes, shares, and blocks found.
+- [ ] **Thermal Guard, Watchdog & Power-Safe Persistence:** `tempLimit` thermal auto-dim/throttle threshold, `esp_hal` hardware `Wdt` watchdog, ping-pong dual-sector config flash (`0x3F0000`/`0x3F1000`) for power-loss safety, `saveStatsToNVS` periodic persistence, and separate `shares_stale` counter.

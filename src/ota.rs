@@ -171,13 +171,17 @@ pub async fn stream_ota_upload(
         )
         .await
         {
-            Ok(Ok(0)) => break,
+            Ok(Ok(0)) => return Err("unexpected EOF during upload"),
             Ok(Ok(n)) => {
                 buf_len += n;
                 total_rx += n;
             }
             Ok(Err(_)) | Err(_) => return Err("upload socket error/timeout"),
         }
+    }
+
+    if total_rx < content_length {
+        return Err("incomplete firmware upload");
     }
 
     // Flush final partial sector (padded with 0xFF)

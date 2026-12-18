@@ -36,9 +36,12 @@ fn encode_rem_len(mut len: usize, out: &mut [u8], pos: &mut usize) {
     }
 }
 
-fn build_connect(client_id: &str, out: &mut [u8]) -> usize {
+fn build_connect(client_id: &str, out: &mut [u8]) -> Option<usize> {
     let cid = client_id.as_bytes();
     let rem_len = 10 + 2 + cid.len();
+    if 5 + rem_len > out.len() {
+        return None;
+    }
     let mut pos = 0;
     out[pos] = 0x10; // CONNECT
     pos += 1;
@@ -49,12 +52,15 @@ fn build_connect(client_id: &str, out: &mut [u8]) -> usize {
     out[pos..pos + 2].copy_from_slice(&(cid.len() as u16).to_be_bytes());
     pos += 2;
     out[pos..pos + cid.len()].copy_from_slice(cid);
-    pos + cid.len()
+    Some(pos + cid.len())
 }
 
-fn build_subscribe(pkt_id: u16, topic: &str, out: &mut [u8]) -> usize {
+fn build_subscribe(pkt_id: u16, topic: &str, out: &mut [u8]) -> Option<usize> {
     let tb = topic.as_bytes();
     let rem_len = 2 + 2 + tb.len() + 1;
+    if 5 + rem_len > out.len() {
+        return None;
+    }
     let mut pos = 0;
     out[pos] = 0x82; // SUBSCRIBE QoS 1
     pos += 1;
@@ -66,7 +72,7 @@ fn build_subscribe(pkt_id: u16, topic: &str, out: &mut [u8]) -> usize {
     out[pos..pos + tb.len()].copy_from_slice(tb);
     pos += tb.len();
     out[pos] = 0x00; // QoS 0
-    pos + 1
+    Some(pos + 1)
 }
 
 fn build_publish(topic: &str, payload: &[u8], retain: bool, out: &mut [u8]) -> Option<usize> {
@@ -130,8 +136,18 @@ where
             continue;
         }
 
-        let n_conn = build_connect(&cfg.worker, &mut pkt_buf);
+        let mut cid_buf: String<40> = String::new();
+        let ip_tail = stack
+            .config_v4()
+            .map(|c| c.address.address().octets()[3])
+            .unwrap_or(0);
+        let _ = write!(cid_buf, "{}-{}", cfg.worker, ip_tail);
+        let Some(n_conn) = build_connect(&cid_buf, &mut pkt_buf) else {
+            Timer::after(Duration::from_secs(10)).await;
+            continue;
+        };
         if sock.write_all(&pkt_buf[..n_conn]).await.is_err() {
+            Timer::after(Duration::from_secs(5)).await;
             continue;
         }
         // Wait briefly for CONNACK
@@ -153,8 +169,9 @@ where
 
         topic_buf.clear();
         let _ = write!(topic_buf, "{}/cmd", base_topic);
-        let n_sub = build_subscribe(1, &topic_buf, &mut pkt_buf);
-        let _ = sock.write_all(&pkt_buf[..n_sub]).await;
+        if let Some(n_sub) = build_subscribe(1, &topic_buf, &mut pkt_buf) {
+            let _ = sock.write_all(&pkt_buf[..n_sub]).await;
+        }
 
         let mut last_pub = Instant::now() - Duration::from_secs(30);
         let mut last_ping = Instant::now();
@@ -164,7 +181,11 @@ where
                 break;
             }
             let (tel, cur_cfg) = get_state();
-            if cur_cfg.mqtt_host != cfg.mqtt_host || cur_cfg.mqtt_port != cfg.mqtt_port {
+            if cur_cfg.mqtt_host != cfg.mqtt_host
+                || cur_cfg.mqtt_port != cfg.mqtt_port
+                || cur_cfg.mqtt_topic != cfg.mqtt_topic
+                || cur_cfg.worker != cfg.worker
+            {
                 break;
             }
 
@@ -197,18 +218,48 @@ where
             {
                 Ok(Ok(0)) | Ok(Err(_)) => break,
                 Ok(Ok(n)) => {
-                    if (read_buf[0] & 0xF0) == 0x30 && n > 4 {
-                        if let Ok(text) = core::str::from_utf8(&read_buf[..n]) {
-                            if text.contains("identify") {
-                                on_cmd(MqttCmd::Identify);
-                            } else if text.contains("screen_off") {
-                                on_cmd(MqttCmd::ScreenOff);
-                            } else if text.contains("screen_on") {
-                                on_cmd(MqttCmd::ScreenOn);
-                            } else if text.contains("reboot") {
-                                on_cmd(MqttCmd::Reboot);
+                    let mut off = 0usize;
+                    while off + 2 <= n {
+                        let hdr = read_buf[off];
+                        let mut mul = 1usize;
+                        let mut rem_len = 0usize;
+                        let mut hdr_bytes = 1usize;
+                        let mut ok_len = false;
+                        while off + hdr_bytes < n && hdr_bytes <= 4 {
+                            let b = read_buf[off + hdr_bytes];
+                            rem_len += ((b & 0x7F) as usize) * mul;
+                            hdr_bytes += 1;
+                            if (b & 0x80) == 0 {
+                                ok_len = true;
+                                break;
+                            }
+                            mul *= 128;
+                        }
+                        if !ok_len || off + hdr_bytes + rem_len > n {
+                            break;
+                        }
+                        let body = &read_buf[off + hdr_bytes..off + hdr_bytes + rem_len];
+                        if (hdr & 0xF0) == 0x30 && body.len() >= 2 {
+                            let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                            let qos = (hdr >> 1) & 0x03;
+                            let pid_bytes = if qos > 0 { 2 } else { 0 };
+                            if 2 + tlen + pid_bytes <= body.len() {
+                                let payload = &body[2 + tlen + pid_bytes..];
+                                if let Ok(text) = core::str::from_utf8(payload) {
+                                    let cmd = text.trim();
+                                    if cmd.contains("identify") {
+                                        on_cmd(MqttCmd::Identify);
+                                    } else if cmd.contains("screen_off") {
+                                        on_cmd(MqttCmd::ScreenOff);
+                                    } else if cmd.contains("screen_on") {
+                                        on_cmd(MqttCmd::ScreenOn);
+                                    } else if cmd.contains("reboot") {
+                                        on_cmd(MqttCmd::Reboot);
+                                    }
+                                }
                             }
                         }
+                        off += hdr_bytes + rem_len;
                     }
                 }
                 Err(_) => {}

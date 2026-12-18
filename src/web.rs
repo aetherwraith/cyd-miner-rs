@@ -47,6 +47,7 @@ pub struct WebTelemetry {
     pub btc_price: u32,
     pub has_dual_ota: bool,
     pub ota_slot: &'static str,
+    pub accent_rgb: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -66,6 +67,8 @@ pub struct ConfigPatch<'a> {
     pub mqtt_port: Option<u16>,
     pub mqtt_topic: Option<&'a str>,
     pub currency: Option<&'a str>,
+    pub accent_rgb: Option<u32>,
+    pub auto_brightness: Option<bool>,
 }
 
 pub enum WebAction {
@@ -94,7 +97,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
 }
 *{box-sizing:border-box;margin:0;padding:0}
 body{
-  background:radial-gradient(900px 420px at 12% -8%,rgba(0,242,254,.10),transparent 60%),
+  background:radial-gradient(900px 420px at 12% -8%,color-mix(in srgb,var(--cyan) 10%,transparent),transparent 60%),
              radial-gradient(700px 380px at 92% 0%,rgba(79,172,254,.08),transparent 55%),var(--bg);
   color:var(--txt);font-family:var(--sans);padding:18px;max-width:920px;margin:0 auto;min-block-size:100dvh;
 }
@@ -150,7 +153,8 @@ input{
   padding:9px 11px;border-radius:8px;font-family:var(--mono);font-size:13px;outline:none;
   transition:border-color .15s,box-shadow .15s;
 }
-input:focus-visible{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,242,254,.14)}
+input:focus-visible{border-color:var(--cyan);box-shadow:0 0 0 3px color-mix(in srgb,var(--cyan) 16%,transparent)}
+input[type=color]{padding:3px 6px;height:38px;cursor:pointer}
 .row{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:4px}
 button{
   background:linear-gradient(135deg,var(--cyan),var(--blue));color:#041018;
@@ -192,6 +196,8 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_bp">Backup Port</label><input name="backup_pool_port" id="f_bp" type="number"></div>
     <div><label for="f_tz">Timezone (mins)</label><input name="tz_offset_mins" id="f_tz" type="number"></div>
     <div><label for="f_to">Screen Timeout (mins)</label><input name="screen_timeout_mins" id="f_to" type="number"></div>
+    <div><label for="f_ac">Accent / LED Colour</label><input id="f_ac" type="color" value="#00f2fe"></div>
+    <div><label for="f_ab">Auto Backlight (LDR)</label><input id="f_ab" type="checkbox" style="width:18px;height:18px;margin-top:8px"></div>
     <div class="row">
       <button type="submit">Save &amp; Apply</button>
       <button type="button" class="sec" onclick="ident()">Identify LED</button>
@@ -209,11 +215,12 @@ function drawSpark(){
     const y=30-((v-mn)/span)*24;
     return x.toFixed(1)+','+y.toFixed(1);
   }).join(' ');
-  s.innerHTML='<polyline fill="none" stroke="#00f2fe" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="'+pts+'"/>';
+  s.innerHTML='<polyline fill="none" stroke="var(--cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="'+pts+'"/>';
 }
 async function poll(){
   try{
     const r=await fetch('/api/status');const d=await r.json();
+    if(d.accent)document.documentElement.style.setProperty('--cyan',d.accent);
     $('wk').textContent=d.hostname;
     const pill=$('st');pill.className='pill'+(d.pool_connected?(d.using_backup?' bk':''):' off');
     $('st_t').textContent=d.pool_connected?(d.using_backup?'BACKUP':'POOL'):'OFFLINE';
@@ -233,15 +240,20 @@ async function loadCfg(){
   $('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';
   $('f_bh').value=c.backup_pool_host||'';$('f_bp').value=c.backup_pool_port||3333;
   $('f_tz').value=c.tz_offset_mins||0;$('f_to').value=c.screen_timeout_mins||0;
+  if(c.accent){$('f_ac').value=c.accent;document.documentElement.style.setProperty('--cyan',c.accent);}
+  $('f_ab').checked=c.auto_brightness!==false;
 }
 $('cfg').onsubmit=async e=>{
   e.preventDefault();
+  const acHex=$('f_ac').value.replace('#','');
   const body={
     pool_host:$('f_ph').value,pool_port:+$('f_pp').value,
     wallet:$('f_wl').value,worker:$('f_wk').value,
     backup_pool_host:$('f_bh').value,backup_pool_port:+$('f_bp').value,
-    tz_offset_mins:+$('f_tz').value,screen_timeout_mins:+$('f_to').value
+    tz_offset_mins:+$('f_tz').value,screen_timeout_mins:+$('f_to').value,
+    accent_rgb:parseInt(acHex,16)||0xf2fe,auto_brightness:$('f_ab').checked
   };
+  document.documentElement.style.setProperty('--cyan',$('f_ac').value);
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   $('msg').textContent=r.ok?'Saved!':'Error';setTimeout(()=>$('msg').textContent='',2500);
 };
@@ -309,13 +321,41 @@ document.getElementById('f').onsubmit=e=>{
 </body>
 </html>"#;
 
+fn write_json_str(out: &mut String<768>, s: &str) {
+    let _ = out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => {
+                let _ = out.push_str("\\\"");
+            }
+            '\\' => {
+                let _ = out.push_str("\\\\");
+            }
+            c if (c as u32) < 0x20 => {}
+            c => {
+                let _ = out.push(c);
+            }
+        }
+    }
+    let _ = out.push('"');
+}
+
+fn set_str<const N: usize>(dst: &mut String<N>, val: &str) {
+    if val.len() <= dst.capacity() {
+        dst.clear();
+        let _ = dst.push_str(val);
+    }
+}
+
 pub fn format_probe_json(t: &WebTelemetry, out: &mut String<768>) {
     out.clear();
+    let _ = out.push_str("{\"version\":\"0.5.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
+    write_json_str(out, &t.worker);
+    let _ = out.push_str(",\"ip\":");
+    write_json_str(out, &t.ip_str);
     let _ = write!(
         out,
-        "{{\"version\":\"0.5.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":\"{}\",\"ip\":\"{}\",\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"best_diff\":{:.3},\"pool_connected\":{},\"uptime_s\":{},\"hasDualOta\":{}}}",
-        t.worker,
-        t.ip_str,
+        ",\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"best_diff\":{:.3},\"pool_connected\":{},\"uptime_s\":{},\"hasDualOta\":{}}}",
         t.total_khs,
         t.shares_ok,
         t.shares_rej,
@@ -328,11 +368,13 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut String<768>) {
 
 pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
     out.clear();
+    let _ = out.push_str("{\"version\":\"0.5.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
+    write_json_str(out, &t.worker);
+    let _ = out.push_str(",\"ip\":");
+    write_json_str(out, &t.ip_str);
     let _ = write!(
         out,
-        "{{\"version\":\"0.5.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":\"{}\",\"ip\":\"{}\",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"pool_ping_ms\":{},\"jobs\":{},\"pool_host\":\"{}\",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{}}}",
-        t.worker,
-        t.ip_str,
+        ",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"pool_ping_ms\":{},\"jobs\":{},\"pool_host\":",
         t.uptime_secs,
         t.total_khs,
         t.hw_khs,
@@ -343,8 +385,12 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
         t.best_diff,
         t.pool_diff,
         t.pool_ping_ms,
-        t.jobs_recv,
-        t.pool_host,
+        t.jobs_recv
+    );
+    write_json_str(out, &t.pool_host);
+    let _ = write!(
+        out,
+        ",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{},\"accent\":\"#{:06x}\"}}",
         t.pool_port,
         t.using_backup,
         t.wifi_connected,
@@ -353,27 +399,40 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
         t.screen_on,
         t.block_height,
         t.fast_fee_sat,
-        t.btc_price
+        t.btc_price,
+        t.accent_rgb & 0x00FF_FFFF
     );
 }
 
 pub fn format_config_json(cfg: &MinerConfig, out: &mut String<768>) {
     out.clear();
+    let _ = out.push_str("{\"ssid\":");
+    write_json_str(out, &cfg.ssid);
+    let _ = out.push_str(",\"wifi_pw\":\"********\",\"pool_host\":");
+    write_json_str(out, &cfg.pool_host);
+    let _ = write!(out, ",\"pool_port\":{},\"wallet\":", cfg.pool_port);
+    write_json_str(out, &cfg.wallet);
+    let _ = out.push_str(",\"worker\":");
+    write_json_str(out, &cfg.worker);
+    let _ = out.push_str(",\"backup_pool_host\":");
+    write_json_str(out, &cfg.backup_pool_host);
     let _ = write!(
         out,
-        "{{\"ssid\":\"{}\",\"wifi_pw\":\"********\",\"pool_host\":\"{}\",\"pool_port\":{},\"wallet\":\"{}\",\"worker\":\"{}\",\"backup_pool_host\":\"{}\",\"backup_pool_port\":{},\"tz_offset_mins\":{},\"screen_timeout_mins\":{},\"brightness\":{},\"led_enabled\":{}}}",
-        cfg.ssid,
-        cfg.pool_host,
-        cfg.pool_port,
-        cfg.wallet,
-        cfg.worker,
-        cfg.backup_pool_host,
+        ",\"backup_pool_port\":{},\"tz_offset_mins\":{},\"screen_timeout_mins\":{},\"brightness\":{},\"led_enabled\":{},\"auto_brightness\":{},\"accent\":\"#{:06x}\",\"mqtt_host\":",
         cfg.backup_pool_port,
         cfg.tz_offset_mins,
         cfg.screen_timeout_mins,
         cfg.brightness,
-        cfg.led_enabled
+        cfg.led_enabled,
+        cfg.auto_brightness,
+        cfg.accent_rgb & 0x00FF_FFFF
     );
+    write_json_str(out, &cfg.mqtt_host);
+    let _ = write!(out, ",\"mqtt_port\":{},\"mqtt_topic\":", cfg.mqtt_port);
+    write_json_str(out, &cfg.mqtt_topic);
+    let _ = out.push_str(",\"currency\":");
+    write_json_str(out, &cfg.currency);
+    let _ = out.push('}');
 }
 
 pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<bool, ()> {
@@ -381,20 +440,17 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<bool, ()>
     let mut net_changed = false;
 
     if let Some(v) = patch.ssid {
-        cfg.ssid.clear();
-        let _ = cfg.ssid.push_str(v);
+        set_str(&mut cfg.ssid, v);
         net_changed = true;
     }
     if let Some(v) = patch.wifi_pw {
         if !v.is_empty() && v != "********" {
-            cfg.wifi_pw.clear();
-            let _ = cfg.wifi_pw.push_str(v);
+            set_str(&mut cfg.wifi_pw, v);
             net_changed = true;
         }
     }
     if let Some(v) = patch.pool_host {
-        cfg.pool_host.clear();
-        let _ = cfg.pool_host.push_str(v);
+        set_str(&mut cfg.pool_host, v);
         net_changed = true;
     }
     if let Some(v) = patch.pool_port {
@@ -402,18 +458,15 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<bool, ()>
         net_changed = true;
     }
     if let Some(v) = patch.wallet {
-        cfg.wallet.clear();
-        let _ = cfg.wallet.push_str(v);
+        set_str(&mut cfg.wallet, v);
         net_changed = true;
     }
     if let Some(v) = patch.worker {
-        cfg.worker.clear();
-        let _ = cfg.worker.push_str(v);
+        set_str(&mut cfg.worker, v);
         net_changed = true;
     }
     if let Some(v) = patch.backup_pool_host {
-        cfg.backup_pool_host.clear();
-        let _ = cfg.backup_pool_host.push_str(v);
+        set_str(&mut cfg.backup_pool_host, v);
     }
     if let Some(v) = patch.backup_pool_port {
         cfg.backup_pool_port = v;
@@ -428,19 +481,22 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<bool, ()>
         cfg.led_enabled = v;
     }
     if let Some(v) = patch.mqtt_host {
-        cfg.mqtt_host.clear();
-        let _ = cfg.mqtt_host.push_str(v);
+        set_str(&mut cfg.mqtt_host, v);
     }
     if let Some(v) = patch.mqtt_port {
         cfg.mqtt_port = v;
     }
     if let Some(v) = patch.mqtt_topic {
-        cfg.mqtt_topic.clear();
-        let _ = cfg.mqtt_topic.push_str(v);
+        set_str(&mut cfg.mqtt_topic, v);
     }
     if let Some(v) = patch.currency {
-        cfg.currency.clear();
-        let _ = cfg.currency.push_str(v);
+        set_str(&mut cfg.currency, v);
+    }
+    if let Some(v) = patch.accent_rgb {
+        cfg.accent_rgb = v & 0x00FF_FFFF;
+    }
+    if let Some(v) = patch.auto_brightness {
+        cfg.auto_brightness = v;
     }
 
     Ok(net_changed)
@@ -528,7 +584,8 @@ where
             let first_line = req_str.lines().next().unwrap_or("");
             let mut parts = first_line.split_whitespace();
             let method = parts.next().unwrap_or("");
-            let path = parts.next().unwrap_or("/");
+            let raw_path = parts.next().unwrap_or("/");
+            let path = raw_path.split('?').next().unwrap_or("/");
 
             match (method, path) {
                 ("GET", "/") => {
@@ -728,7 +785,8 @@ fn parse_boundary(hdr_bytes: &[u8]) -> Option<&str> {
     for line in s.lines() {
         if line.len() > 13 && line[..13].eq_ignore_ascii_case("content-type:") {
             if let Some(idx) = line.find("boundary=") {
-                let b = line[idx + 9..].trim().trim_matches('"');
+                let raw_b = line[idx + 9..].split(';').next().unwrap_or("");
+                let b = raw_b.trim().trim_matches('"');
                 if !b.is_empty() {
                     return Some(b);
                 }

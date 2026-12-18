@@ -113,6 +113,11 @@ async fn https_get(
 
 fn extract_body(raw: &[u8]) -> Option<&str> {
     let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let hdr = core::str::from_utf8(&raw[..pos]).ok()?;
+    let status_line = hdr.lines().next()?;
+    if !status_line.contains(" 200 ") {
+        return None;
+    }
     core::str::from_utf8(&raw[pos + 4..]).ok()
 }
 
@@ -133,8 +138,8 @@ where
     G: FnMut(ChainStats),
 {
     let mut tls_rx = vec![0u8; 16384];
-    let mut tls_tx = vec![0u8; 16384];
-    let mut resp_buf = [0u8; 1024];
+    let mut tls_tx = vec![0u8; 2048];
+    let mut resp_buf = [0u8; 2048];
     let mut stats = ChainStats::default();
 
     loop {
@@ -173,7 +178,7 @@ where
         {
             if let Some(body) = extract_body(&resp_buf[..n]) {
                 if let Some(f) = parse_u32_field(body, "\"1\"") {
-                    stats.fast_fee_sat = f as u16;
+                    stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
                 }
             }
         }

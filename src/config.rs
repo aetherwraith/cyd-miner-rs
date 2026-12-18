@@ -35,6 +35,14 @@ fn default_currency() -> String<8> {
     s
 }
 
+fn default_accent_rgb() -> u32 {
+    0x0000_F2FE // Wotcha electric cyan (#00F2FE)
+}
+
+fn default_auto_brightness() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MinerConfig {
     pub ssid: String<32>,
@@ -67,6 +75,10 @@ pub struct MinerConfig {
     pub mqtt_topic: String<40>,
     #[serde(default = "default_currency")]
     pub currency: String<8>,
+    #[serde(default = "default_accent_rgb")]
+    pub accent_rgb: u32,
+    #[serde(default = "default_auto_brightness")]
+    pub auto_brightness: bool,
 }
 
 impl Default for MinerConfig {
@@ -102,6 +114,8 @@ impl Default for MinerConfig {
             mqtt_port: 1883,
             mqtt_topic: String::new(),
             currency: default_currency(),
+            accent_rgb: default_accent_rgb(),
+            auto_brightness: true,
         }
     }
 }
