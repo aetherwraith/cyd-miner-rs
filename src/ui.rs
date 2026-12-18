@@ -267,9 +267,7 @@ pub fn draw_ota_progress<D: DrawTarget<Color = Rgb565>>(
         )
         .draw(disp)?;
     }
-    Rectangle::new(Point::new(70, 96), Size::new(180, 22))
-        .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-        .draw(disp)?;
+    fill_rect(disp, 70, 96, 180, 22, CARD_BG)?;
     let mut lbl: String<24> = String::new();
     let _ = write!(lbl, "Flashing {}%", pct.min(100));
     Text::with_alignment(
@@ -281,9 +279,7 @@ pub fn draw_ota_progress<D: DrawTarget<Color = Rgb565>>(
     .draw(disp)?;
     let fill_w = ((pct.min(100) as u32) * 236) / 100;
     if fill_w > 0 {
-        Rectangle::new(Point::new(42, 128), Size::new(fill_w, 14))
-            .into_styled(PrimitiveStyle::with_fill(accent))
-            .draw(disp)?;
+        fill_rect(disp, 42, 128, fill_w, 14, accent)?;
     }
     Ok(())
 }
@@ -485,9 +481,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 .draw(disp)?;
             }
             if sub2_dirty {
-                Rectangle::new(Point::new(14, 100), Size::new(172, 16))
-                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                    .draw(disp)?;
+                fill_rect(disp, 14, 100, 172, 16, CARD_BG)?;
                 let mut sub2: String<28> = String::new();
                 let mut odds_str: String<16> = String::new();
                 format_solo_odds(snap.total_khs, snap.net_diff, &mut odds_str);
@@ -521,12 +515,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     .unwrap_or(1);
                 let max_val = snap.history_khs.iter().copied().max().unwrap_or(1).max(1);
                 if full_spark {
-                    Rectangle::new(Point::new(188, 46), Size::new(122, 60))
-                        .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                        .draw(disp)?;
-                    Rectangle::new(Point::new(190, 105), Size::new(118, 1))
-                        .into_styled(PrimitiveStyle::with_fill(CARD_BORDER))
-                        .draw(disp)?;
+                    fill_rect(disp, 188, 46, 122, 60, CARD_BG)?;
+                    fill_rect(disp, 190, 105, 118, 1, CARD_BORDER)?;
                 }
                 for (idx, &val) in snap.history_khs.iter().enumerate() {
                     let bar_h = ((val as u32 * 52) / max_val as u32).max(2) as u32;
@@ -539,15 +529,11 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     let bx = 190 + (idx as i32) * 5;
                     if !full_spark && bar_h < old_h {
                         let clear_h = old_h - bar_h;
-                        Rectangle::new(Point::new(bx, 104 - old_h as i32), Size::new(3, clear_h))
-                            .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                            .draw(disp)?;
+                        fill_rect(disp, bx, 104 - old_h as i32, 3, clear_h, CARD_BG)?;
                     }
                     let by = 104 - (bar_h as i32);
                     let col = if idx == 23 { snap.accent } else { snap.accent_dim };
-                    Rectangle::new(Point::new(bx, by), Size::new(3, bar_h))
-                        .into_styled(PrimitiveStyle::with_fill(col))
-                        .draw(disp)?;
+                    fill_rect(disp, bx, by, 3, bar_h, col)?;
                 }
             }
 
@@ -571,7 +557,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 } else {
                     let _ = write!(sh, "{}/{}", ok_s, snap.shares_rej);
                 }
-                Text::new(crate::prefix_chars(sh.as_str(), 11), Point::new(14, 165), val_style)
+                Text::new(crate::prefix_chars(sh.as_str(), 9), Point::new(14, 165), val_style)
                     .draw(disp)?;
                 let mut pd: String<18> = String::new();
                 if snap.pool_ping_ms > 0 {
@@ -594,9 +580,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || (p.best_diff - snap.best_diff).abs() >= 0.005
             });
             if best_dirty {
-                Rectangle::new(Point::new(117, 150), Size::new(88, 40))
-                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                    .draw(disp)?;
+                fill_rect(disp, 117, 150, 88, 40, CARD_BG)?;
                 let mut bd: String<14> = String::new();
                 let show_best = if snap.session_best > 0.0 {
                     snap.session_best
@@ -621,9 +605,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 p.jobs_recv != snap.jobs_recv || p.ip_str != snap.ip_str
             });
             if jobs_dirty {
-                Rectangle::new(Point::new(219, 150), Size::new(92, 40))
-                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                    .draw(disp)?;
+                fill_rect(disp, 219, 150, 92, 40, CARD_BG)?;
                 let mut jb: String<14> = String::new();
                 let _ = write!(jb, "#{}", snap.jobs_recv);
                 Text::new(jb.as_str(), Point::new(221, 165), val_style).draw(disp)?;
@@ -690,12 +672,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
 
 fn draw_header<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     // Elevated obsidian top bar + hairline divider
-    Rectangle::new(Point::new(0, 0), Size::new(320, 27))
-        .into_styled(PrimitiveStyle::with_fill(CARD_TOP))
-        .draw(disp)?;
-    Rectangle::new(Point::new(0, 27), Size::new(320, 1))
-        .into_styled(PrimitiveStyle::with_fill(CARD_BORDER))
-        .draw(disp)?;
+    fill_rect(disp, 0, 0, 320, 27, CARD_TOP)?;
+    fill_rect(disp, 0, 27, 320, 1, CARD_BORDER)?;
 
     // Electric cyan badge (uses configured accent)
     RoundedRectangle::with_equal_corners(
@@ -740,26 +718,18 @@ fn draw_card<D: DrawTarget<Color = Rgb565>>(
 fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     // Hero Hashrate Card (y: 34..120) with left accent bar
     draw_card(disp, 6, 34, 308, 86)?;
-    Rectangle::new(Point::new(7, 42), Size::new(3, 70))
-        .into_styled(PrimitiveStyle::with_fill(snap.accent))
-        .draw(disp)?;
+    fill_rect(disp, 7, 42, 3, 70, snap.accent)?;
 
     let lbl_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
     Text::new("HASHRATE", Point::new(16, 48), lbl_style).draw(disp)?;
 
     // 3 Telemetry Cards (y: 126..196) with colored top accent strips
     draw_card(disp, 6, 126, 98, 70)?;
-    Rectangle::new(Point::new(14, 127), Size::new(82, 2))
-        .into_styled(PrimitiveStyle::with_fill(EMERALD))
-        .draw(disp)?;
+    fill_rect(disp, 14, 127, 82, 2, EMERALD)?;
     draw_card(disp, 111, 126, 98, 70)?;
-    Rectangle::new(Point::new(119, 127), Size::new(82, 2))
-        .into_styled(PrimitiveStyle::with_fill(GOLD))
-        .draw(disp)?;
+    fill_rect(disp, 119, 127, 82, 2, GOLD)?;
     draw_card(disp, 216, 126, 98, 70)?;
-    Rectangle::new(Point::new(224, 127), Size::new(82, 2))
-        .into_styled(PrimitiveStyle::with_fill(BLUE))
-        .draw(disp)?;
+    fill_rect(disp, 224, 127, 82, 2, BLUE)?;
 
     Text::new("SHARES", Point::new(14, 141), lbl_style).draw(disp)?;
     Text::new("BEST DIFF", Point::new(119, 141), lbl_style).draw(disp)?;
@@ -787,9 +757,7 @@ fn draw_bench<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) ->
 }
 
 fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    Rectangle::new(Point::new(130, 72), Size::new(168, 72))
-        .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-        .draw(disp)?;
+    fill_rect(disp, 130, 72, 168, 72, CARD_BG)?;
     let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
     let mut line: String<24> = String::new();
 
@@ -855,12 +823,8 @@ pub fn draw_touch_cal_target<D: DrawTarget<Color = Rgb565>>(
     } else {
         (300, 220, "CAL 2/2: Tap Bottom-Right")
     };
-    Rectangle::new(Point::new(cx - 10, cy - 1), Size::new(21, 3))
-        .into_styled(PrimitiveStyle::with_fill(accent))
-        .draw(disp)?;
-    Rectangle::new(Point::new(cx - 1, cy - 10), Size::new(3, 21))
-        .into_styled(PrimitiveStyle::with_fill(accent))
-        .draw(disp)?;
+    fill_rect(disp, cx - 10, cy - 1, 21, 3, accent)?;
+    fill_rect(disp, cx - 1, cy - 10, 3, 21, accent)?;
     Text::with_alignment(
         msg,
         Point::new(160, 118),
@@ -942,6 +906,17 @@ pub fn draw_info_buttons<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiS
     Ok(())
 }
 
+fn draw_info_line<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    y: i32,
+    text: &str,
+    style: MonoTextStyle<'_, Rgb565>,
+) -> Result<(), D::Error> {
+    fill_rect(disp, 14, y, 292, 16, CARD_BG)?;
+    Text::new(crate::prefix_chars(text, 41), Point::new(16, y + 12), style).draw(disp)?;
+    Ok(())
+}
+
 fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
     let mut line: String<48> = String::new();
@@ -952,11 +927,10 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
         snap.ota_slot,
         snap.blocks_found
     );
-    fill_rect(disp, 14, 62, 292, 16, CARD_BG)?;
-    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 74), txt).draw(disp)?;
+    draw_info_line(disp, 62, line.as_str(), txt)?;
 
-    fill_rect(disp, 14, 80, 292, 16, CARD_BG)?;
-    if !snap.last_share_err.is_empty() && snap.hw_false_hits > 0 {
+    line.clear();
+    if snap.hw_false_hits > 0 {
         let _ = write!(
             line,
             "Temp:{:.0}C | WiFi:{}dBm | HWerr:{}",
@@ -968,25 +942,22 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
             "Temp:{:.0}C | WiFi:{}dBm | BROWNOUT!",
             snap.temp_c, snap.wifi_rssi
         );
+    } else if snap.wifi_rssi < 0 {
+        let _ = write!(
+            line,
+            "Temp:{:.0}C | WiFi:{}dBm | Ping:{}ms",
+            snap.temp_c, snap.wifi_rssi, snap.pool_ping_ms
+        );
     } else {
-        line.clear();
-        if snap.wifi_rssi < 0 {
-            let _ = write!(
-                line,
-                "Temp:{:.0}C | WiFi:{}dBm | Ping:{}ms",
-                snap.temp_c, snap.wifi_rssi, snap.pool_ping_ms
-            );
-        } else {
-            let _ = write!(
-                line,
-                "Temp:{:.0}C | Ping:{}ms | {}",
-                snap.temp_c,
-                snap.pool_ping_ms,
-                if snap.invert_colors { "Inv" } else { "Norm" }
-            );
-        }
+        let _ = write!(
+            line,
+            "Temp:{:.0}C | Ping:{}ms | {}",
+            snap.temp_c,
+            snap.pool_ping_ms,
+            if snap.invert_colors { "Inv" } else { "Norm" }
+        );
     }
-    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 92), txt).draw(disp)?;
+    draw_info_line(disp, 80, line.as_str(), txt)?;
 
     line.clear();
     let tot_sh = snap.shares_ok + snap.shares_rej + snap.shares_stale;
@@ -1014,38 +985,26 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
             if snap.night_dimming { "NIGHT" } else { "DAY" }
         );
     }
-    fill_rect(disp, 14, 98, 292, 16, CARD_BG)?;
-    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 110), txt).draw(disp)?;
+    draw_info_line(disp, 98, line.as_str(), txt)?;
 
     line.clear();
     let _ = write!(line, "Pool: {}:{}", crate::prefix_chars(&snap.pool_host, 28), snap.pool_port);
-    fill_rect(disp, 14, 116, 292, 16, CARD_BG)?;
-    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 128), txt).draw(disp)?;
+    draw_info_line(disp, 116, line.as_str(), txt)?;
 
     line.clear();
-    fill_rect(disp, 14, 134, 292, 16, CARD_BG)?;
     if !snap.last_share_err.is_empty() {
         let _ = write!(line, "Rej: {}", crate::prefix_chars(&snap.last_share_err, 36));
-        Text::new(
-            crate::prefix_chars(line.as_str(), 41),
-            Point::new(16, 146),
-            MonoTextStyle::new(&FONT_7X13_BOLD, AMBER),
-        )
-        .draw(disp)?;
+        draw_info_line(disp, 134, line.as_str(), MonoTextStyle::new(&FONT_7X13_BOLD, AMBER))?;
     } else {
         let _ = write!(line, "IP  : {}", snap.ip_str);
-        Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 146), txt).draw(disp)?;
+        draw_info_line(disp, 134, line.as_str(), txt)?;
     }
     Ok(())
 }
 
 fn draw_footer<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    Rectangle::new(Point::new(0, 204), Size::new(320, 1))
-        .into_styled(PrimitiveStyle::with_fill(CARD_BORDER))
-        .draw(disp)?;
-    Rectangle::new(Point::new(0, 205), Size::new(320, 35))
-        .into_styled(PrimitiveStyle::with_fill(CARD_TOP))
-        .draw(disp)?;
+    fill_rect(disp, 0, 204, 320, 1, CARD_BORDER)?;
+    fill_rect(disp, 0, 205, 320, 35, CARD_TOP)?;
 
     let pool_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
     Text::new(crate::prefix_chars(&snap.pool_host, 25), Point::new(8, 226), pool_style).draw(disp)?;

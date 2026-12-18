@@ -1,21 +1,25 @@
 //! Pure-`no_std` POSIX/IANA timezone DST resolver and NOAA solar night-dimming math.
 
+const TZ_UTC: &str = "UTC0";
+const TZ_CET: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
+const TZ_EET: &str = "EET-2EEST,M3.5.0/3,M10.5.0/4";
+
 const IANA_ZONES: &[(&str, &str)] = &[
-    ("UTC", "UTC0"),
-    ("UTC0", "UTC0"),
+    ("UTC", TZ_UTC),
+    ("UTC0", TZ_UTC),
     ("Europe/London", "GMT0BST,M3.5.0/1,M10.5.0"),
     ("Atlantic/Reykjavik", "GMT0"),
-    ("Europe/Paris", "CET-1CEST,M3.5.0,M10.5.0/3"),
-    ("Europe/Berlin", "CET-1CEST,M3.5.0,M10.5.0/3"),
-    ("Europe/Rome", "CET-1CEST,M3.5.0,M10.5.0/3"),
-    ("Europe/Madrid", "CET-1CEST,M3.5.0,M10.5.0/3"),
-    ("Europe/Zurich", "CET-1CEST,M3.5.0,M10.5.0/3"),
-    ("Europe/Stockholm", "CET-1CEST,M3.5.0,M10.5.0/3"),
-    ("Europe/Warsaw", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Paris", TZ_CET),
+    ("Europe/Berlin", TZ_CET),
+    ("Europe/Rome", TZ_CET),
+    ("Europe/Madrid", TZ_CET),
+    ("Europe/Zurich", TZ_CET),
+    ("Europe/Stockholm", TZ_CET),
+    ("Europe/Warsaw", TZ_CET),
     ("Europe/Lisbon", "WET0WEST,M3.5.0/1,M10.5.0"),
-    ("Europe/Athens", "EET-2EEST,M3.5.0/3,M10.5.0/4"),
-    ("Europe/Helsinki", "EET-2EEST,M3.5.0/3,M10.5.0/4"),
-    ("Europe/Kyiv", "EET-2EEST,M3.5.0/3,M10.5.0/4"),
+    ("Europe/Athens", TZ_EET),
+    ("Europe/Helsinki", TZ_EET),
+    ("Europe/Kyiv", TZ_EET),
     ("Europe/Istanbul", "TRT-3"),
     ("Europe/Moscow", "MSK-3"),
     ("America/New_York", "EST5EDT,M3.2.0,M11.1.0"),
@@ -287,12 +291,12 @@ pub fn local_offset_secs(utc_secs: u32, timezone: &str, legacy_offset_mins: i16)
     if in_dst { dst_off } else { std_off }
 }
 
-// --- Pure-no_std trig helpers (no external libm crate needed) ---
+// --- Pure-no_std f32 trig helpers (uses ESP32 hardware single-precision FPU) ---
 
-const PI: f64 = core::f64::consts::PI;
-const TAU: f64 = core::f64::consts::TAU;
+const PI: f32 = core::f32::consts::PI;
+const TAU: f32 = core::f32::consts::TAU;
 
-fn sin_cos_f64(x: f64) -> (f64, f64) {
+fn sin_cos_f32(x: f32) -> (f32, f32) {
     // Reduce to [-PI, PI]
     let mut a = x % TAU;
     if a > PI {
@@ -302,42 +306,43 @@ fn sin_cos_f64(x: f64) -> (f64, f64) {
     }
     // Further fold into [-PI/2, PI/2] for high precision
     let (sign_cos, a_fold) = if a > PI * 0.5 {
-        (-1.0, PI - a)
+        (-1.0f32, PI - a)
     } else if a < -PI * 0.5 {
-        (-1.0, -PI - a)
+        (-1.0f32, -PI - a)
     } else {
-        (1.0, a)
+        (1.0f32, a)
     };
     let x2 = a_fold * a_fold;
     let sin_v = a_fold
-        * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5040.0 + x2 / 362880.0))));
+        * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5040.0 + x2 / 362_880.0))));
     let cos_v = sign_cos
-        * (1.0 + x2 * (-0.5 + x2 * (1.0 / 24.0 + x2 * (-1.0 / 720.0 + x2 / 40320.0))));
+        * (1.0 + x2 * (-0.5 + x2 * (1.0 / 24.0 + x2 * (-1.0 / 720.0 + x2 / 40_320.0))));
     (sin_v, cos_v)
 }
 
-fn sqrt_f64(x: f64) -> f64 {
-    if x <= 0.0 {
+fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
-    let mut g = if x > 1.0 { x * 0.5 } else { 1.0 };
-    for _ in 0..16 {
+    // IEEE-754 half-exponent initial guess + 4 Newton iterations -> full 24-bit f32 precision.
+    let mut g = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+    for _ in 0..4 {
         g = 0.5 * (g + x / g);
     }
     g
 }
 
-fn acos_f64(x: f64) -> f64 {
+fn acos_f32(x: f32) -> f32 {
     let x = x.clamp(-1.0, 1.0);
-    let negate = if x < 0.0 { 1.0 } else { 0.0 };
     let ax = x.abs();
-    let r = sqrt_f64(1.0 - ax)
-        * (1.5707963050 + ax * (-0.2145988016 + ax * (0.0889789874 + ax * (-0.0501743046
-            + ax * (0.0308918810 + ax * (-0.0170881256 + ax * (0.0066700901 - 0.0012624911 * ax)))))));
-    if x < 0.0 { PI - r * negate } else { r }
+    let r = sqrt_f32(1.0 - ax)
+        * (core::f32::consts::FRAC_PI_2
+            + ax * (-0.2145988 + ax * (0.08897899 + ax * (-0.050174305
+            + ax * (0.03089188 + ax * (-0.017088126 + ax * (0.00667009 - 0.0012624911 * ax)))))));
+    if x < 0.0 { PI - r } else { r }
 }
 
-fn wrap_minutes(m: f64) -> f64 {
+fn wrap_minutes(m: f32) -> f32 {
     if !m.is_finite() {
         return 0.0;
     }
@@ -345,7 +350,7 @@ fn wrap_minutes(m: f64) -> f64 {
     if r < 0.0 { r + 1440.0 } else { r }
 }
 
-fn signed_minute_diff(a: f64, b: f64) -> f64 {
+fn signed_minute_diff(a: f32, b: f32) -> f32 {
     let mut d = wrap_minutes(a - b);
     if d >= 720.0 {
         d -= 1440.0;
@@ -354,18 +359,18 @@ fn signed_minute_diff(a: f64, b: f64) -> f64 {
 }
 
 #[cfg(test)]
-pub fn sun_night_fraction(utc_secs: u32, lat_deg: f64, lon_deg: f64, fade_mins: u8) -> f32 {
+pub fn sun_night_fraction(utc_secs: u32, lat_deg: f32, lon_deg: f32, fade_mins: u8) -> f32 {
     SolarCache::new().night_fraction(utc_secs, lat_deg, lon_deg, fade_mins)
 }
 
-/// Daily sunrise/sunset cache avoiding repeated soft-float `f64` trig calls on tick updates.
+/// Daily sunrise/sunset cache avoiding repeated trig calls on tick updates.
 pub struct SolarCache {
     day: i64,
     lat_milli: i32,
     lon_milli: i32,
     state: u8,
-    sunrise_min: f64,
-    sunset_min: f64,
+    sunrise_min: f32,
+    sunset_min: f32,
 }
 
 impl Default for SolarCache {
@@ -386,7 +391,7 @@ impl SolarCache {
         }
     }
 
-    pub fn night_fraction(&mut self, utc_secs: u32, lat_deg: f64, lon_deg: f64, fade_mins: u8) -> f32 {
+    pub fn night_fraction(&mut self, utc_secs: u32, lat_deg: f32, lon_deg: f32, fade_mins: u8) -> f32 {
         let days = (utc_secs as i64).div_euclid(86_400);
         let tod_secs = (utc_secs as i64).rem_euclid(86_400);
         let lat_m = (lat_deg * 1000.0) as i32;
@@ -398,10 +403,10 @@ impl SolarCache {
             self.lon_milli = lon_m;
             let (_, _, _, yday, _) = civil_from_days(days);
             let lat = lat_deg.clamp(-89.9, 89.9);
-            let gamma = (TAU / 365.0) * (yday as f64);
-            let (sg1, cg1) = sin_cos_f64(gamma);
-            let (sg2, cg2) = sin_cos_f64(2.0 * gamma);
-            let (sg3, cg3) = sin_cos_f64(3.0 * gamma);
+            let gamma = (TAU / 365.0) * (yday as f32);
+            let (sg1, cg1) = sin_cos_f32(gamma);
+            let (sg2, cg2) = sin_cos_f32(2.0 * gamma);
+            let (sg3, cg3) = sin_cos_f32(3.0 * gamma);
 
             let eq_time = 229.18
                 * (0.000075 + 0.001868 * cg1 - 0.032077 * sg1 - 0.014615 * cg2 - 0.040849 * sg2);
@@ -410,11 +415,11 @@ impl SolarCache {
                 + 0.00148 * sg3;
 
             let lat_rad = lat * (PI / 180.0);
-            let (slat, clat) = sin_cos_f64(lat_rad);
-            let (sdecl, cdecl) = sin_cos_f64(decl);
-            let (_, czen) = sin_cos_f64(90.833 * (PI / 180.0));
+            let (slat, clat) = sin_cos_f32(lat_rad);
+            let (sdecl, cdecl) = sin_cos_f32(decl);
+            let (_, czen) = sin_cos_f32(90.833 * (PI / 180.0));
             let denom = clat * cdecl;
-            if denom.abs() < 1e-9 {
+            if denom.abs() < 1e-6 {
                 self.state = 2;
             } else {
                 let ha_arg = czen / denom - (slat / clat) * (sdecl / cdecl);
@@ -423,7 +428,7 @@ impl SolarCache {
                 } else if ha_arg >= 1.0 {
                     self.state = 3;
                 } else {
-                    let ha_deg = acos_f64(ha_arg) * (180.0 / PI);
+                    let ha_deg = acos_f32(ha_arg) * (180.0 / PI);
                     let solar_noon = 720.0 - 4.0 * lon_deg - eq_time;
                     self.sunrise_min = wrap_minutes(solar_noon - 4.0 * ha_deg);
                     self.sunset_min = wrap_minutes(solar_noon + 4.0 * ha_deg);
@@ -436,15 +441,17 @@ impl SolarCache {
             2 => 0.0,
             3 => 1.0,
             _ => {
-                let now = (tod_secs as f64) / 60.0;
-                let half = if fade_mins > 0 { (fade_mins as f64) * 0.5 } else { 0.5 };
-                let past_sunset = signed_minute_diff(now, self.sunset_min);
-                if past_sunset.abs() <= half {
-                    return (0.5 + past_sunset / (2.0 * half)).clamp(0.0, 1.0) as f32;
-                }
-                let past_sunrise = signed_minute_diff(now, self.sunrise_min);
-                if past_sunrise.abs() <= half {
-                    return (0.5 - past_sunrise / (2.0 * half)).clamp(0.0, 1.0) as f32;
+                let now = (tod_secs as f32) / 60.0;
+                if fade_mins > 0 {
+                    let half = (fade_mins as f32) * 0.5;
+                    let past_sunset = signed_minute_diff(now, self.sunset_min);
+                    if past_sunset.abs() <= half {
+                        return (0.5 + past_sunset / (2.0 * half)).clamp(0.0, 1.0);
+                    }
+                    let past_sunrise = signed_minute_diff(now, self.sunrise_min);
+                    if past_sunrise.abs() <= half {
+                        return (0.5 - past_sunrise / (2.0 * half)).clamp(0.0, 1.0);
+                    }
                 }
                 let day_len = wrap_minutes(self.sunset_min - self.sunrise_min);
                 let since_rise = wrap_minutes(now - self.sunrise_min);

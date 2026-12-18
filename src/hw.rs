@@ -74,40 +74,65 @@ pub fn reset_reason_str() -> &'static str {
     }
 }
 
-/// Start a non-blocking ESP32 internal TSENS reading (call `finish_tsens_sample()` later).
-pub fn start_tsens_sample() {
+/// Perform a tightly-timed (~155 µs) ESP32 internal TSENS reading in degrees Celsius.
+///
+/// Restores `tsens_power_up` / `tsens_power_up_force` to their prior state so we neither
+/// leave TSENS unnecessarily powered before Wi-Fi starts nor disrupt `libphy` TSENS tracking.
+pub fn read_tsens_celsius() -> Option<f32> {
     let sens = esp_hal::peripherals::SENS::regs();
-    sens.sar_tsens_ctrl().modify(|_, w| unsafe {
-        w.tsens_clk_div().bits(2);
-        w.tsens_clk_gated().set_bit();
-        w.tsens_power_up_force().set_bit();
-        w.tsens_power_up().clear_bit();
-        w.tsens_dump_out().clear_bit()
-    });
-    sens.sar_tsens_ctrl()
-        .modify(|_, w| w.tsens_power_up().set_bit());
-}
+    let delay = Delay::new();
 
-/// Read the pending TSENS conversion in degrees Celsius and power TSENS down.
-pub fn finish_tsens_sample() -> Option<f32> {
-    let sens = esp_hal::peripherals::SENS::regs();
-    sens.sar_tsens_ctrl()
-        .modify(|_, w| w.tsens_dump_out().set_bit());
-    Delay::new().delay_micros(5);
-    let r = sens.sar_slave_addr3().read();
-    let raw = r.tsens_out().bits();
-    let out = if raw > 0 && raw < 255 {
+    let prev = critical_section::with(|_| {
+        let prev = sens.sar_tsens_ctrl().read();
+        sens.sar_tsens_ctrl().modify(|_, w| unsafe {
+            w.tsens_clk_div().bits(2);
+            w.tsens_clk_gated().set_bit();
+            w.tsens_power_up_force().set_bit();
+            w.tsens_power_up().clear_bit();
+            w.tsens_dump_out().clear_bit()
+        });
+        sens.sar_tsens_ctrl()
+            .modify(|_, w| w.tsens_power_up().set_bit());
+        prev
+    });
+
+    delay.delay_micros(150);
+
+    // If Wi-Fi PHY calibration preempted TSENS mid-sample, back off untouched without clobbering libphy.
+    let preempted = critical_section::with(|_| {
+        if sens.sar_tsens_ctrl().read().tsens_power_up_force().bit_is_clear() {
+            true
+        } else {
+            sens.sar_tsens_ctrl()
+                .modify(|_, w| w.tsens_dump_out().set_bit());
+            false
+        }
+    });
+    if preempted {
+        return None;
+    }
+
+    // Manual `tsens_dump_out` latches `tsens_out` directly within ~5 µs without asserting `tsens_rdy_out`.
+    delay.delay_micros(5);
+
+    let raw = critical_section::with(|_| {
+        if sens.sar_tsens_ctrl().read().tsens_power_up_force().bit_is_clear() {
+            return None;
+        }
+        let raw = sens.sar_slave_addr3().read().tsens_out().bits();
+        sens.sar_tsens_ctrl().modify(|_, w| unsafe {
+            w.tsens_clk_div().bits(prev.tsens_clk_div().bits());
+            w.tsens_clk_gated().bit(prev.tsens_clk_gated().bit_is_set());
+            w.tsens_dump_out().clear_bit();
+            w.tsens_power_up().bit(prev.tsens_power_up().bit_is_set());
+            w.tsens_power_up_force().bit(prev.tsens_power_up_force().bit_is_set())
+        });
+        Some(raw)
+    })?;
+
+    if raw > 0 && raw < 255 {
         Some(((raw as f32) - 32.0) / 1.8)
     } else {
         None
-    };
-    sens.sar_tsens_ctrl().modify(|_, w| {
-        w.tsens_dump_out()
-            .clear_bit()
-            .tsens_power_up()
-            .clear_bit()
-            .tsens_power_up_force()
-            .clear_bit()
-    });
-    out
+    }
 }

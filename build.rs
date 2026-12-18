@@ -39,12 +39,34 @@ fn gzip_asset(src: &str, out_name: &str) {
     println!("cargo:rerun-if-changed={src}");
     let raw = std::fs::read_to_string(src).expect("read web asset");
     let mut mini = String::with_capacity(raw.len());
+    let mut in_raw = false;
     for line in raw.lines() {
         let t = line.trim();
-        if t.is_empty() || t.starts_with("//") || (t.starts_with("<!--") && t.ends_with("-->")) {
+        if t.is_empty() || (!in_raw && (t.starts_with("<!--") && t.ends_with("-->"))) {
             continue;
         }
-        mini.push_str(t);
+        if t.contains("<script") || t.contains("<pre") || t.contains("<textarea") {
+            in_raw = true;
+        }
+        if in_raw {
+            mini.push_str(t);
+        } else {
+            let mut prev_space = false;
+            for ch in t.chars() {
+                if ch == ' ' || ch == '\t' {
+                    if !prev_space {
+                        mini.push(' ');
+                        prev_space = true;
+                    }
+                } else {
+                    mini.push(ch);
+                    prev_space = false;
+                }
+            }
+        }
+        if t.contains("</script>") || t.contains("</pre>") || t.contains("</textarea>") {
+            in_raw = false;
+        }
         mini.push('\n');
     }
     gzip_bytes(mini.as_bytes(), out_name);
@@ -59,14 +81,14 @@ fn gzip_bytes(data: &[u8], out_name: &str) {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("spawn gzip");
-    use std::io::Write;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(data)
-        .expect("write gzip stdin");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let payload = data.to_vec();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        stdin.write_all(&payload).expect("write gzip stdin");
+    });
     let out = child.wait_with_output().expect("wait gzip");
+    writer.join().expect("join gzip writer");
     assert!(out.status.success(), "gzip failed for {out_name}");
     std::fs::write(dst, out.stdout).expect("write gzipped asset");
 }

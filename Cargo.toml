@@ -1,4 +1,5 @@
 [package]
+autobins     = false
 edition      = "2024"
 name         = "cyd-miner-rs"
 rust-version = "1.100"
@@ -9,17 +10,16 @@ name = "cyd-miner-rs"
 path = "./src/bin/main.rs"
 
 [dependencies]
-esp-hal = { version = "1.3.0", features = ["esp32", "log-04", "unstable"] }
+esp-hal = { version = "1.3.0", features = ["esp32", "unstable"] }
 
 esp-rtos = { version = "0.5.0", features = [
   "embassy",
   "esp-alloc",
   "esp-radio",
   "esp32",
-  "log-04",
 ] }
 
-esp-bootloader-esp-idf = { version = "0.7.0", features = ["embedded-storage", "esp32", "log-04", "unstable-hal"] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["embedded-storage", "esp32", "unstable-hal"] }
 log                    = { version = "0.4.27", features = ["release_max_level_info"] }
 
 embassy-net = { version = "0.9.1", features = [
@@ -30,7 +30,6 @@ embassy-net = { version = "0.9.1", features = [
   "tcp",
   "udp",
 ] }
-embedded-io = "0.7.1"
 embedded-io-async = "0.7.0"
 esp-alloc = { version = "0.12.0", features = ["esp32", "internal-heap-stats"] }
 esp-backtrace = { version = "0.21.0", features = [
@@ -38,7 +37,7 @@ esp-backtrace = { version = "0.21.0", features = [
   "panic-handler",
   "println",
 ] }
-esp-println = { version = "0.19.0", features = ["esp32", "log-04"] }
+esp-println = { version = "0.19.0", features = ["esp32"] }
 # for more networking protocol support see https://crates.io/crates/edge-net
 embassy-executor = "0.10.0"
 embassy-futures  = "0.1.2"
@@ -59,8 +58,6 @@ embedded-graphics = "0.8.1"
 mipidsi          = "0.9.0"
 embedded-storage = "0.3.1"
 heapless         = "0.8.0"
-serde            = { version = "1.0", default-features = false, features = ["derive"] }
-serde-json-core  = "0.6.0"
 embedded-tls     = { version = "0.19.0", default-features = false }
 rand_core        = { version = "0.6.4", default-features = false }
 

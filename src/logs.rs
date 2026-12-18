@@ -23,30 +23,103 @@ impl ByteRing {
         }
     }
 
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            if self.len < RING_CAP {
-                let idx = (self.head + self.len) % RING_CAP;
-                self.buf[idx] = b;
-                self.len += 1;
-            } else {
-                self.buf[self.head] = b;
-                self.head = (self.head + 1) % RING_CAP;
-            }
+    fn push_bytes(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= RING_CAP {
+            bytes = &bytes[bytes.len() - RING_CAP..];
+            self.buf.copy_from_slice(bytes);
+            self.head = 0;
+            self.len = RING_CAP;
+            return;
+        }
+        let n = bytes.len();
+        let tail = (self.head + self.len) % RING_CAP;
+        let first = n.min(RING_CAP - tail);
+        self.buf[tail..tail + first].copy_from_slice(&bytes[..first]);
+        if first < n {
+            self.buf[..n - first].copy_from_slice(&bytes[first..]);
+        }
+        let new_len = self.len + n;
+        if new_len > RING_CAP {
+            self.head = (self.head + new_len - RING_CAP) % RING_CAP;
+            self.len = RING_CAP;
+        } else {
+            self.len = new_len;
         }
     }
 
-    fn copy_raw_to(&self, dst: &mut [u8; RING_CAP]) -> (usize, usize) {
+    fn append_utf8_to(&self, out: &mut dyn Write) {
         if self.len == 0 {
-            return (0, 0);
+            return;
         }
         let first_len = self.len.min(RING_CAP - self.head);
-        dst[..first_len].copy_from_slice(&self.buf[self.head..self.head + first_len]);
-        let rem = self.len - first_len;
-        if rem > 0 {
-            dst[first_len..first_len + rem].copy_from_slice(&self.buf[..rem]);
+        let s1 = &self.buf[self.head..self.head + first_len];
+        let s2 = &self.buf[..self.len - first_len];
+
+        // When wrapped full, drop any partial leading line before the first `\n`.
+        let skip = if self.len == RING_CAP {
+            s1.iter()
+                .position(|&b| b == b'\n')
+                .map(|nl| nl + 1)
+                .or_else(|| s2.iter().position(|&b| b == b'\n').map(|nl| s1.len() + nl + 1))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let (p1, p2) = if skip <= s1.len() {
+            (&s1[skip..], s2)
+        } else {
+            (&[][..], &s2[skip - s1.len()..])
+        };
+
+        let mut push_valid = |slice: &[u8]| {
+            for chunk in slice.utf8_chunks() {
+                if out.write_str(chunk.valid()).is_err() {
+                    return false;
+                }
+                if !chunk.invalid().is_empty() && out.write_char('\u{FFFD}').is_err() {
+                    return false;
+                }
+            }
+            true
+        };
+
+        if p2.is_empty() {
+            let _ = push_valid(p1);
+            return;
         }
-        (first_len + rem, self.len)
+
+        // Preserve any multi-byte UTF-8 sequence split across the ring wrap boundary.
+        let mut split = 0usize;
+        for chunk in p1.utf8_chunks() {
+            let ok = chunk.valid().len();
+            if split + ok == p1.len() {
+                split = p1.len();
+                break;
+            }
+            if split + ok + chunk.invalid().len() == p1.len() && chunk.invalid().len() < 4 {
+                split += ok;
+                break;
+            }
+            split += ok + chunk.invalid().len();
+        }
+        if !push_valid(&p1[..split]) {
+            return;
+        }
+        let tail1 = &p1[split..];
+        if tail1.is_empty() {
+            let _ = push_valid(p2);
+            return;
+        }
+        let take2 = p2.len().min(4 - tail1.len());
+        let mut seam = [0u8; 7];
+        seam[..tail1.len()].copy_from_slice(tail1);
+        seam[tail1.len()..tail1.len() + take2].copy_from_slice(&p2[..take2]);
+        if push_valid(&seam[..tail1.len() + take2]) {
+            let _ = push_valid(&p2[take2..]);
+        }
     }
 }
 
@@ -94,25 +167,6 @@ pub fn init_logger(level: LevelFilter) {
 }
 
 /// Copy complete buffered log lines into `out`.
-pub fn read_logs<const N: usize>(out: &mut String<N>) {
-    let mut raw = [0u8; RING_CAP];
-    let (total, len_was) =
-        critical_section::with(|cs| LOG_RING.borrow(cs).borrow().copy_raw_to(&mut raw));
-    let start = if len_was == RING_CAP {
-        raw[..total]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(0, |nl| nl + 1)
-    } else {
-        0
-    };
-    out.clear();
-    for chunk in raw[start..total].utf8_chunks() {
-        if out.push_str(chunk.valid()).is_err() {
-            break;
-        }
-        if !chunk.invalid().is_empty() && out.push('\u{FFFD}').is_err() {
-            break;
-        }
-    }
+pub fn read_logs(out: &mut dyn Write) {
+    critical_section::with(|cs| LOG_RING.borrow(cs).borrow().append_utf8_to(out));
 }

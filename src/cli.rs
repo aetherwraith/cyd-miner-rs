@@ -23,6 +23,31 @@ pub struct CliEffects {
     pub reboot: bool,
 }
 
+#[inline(never)]
+fn say(s: &str) {
+    esp_println::println!("{}", s);
+}
+
+#[inline(never)]
+fn say_fmt(args: core::fmt::Arguments<'_>) {
+    esp_println::println!("{}", args);
+}
+
+const HELP_TEXT: &str = concat!(
+    "Commands (quote args containing spaces):\n",
+    "  status | save | calibrate | reboot\n",
+    "  set wifi <ssid> <password>\n",
+    "  set pool <host> <port> <wallet> [worker]\n",
+    "  set backup <host> <port> [user] [pw] [sdiff]\n",
+    "  set hostname <name> | set currency <gbp|usd|eur> | set coin <auto|btc|bch>\n",
+    "  set brightness <1-100> | set auto <on|off> | set accent <rrggbb>\n",
+    "  set flip <on|off> | set invert <on|off> | set timeout <mins>\n",
+    "  set tz <IANA|POSIX|hours> | set city <name>\n",
+    "  set night <on|off> [br] [fade_m] | set led <off|status|steady> [br]\n",
+    "  set templimit <0-95> | set tempoffset <-30..30>\n",
+    "  set mqtt <host> <port> [topic] | set auth <pass|on|off>"
+);
+
 pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> CliEffects {
     let mut fx = CliEffects::default();
     let Some((cmd, mut rest)) = crate::next_cli_arg(line) else {
@@ -34,28 +59,17 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
         Some(tok)
     };
     match cmd {
-        "help" | "?" => {
-            esp_println::println!("Commands (quote args containing spaces):");
-            esp_println::println!("  status | save | calibrate | reboot");
-            esp_println::println!("  set wifi <ssid> <password>");
-            esp_println::println!("  set pool <host> <port> <wallet> [worker]");
-            esp_println::println!("  set backup <host> <port> [wallet] [pw] [sdiff]");
-            esp_println::println!("  set hostname <name> | set currency <gbp|usd|eur> | set coin <auto|btc|bch>");
-            esp_println::println!("  set brightness <1-100> | set auto <on|off> | set accent <rrggbb>");
-            esp_println::println!("  set flip <on|off> | set invert <on|off> | set timeout <mins>");
-            esp_println::println!("  set tz <IANA|POSIX|hours> | set city <name>");
-            esp_println::println!("  set night <on|off> [br] [fade_m] | set led <off|status|steady> [br]");
-            esp_println::println!("  set templimit <0-95> | set tempoffset <-30..30>");
-            esp_println::println!("  set mqtt <host> <port> [topic] | set auth <pass|off>");
-        }
+        "help" | "?" => say(HELP_TEXT),
         "status" => {
-            esp_println::println!(
-                "SSID='{}' pw_set={} Pool={}:{} Worker={}.{} WiFi={} Stratum={} Shares={}/{} Best={:.3} Auth={} Reset={}",
+            let dot = if cfg.worker.is_empty() { "" } else { "." };
+            say_fmt(format_args!(
+                "SSID='{}' pw_set={} Pool={}:{} Worker={}{}{} WiFi={} Stratum={} Shares={}/{} Best={:.3} Auth={} Reset={}",
                 cfg.ssid,
                 !cfg.wifi_pw.is_empty(),
                 cfg.pool_host,
                 cfg.pool_port,
                 cfg.wallet,
+                dot,
                 cfg.worker,
                 st.wifi_connected,
                 st.pool_connected,
@@ -64,159 +78,216 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 st.best_diff,
                 cfg.active_auth_pass().is_some(),
                 st.reset_reason
-            );
+            ));
         }
         "set" => match next_arg() {
             Some("wifi") => {
                 if let (Some(ssid), Some(pw)) = (next_arg(), next_arg()) {
-                    cfg.ssid = crate::hstr(ssid);
-                    cfg.wifi_pw = crate::hstr(pw);
-                    fx.config_dirty = true;
-                    fx.wifi_reconnect = true;
-                    esp_println::println!("OK: WiFi updated (saving & reconnecting)");
+                    if ssid.len() > cfg.ssid.capacity() || pw.len() > cfg.wifi_pw.capacity() {
+                        say("ERR: ssid/password exceeds max length (32/64)");
+                    } else {
+                        cfg.ssid = crate::hstr(ssid);
+                        cfg.wifi_pw = crate::hstr(pw);
+                        fx.config_dirty = true;
+                        fx.wifi_reconnect = true;
+                        say("OK: WiFi updated (saving & reconnecting)");
+                    }
                 } else {
-                    esp_println::println!("ERR: usage: set wifi <ssid> <password>");
+                    say("ERR: usage: set wifi <ssid> <password>");
                 }
             }
             Some("pool") => {
                 if let (Some(host), Some(port_s), Some(wallet)) =
                     (next_arg(), next_arg(), next_arg())
                 {
-                    if let Some(port) = port_s.parse::<u16>().ok().filter(|&p| p > 0) {
+                    let worker_opt = next_arg();
+                    if host.len() > cfg.pool_host.capacity()
+                        || wallet.len() > cfg.wallet.capacity()
+                        || worker_opt.is_some_and(|w| w.len() > cfg.worker.capacity())
+                    {
+                        say("ERR: pool argument exceeds maximum length");
+                    } else if let Some(port) = port_s.parse::<u16>().ok().filter(|&p| p > 0) {
                         cfg.pool_host = crate::hstr(host);
                         cfg.pool_port = port;
                         cfg.wallet = crate::hstr(wallet);
-                        if let Some(worker) = next_arg() {
+                        if let Some(worker) = worker_opt {
                             cfg.worker = crate::hstr(worker);
                         }
                         fx.config_dirty = true;
                         fx.pool_reconnect = true;
-                        esp_println::println!("OK: Pool updated (saving & reconnecting)");
+                        say("OK: Pool updated (saving & reconnecting)");
                     } else {
-                        esp_println::println!("ERR: invalid port");
+                        say("ERR: invalid port");
                     }
                 } else {
-                    esp_println::println!("ERR: usage: set pool <host> <port> <wallet> [worker]");
+                    say("ERR: usage: set pool <host> <port> <wallet> [worker]");
                 }
             }
             Some("backup") => {
                 if let (Some(host), Some(port_s)) = (next_arg(), next_arg()) {
-                    if let Some(port) = port_s.parse::<u16>().ok().filter(|&p| p > 0) {
+                    let user_opt = next_arg();
+                    let pw_opt = next_arg();
+                    let sd_opt = next_arg();
+                    let bad_user = user_opt.is_some_and(|u| {
+                        u.rsplit_once('.')
+                            .map_or(u.len() > cfg.backup_wallet.capacity(), |(w, _)| {
+                                w.len() > cfg.backup_wallet.capacity()
+                            })
+                    });
+                    let parsed_sd = match sd_opt {
+                        None => Ok(None),
+                        Some(s) => s.parse::<u32>().map(Some).map_err(|_| ()),
+                    };
+                    if host.len() > cfg.backup_pool_host.capacity()
+                        || bad_user
+                        || pw_opt.is_some_and(|p| p.len() > cfg.backup_pool_pw.capacity())
+                    {
+                        say("ERR: backup pool argument exceeds maximum length");
+                    } else if parsed_sd.is_err() {
+                        say("ERR: invalid backup suggest_diff");
+                    } else if let Some(port) = port_s.parse::<u16>().ok().filter(|&p| p > 0) {
                         cfg.backup_pool_host = crate::hstr(host);
                         cfg.backup_pool_port = port;
-                        if let Some(w) = next_arg() {
-                            cfg.backup_wallet = crate::hstr(w);
+                        if let Some(u) = user_opt {
+                            crate::config::split_user_worker(
+                                &mut cfg.backup_wallet,
+                                &mut cfg.backup_worker,
+                                u,
+                            );
                         }
-                        if let Some(pw) = next_arg() {
+                        if let Some(pw) = pw_opt {
                             cfg.backup_pool_pw = crate::hstr(pw);
                         }
-                        if let Some(sd) = next_arg().and_then(|s| s.parse::<u32>().ok()) {
+                        if let Ok(Some(sd)) = parsed_sd {
                             cfg.backup_suggest_diff = sd;
                         }
                         fx.config_dirty = true;
-                        esp_println::println!("OK: Backup pool {}:{}", cfg.backup_pool_host, port);
+                        fx.pool_reconnect = true;
+                        say_fmt(format_args!("OK: Backup pool {}:{}", cfg.backup_pool_host, port));
                     } else {
-                        esp_println::println!("ERR: invalid port");
+                        say("ERR: invalid port");
                     }
                 } else {
-                    esp_println::println!("ERR: usage: set backup <host> <port> [user] [pw] [sdiff]");
+                    say("ERR: usage: set backup <host> <port> [user] [pw] [sdiff]");
                 }
             }
             Some("brightness") => {
-                if let Some(clamped) = next_arg().and_then(|s| s.parse::<u8>().ok()).map(|p| p.clamp(1, 100)) {
+                if let Some(clamped) = next_arg()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .map(|p| p.clamp(1, 100))
+                {
                     cfg.brightness = clamped;
                     cfg.auto_brightness = false;
                     fx.brightness_pct = Some(clamped);
                     fx.config_dirty = true;
-                    esp_println::println!("OK: Brightness set to {}% (auto=off)", clamped);
+                    say_fmt(format_args!("OK: Brightness set to {}% (auto=off)", clamped));
                 } else {
-                    esp_println::println!("ERR: usage: set brightness <1-100>");
+                    say("ERR: usage: set brightness <1-100>");
                 }
             }
             Some("tz") => {
                 if let Some(v) = next_arg() {
-                    if let Ok(hrs) = v.parse::<i16>() {
-                        cfg.tz_offset_mins = hrs.clamp(-12, 14) * 60;
-                        cfg.timezone = crate::hstr("UTC0");
+                    if v.len() <= cfg.timezone.capacity() {
+                        cfg.set_tz(v, true);
                         fx.config_dirty = true;
-                        esp_println::println!("OK: Timezone UTC{:+}", hrs.clamp(-12, 14));
-                    } else if v.len() <= cfg.timezone.capacity() {
-                        cfg.timezone = crate::hstr(v);
-                        if v.eq_ignore_ascii_case("UTC") || v.eq_ignore_ascii_case("UTC0") {
-                            cfg.tz_offset_mins = 0;
-                        }
-                        fx.config_dirty = true;
-                        esp_println::println!("OK: timezone={}", cfg.timezone);
+                        say_fmt(format_args!(
+                            "OK: timezone={} offset={}m",
+                            cfg.timezone, cfg.tz_offset_mins
+                        ));
                     } else {
-                        esp_println::println!("ERR: timezone too long");
+                        say("ERR: timezone too long");
                     }
                 } else {
-                    esp_println::println!("ERR: usage: set tz <IANA|POSIX|hours>");
+                    say("ERR: usage: set tz <IANA|POSIX|hours>");
                 }
             }
             Some("timeout") => {
                 if let Some(mins) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
                     cfg.screen_timeout_mins = mins;
                     fx.config_dirty = true;
-                    esp_println::println!("OK: Screen timeout {} min(s)", mins);
+                    say_fmt(format_args!("OK: Screen timeout {} min(s)", mins));
                 } else {
-                    esp_println::println!("ERR: usage: set timeout <mins>");
+                    say("ERR: usage: set timeout <mins>");
                 }
             }
             Some("led") => {
                 if let Some(v) = next_arg() {
-                    if !cfg.set_led_mode(v) {
-                        let on = parse_bool_flag(v).unwrap_or(false);
-                        cfg.led_enabled = on;
-                        cfg.led_mode = crate::hstr(if on { "status" } else { "off" });
+                    let br_arg = next_arg();
+                    let br_parsed = match br_arg {
+                        None => Ok(None),
+                        Some(s) => s.parse::<u8>().map(Some).map_err(|_| ()),
+                    };
+                    let ok = if br_parsed.is_err() {
+                        false
+                    } else if cfg.set_led_mode(v) {
+                        true
+                    } else if let Some(on) = parse_bool_flag(v) {
+                        cfg.set_led_mode(if on { "status" } else { "off" });
+                        true
+                    } else {
+                        false
+                    };
+                    if ok {
+                        if let Ok(Some(br)) = br_parsed {
+                            cfg.led_brightness = br.clamp(1, 100);
+                        }
+                        fx.config_dirty = true;
+                        say_fmt(format_args!(
+                            "OK: LED mode={} br={}%",
+                            cfg.led_mode, cfg.led_brightness
+                        ));
+                    } else {
+                        say("ERR: usage: set led <off|status|steady> [brightness]");
                     }
-                    if let Some(br) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
-                        cfg.led_brightness = br.clamp(1, 100);
-                    }
-                    fx.config_dirty = true;
-                    esp_println::println!("OK: LED mode={} br={}%", cfg.led_mode, cfg.led_brightness);
                 } else {
-                    esp_println::println!("ERR: usage: set led <off|status|steady> [brightness]");
+                    say("ERR: usage: set led <off|status|steady> [brightness]");
                 }
             }
             Some("hostname") => {
                 if let Some(h) = next_arg() {
                     cfg.hostname = MinerConfig::sanitize_hostname(h);
                     fx.config_dirty = true;
-                    esp_println::println!("OK: hostname={}", cfg.resolved_hostname());
+                    say_fmt(format_args!("OK: hostname={}", cfg.resolved_hostname()));
                 } else {
-                    esp_println::println!("ERR: usage: set hostname <name>");
+                    say("ERR: usage: set hostname <name>");
                 }
             }
             Some("templimit") => {
                 if let Some(tl) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
-                    cfg.temp_limit = tl.min(95);
+                    cfg.set_temp_limit(tl);
                     fx.config_dirty = true;
-                    esp_println::println!("OK: temp_limit={}C", cfg.temp_limit);
+                    say_fmt(format_args!("OK: temp_limit={}C", cfg.temp_limit));
                 } else {
-                    esp_println::println!("ERR: usage: set templimit <0-95>");
+                    say("ERR: usage: set templimit <0-95>");
                 }
             }
             Some("tempoffset") => {
                 if let Some(off) = next_arg().and_then(|s| s.parse::<i8>().ok()) {
-                    cfg.temp_offset = off.clamp(-30, 30);
+                    cfg.set_temp_offset(off);
                     fx.config_dirty = true;
-                    esp_println::println!("OK: temp_offset={}C", cfg.temp_offset);
+                    say_fmt(format_args!("OK: temp_offset={}C", cfg.temp_offset));
                 } else {
-                    esp_println::println!("ERR: usage: set tempoffset <-30..30>");
+                    say("ERR: usage: set tempoffset <-30..30>");
                 }
             }
             Some("mqtt") => {
-                if let (Some(host), Some(port)) = (next_arg(), next_arg().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0)) {
-                    cfg.mqtt_host = crate::hstr(host);
-                    cfg.mqtt_port = port;
-                    if let Some(t) = next_arg() {
-                        cfg.mqtt_topic = MinerConfig::sanitize_mqtt_topic(t);
+                if let (Some(host), Some(port)) = (
+                    next_arg(),
+                    next_arg().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0),
+                ) {
+                    if host.len() > cfg.mqtt_host.capacity() {
+                        say("ERR: mqtt_host exceeds max length (64)");
+                    } else {
+                        cfg.mqtt_host = crate::hstr(host);
+                        cfg.mqtt_port = port;
+                        if let Some(t) = next_arg() {
+                            cfg.mqtt_topic = MinerConfig::sanitize_mqtt_topic(t);
+                        }
+                        fx.config_dirty = true;
+                        say_fmt(format_args!("OK: MQTT {}:{}", cfg.mqtt_host, port));
                     }
-                    fx.config_dirty = true;
-                    esp_println::println!("OK: MQTT {}:{}", cfg.mqtt_host, port);
                 } else {
-                    esp_println::println!("ERR: usage: set mqtt <host> <port> [topic]");
+                    say("ERR: usage: set mqtt <host> <port> [topic]");
                 }
             }
             Some("currency") => {
@@ -227,32 +298,21 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                             fx.clear_price = true;
                         }
                         fx.config_dirty = true;
-                        esp_println::println!("OK: Currency {}", cfg.currency);
+                        say_fmt(format_args!("OK: Currency {}", cfg.currency));
                     } else {
-                        esp_println::println!("ERR: currency must be gbp, usd, or eur");
+                        say("ERR: currency must be gbp, usd, or eur");
                     }
                 } else {
-                    esp_println::println!("ERR: usage: set currency <gbp|usd|eur>");
+                    say("ERR: usage: set currency <gbp|usd|eur>");
                 }
             }
             Some("accent") => {
-                if let Some(rgb) = next_arg()
-                    .and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok())
-                {
-                    cfg.accent_rgb = rgb & 0x00FF_FFFF;
+                if let Some(rgb) = next_arg().and_then(crate::parse_hex_rgb) {
+                    cfg.accent_rgb = rgb;
                     fx.config_dirty = true;
-                    esp_println::println!("OK: Accent #{:06x}", cfg.accent_rgb);
+                    say_fmt(format_args!("OK: Accent #{:06x}", cfg.accent_rgb));
                 } else {
-                    esp_println::println!("ERR: usage: set accent <rrggbb>");
-                }
-            }
-            Some("auto") => {
-                if let Some(on) = next_arg().and_then(parse_bool_flag) {
-                    cfg.auto_brightness = on;
-                    fx.config_dirty = true;
-                    esp_println::println!("OK: Auto backlight {}", if on { "ON" } else { "OFF" });
-                } else {
-                    esp_println::println!("ERR: usage: set auto <on|off>");
+                    say("ERR: usage: set accent <#rrggbb>");
                 }
             }
             Some("coin") => {
@@ -260,103 +320,116 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     if cfg.set_coin(v) {
                         fx.clear_price = true;
                         fx.config_dirty = true;
-                        esp_println::println!("OK: coin={}", cfg.coin);
+                        say_fmt(format_args!("OK: coin={}", cfg.coin));
                     } else {
-                        esp_println::println!("ERR: coin must be auto, btc, or bch");
+                        say("ERR: coin must be auto, btc, or bch");
                     }
                 } else {
-                    esp_println::println!("ERR: usage: set coin <auto|btc|bch>");
+                    say("ERR: usage: set coin <auto|btc|bch>");
                 }
             }
-            Some("flip") => {
+            Some(flag @ ("auto" | "flip" | "invert")) => {
                 if let Some(on) = next_arg().and_then(parse_bool_flag) {
-                    cfg.flip_display = on;
+                    match flag {
+                        "auto" => cfg.auto_brightness = on,
+                        "flip" => cfg.flip_display = on,
+                        _ => cfg.invert_colors = on,
+                    }
                     fx.config_dirty = true;
-                    esp_println::println!("OK: flip_display={}", on);
+                    say_fmt(format_args!("OK: {}={}", flag, on));
                 } else {
-                    esp_println::println!("ERR: usage: set flip <on|off>");
-                }
-            }
-            Some("invert") => {
-                if let Some(on) = next_arg().and_then(parse_bool_flag) {
-                    cfg.invert_colors = on;
-                    fx.config_dirty = true;
-                    esp_println::println!("OK: invert_colors={}", on);
-                } else {
-                    esp_println::println!("ERR: usage: set invert <on|off>");
+                    say_fmt(format_args!("ERR: usage: set {} <on|off>", flag));
                 }
             }
             Some("night") => {
                 if let Some(on) = next_arg().and_then(parse_bool_flag) {
-                    cfg.night_dim = on;
-                    if let Some(br) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
-                        cfg.night_brightness = br.min(100);
+                    let br = match next_arg() {
+                        None => Ok(None),
+                        Some(s) => s.parse::<u8>().map(Some).map_err(|_| ()),
+                    };
+                    let fm = match next_arg() {
+                        None => Ok(None),
+                        Some(s) => s.parse::<u8>().map(Some).map_err(|_| ()),
+                    };
+                    if let (Ok(br), Ok(fm)) = (br, fm) {
+                        cfg.set_night(on, br, fm);
+                        fx.config_dirty = true;
+                        say_fmt(format_args!(
+                            "OK: night_dim={} br={}% fade={}m",
+                            cfg.night_dim, cfg.night_brightness, cfg.night_fade_mins
+                        ));
+                    } else {
+                        say("ERR: usage: set night <on|off> [brightness] [fade_mins]");
                     }
-                    if let Some(fm) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
-                        cfg.night_fade_mins = fm.min(120);
-                    }
-                    fx.config_dirty = true;
-                    esp_println::println!(
-                        "OK: night_dim={} br={}% fade={}m",
-                        cfg.night_dim, cfg.night_brightness, cfg.night_fade_mins
-                    );
                 } else {
-                    esp_println::println!("ERR: usage: set night <on|off> [brightness] [fade_mins]");
+                    say("ERR: usage: set night <on|off> [brightness] [fade_mins]");
                 }
             }
             Some("city") => {
-                let q = rest.trim().trim_matches('"');
+                let q = rest.trim_ascii().trim_matches('"');
                 if !q.is_empty() {
                     if cfg.set_city(q, true) {
                         fx.config_dirty = true;
-                        esp_println::println!(
+                        say_fmt(format_args!(
                             "OK: city ({:.4}, {:.4}, {})",
                             cfg.latitude, cfg.longitude, cfg.timezone
-                        );
+                        ));
                     } else {
-                        esp_println::println!("ERR: unknown city");
+                        say("ERR: unknown city");
                     }
                 } else {
-                    esp_println::println!("ERR: usage: set city <name>");
+                    say("ERR: usage: set city <name>");
                 }
             }
             Some("auth") => {
                 if let Some(v) = next_arg() {
-                    if parse_bool_flag(v) == Some(false) {
-                        cfg.auth_enabled = false;
-                        cfg.auth_pass.clear();
-                        fx.config_dirty = true;
-                        esp_println::println!("OK: Optional web/OTA auth disabled");
-                    } else {
-                        let pw = v.trim();
-                        if pw.is_empty() {
-                            esp_println::println!("ERR: auth password cannot be blank");
-                        } else {
-                            cfg.auth_enabled = true;
-                            cfg.auth_pass = crate::hstr(pw);
+                    match parse_bool_flag(v) {
+                        Some(false) => {
+                            cfg.auth_enabled = false;
+                            cfg.auth_pass.clear();
                             fx.config_dirty = true;
-                            esp_println::println!("OK: Optional web/OTA auth enabled");
+                            say("OK: Optional web/OTA auth disabled");
+                        }
+                        Some(true) => {
+                            if cfg.auth_pass.trim_ascii().is_empty() {
+                                say("ERR: set a password first: set auth <password>");
+                            } else {
+                                cfg.auth_enabled = true;
+                                fx.config_dirty = true;
+                                say("OK: Optional web/OTA auth enabled");
+                            }
+                        }
+                        None => {
+                            let pw = v.trim_ascii();
+                            if pw.is_empty() || pw.len() > cfg.auth_pass.capacity() {
+                                say("ERR: auth password must be 1..=32 chars");
+                            } else {
+                                cfg.auth_enabled = true;
+                                cfg.auth_pass = crate::hstr(pw);
+                                fx.config_dirty = true;
+                                say("OK: Optional web/OTA auth enabled");
+                            }
                         }
                     }
                 } else {
-                    esp_println::println!("ERR: usage: set auth <password|off>");
+                    say("ERR: usage: set auth <password|on|off>");
                 }
             }
-            _ => esp_println::println!("ERR: unknown set target (try 'help')"),
+            _ => say("ERR: unknown set target (try 'help')"),
         },
         "calibrate" => {
             fx.touch_cal = true;
-            esp_println::println!("OK: tap touch targets on CYD screen");
+            say("OK: tap touch targets on CYD screen");
         }
         "save" => {
             fx.config_dirty = true;
-            esp_println::println!("OK: queued flash save");
+            say("OK: queued flash save");
         }
         "reboot" => {
-            esp_println::println!("Rebooting...");
+            say("Rebooting...");
             fx.reboot = true;
         }
-        _ => esp_println::println!("ERR: unknown command '{}' (try 'help')", cmd),
+        _ => say_fmt(format_args!("ERR: unknown command '{}' (try 'help')", cmd)),
     }
     fx
 }

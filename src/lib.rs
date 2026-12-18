@@ -1,13 +1,17 @@
 #![no_std]
 #![feature(asm_experimental_arch)]
 
+extern crate alloc;
+
 pub mod chain;
 pub mod cli;
 pub mod config;
 pub mod dns;
+pub mod https;
 pub mod hw;
 pub mod logs;
 pub mod mdns;
+pub mod migrate;
 pub mod mqtt;
 pub mod net_util;
 pub mod ota;
@@ -56,27 +60,26 @@ pub fn prefix_chars(s: &str, max_chars: usize) -> &str {
 }
 
 /// Write a JSON-escaped string (without surrounding quotes) into any `core::fmt::Write`.
-pub fn write_json_escaped(out: &mut impl core::fmt::Write, s: &str) {
+pub fn write_json_escaped(out: &mut dyn core::fmt::Write, s: &str) -> core::fmt::Result {
     for c in s.chars() {
-        let res = match c {
-            '"' => out.write_str("\\\""),
-            '\\' => out.write_str("\\\\"),
-            c if (c as u32) < 0x20 => Ok(()),
-            c => out.write_char(c),
-        };
-        if res.is_err() {
-            break;
+        match c {
+            '"' => out.write_str("\\\"")?,
+            '\\' => out.write_str("\\\\")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
+            c if (c as u32) < 0x20 => out.write_fmt(format_args!("\\u{:04x}", c as u32))?,
+            c => out.write_char(c)?,
         }
     }
+    Ok(())
 }
 
 /// Write a quoted JSON-escaped string into any `core::fmt::Write`.
-pub fn write_json_str(out: &mut impl core::fmt::Write, s: &str) {
-    if out.write_char('"').is_err() {
-        return;
-    }
-    write_json_escaped(out, s);
-    let _ = out.write_char('"');
+pub fn write_json_str(out: &mut dyn core::fmt::Write, s: &str) -> core::fmt::Result {
+    out.write_char('"')?;
+    write_json_escaped(out, s)?;
+    out.write_char('"')
 }
 
 /// Parse a literal IPv4/IPv6 address or resolve a hostname via DNS A query.

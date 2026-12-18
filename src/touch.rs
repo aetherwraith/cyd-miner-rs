@@ -61,12 +61,17 @@ impl<'d> TouchXpt2046<'d> {
     fn sample_once(&mut self) -> Option<(u16, u16)> {
         self.cs.set_low();
         let z1 = self.read_channel(0xB1);
+        if z1 < 100 {
+            let _ = self.read_channel(0x80);
+            self.cs.set_high();
+            return None;
+        }
         let x_raw = self.read_channel(0xD1);
         let y_raw = self.read_channel(0x91);
         let _ = self.read_channel(0x80);
         self.cs.set_high();
 
-        if z1 < 100 || x_raw == 0 || x_raw >= 4095 || y_raw == 0 || y_raw >= 4095 {
+        if x_raw == 0 || x_raw >= 4095 || y_raw == 0 || y_raw >= 4095 {
             return None;
         }
         Some((x_raw, y_raw))
@@ -87,8 +92,18 @@ impl<'d> TouchXpt2046<'d> {
 
     pub fn poll(&mut self, cal: [u16; 4], flip: bool) -> Option<(i32, i32)> {
         let (x_raw, y_raw) = self.poll_raw()?;
-        let x_span = (cal[1] as i32 - cal[0] as i32).max(100);
-        let y_span = (cal[3] as i32 - cal[2] as i32).max(100);
+        let x_span = cal[1] as i32 - cal[0] as i32;
+        let y_span = cal[3] as i32 - cal[2] as i32;
+        let x_span = if x_span.abs() < 100 {
+            if x_span < 0 { -100 } else { 100 }
+        } else {
+            x_span
+        };
+        let y_span = if y_span.abs() < 100 {
+            if y_span < 0 { -100 } else { 100 }
+        } else {
+            y_span
+        };
         let x = ((x_raw as i32 - cal[0] as i32) * 320 / x_span).clamp(0, 319);
         let y = ((y_raw as i32 - cal[2] as i32) * 240 / y_span).clamp(0, 239);
         Some(if flip { (319 - x, 239 - y) } else { (x, y) })

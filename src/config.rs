@@ -8,7 +8,6 @@ use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use esp_hal::Blocking;
 use esp_hal::flash::Flash;
 use heapless::String;
-use serde::Deserialize;
 
 pub const CONFIG_FLASH_OFFSET: u32 = 0x3F_0000;
 pub const CONFIG_FLASH_OFFSET_B: u32 = 0x3F_1000;
@@ -16,87 +15,13 @@ const MAGIC_V1: [u8; 4] = *b"CYDR";
 const MAGIC_V2: [u8; 4] = *b"CYD2";
 const SCHEMA_VERSION: u16 = 1;
 const SECTOR_SIZE: usize = 4096;
+const CONFIG_BUF_WORDS: usize = 640; // 2560 B stack buffer (covers worst-case serialized MinerConfig)
+const CONFIG_BUF_BYTES: usize = CONFIG_BUF_WORDS * 4;
 
 static ACTIVE_SLOT: AtomicU8 = AtomicU8::new(0);
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1);
 
-fn default_brightness() -> u8 {
-    25
-}
-
-fn default_backup_port() -> u16 {
-    3333
-}
-
-fn default_led_enabled() -> bool {
-    true
-}
-
-fn default_mqtt_port() -> u16 {
-    1883
-}
-
-fn default_currency() -> String<8> {
-    let mut s = String::new();
-    let _ = s.push_str("gbp");
-    s
-}
-
-fn default_accent_rgb() -> u32 {
-    0x0000_F2FE // Wotcha electric cyan (#00F2FE)
-}
-
-fn default_auto_brightness() -> bool {
-    true
-}
-
-fn default_pool_pw() -> String<32> {
-    let mut s = String::new();
-    let _ = s.push_str("x");
-    s
-}
-
-fn default_coin() -> String<8> {
-    let mut s = String::new();
-    let _ = s.push_str("auto");
-    s
-}
-
-fn default_timezone() -> String<48> {
-    let mut s = String::new();
-    let _ = s.push_str("UTC0");
-    s
-}
-
-fn default_night_brightness() -> u8 {
-    8
-}
-
-fn default_night_fade_mins() -> u8 {
-    30
-}
-
-fn default_latitude() -> f32 {
-    51.5074
-}
-
-fn default_longitude() -> f32 {
-    -0.1278
-}
-
-fn default_led_mode() -> String<12> {
-    let mut s = String::new();
-    let _ = s.push_str("status");
-    s
-}
-
-fn default_led_brightness() -> u8 {
-    40
-}
-
-fn default_temp_limit() -> u8 {
-    85
-}
+const DEFAULT_ACCENT_RGB: u32 = 0x0000_F2FE; // Wotcha electric cyan (#00F2FE)
 
 pub fn default_touch_cal() -> [u16; 4] {
     [300, 3800, 300, 3800]
@@ -112,7 +37,7 @@ pub struct PoolParams {
     pub extranonce_sub: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 pub struct MinerConfig {
     pub ssid: String<32>,
     pub wifi_pw: String<64>,
@@ -121,107 +46,55 @@ pub struct MinerConfig {
     pub wallet: String<96>,
     pub worker: String<24>,
     pub pool_pw: String<32>,
-    #[serde(default, skip_serializing)]
-    pub best_diff_milli: u32,
-    #[serde(default = "default_brightness")]
     pub brightness: u8,
-    #[serde(default)]
     pub backup_pool_host: String<64>,
-    #[serde(default = "default_backup_port")]
     pub backup_pool_port: u16,
-    #[serde(default)]
     pub backup_wallet: String<96>,
-    #[serde(default)]
     pub tz_offset_mins: i16,
-    #[serde(default)]
     pub screen_timeout_mins: u8,
-    #[serde(default = "default_led_enabled")]
     pub led_enabled: bool,
-    #[serde(default)]
     pub mqtt_host: String<64>,
-    #[serde(default = "default_mqtt_port")]
     pub mqtt_port: u16,
-    #[serde(default)]
     pub mqtt_topic: String<40>,
-    #[serde(default = "default_currency")]
     pub currency: String<8>,
-    #[serde(default = "default_accent_rgb")]
     pub accent_rgb: u32,
-    #[serde(default = "default_auto_brightness")]
     pub auto_brightness: bool,
-    #[serde(default)]
     pub pool_suggest_diff: u32,
-    #[serde(default)]
     pub pool_extranonce_sub: bool,
-    #[serde(default)]
     pub backup_worker: String<24>,
-    #[serde(default = "default_pool_pw")]
     pub backup_pool_pw: String<32>,
-    #[serde(default)]
     pub backup_suggest_diff: u32,
-    #[serde(default)]
     pub backup_extranonce_sub: bool,
-    #[serde(default = "default_coin")]
     pub coin: String<8>,
-    #[serde(default)]
     pub flip_display: bool,
-    #[serde(default)]
     pub invert_colors: bool,
-    #[serde(default = "default_timezone")]
     pub timezone: String<48>,
-    #[serde(default)]
     pub night_dim: bool,
-    #[serde(default = "default_night_brightness")]
     pub night_brightness: u8,
-    #[serde(default = "default_night_fade_mins")]
     pub night_fade_mins: u8,
-    #[serde(default = "default_latitude")]
     pub latitude: f32,
-    #[serde(default = "default_longitude")]
     pub longitude: f32,
-    #[serde(default)]
     pub blocks_found: u32,
-    #[serde(default)]
     pub best_diff: f64,
-    #[serde(default)]
     pub hostname: String<24>,
-    #[serde(default = "default_led_enabled")]
     pub mqtt_enabled: bool,
-    #[serde(default)]
     pub mqtt_user: String<32>,
-    #[serde(default)]
     pub mqtt_pass: String<64>,
-    #[serde(default = "default_led_mode")]
     pub led_mode: String<12>,
-    #[serde(default = "default_accent_rgb")]
     pub led_color: u32,
-    #[serde(default = "default_led_brightness")]
     pub led_brightness: u8,
-    #[serde(default)]
     pub led_screen_off: bool,
-    #[serde(default = "default_temp_limit")]
     pub temp_limit: u8,
-    #[serde(default)]
     pub shares_ok_total: u32,
-    #[serde(default)]
     pub shares_rej_total: u32,
-    #[serde(default)]
     pub shares_stale_total: u32,
-    #[serde(default = "default_touch_cal")]
     pub touch_cal: [u16; 4],
-    #[serde(default)]
     pub temp_offset: i8,
-    #[serde(default)]
     pub static_ip: String<16>,
-    #[serde(default)]
     pub static_gw: String<16>,
-    #[serde(default)]
     pub static_mask: String<16>,
-    #[serde(default)]
     pub static_dns: String<16>,
-    #[serde(default)]
     pub auth_enabled: bool,
-    #[serde(default)]
     pub auth_pass: String<32>,
 }
 
@@ -234,8 +107,7 @@ impl Default for MinerConfig {
             pool_port: 21496,
             wallet: String::new(),
             worker: crate::hstr("cyd-rs"),
-            pool_pw: default_pool_pw(),
-            best_diff_milli: 0,
+            pool_pw: crate::hstr("x"),
             brightness: 25,
             backup_pool_host: String::new(),
             backup_pool_port: 3333,
@@ -246,35 +118,35 @@ impl Default for MinerConfig {
             mqtt_host: String::new(),
             mqtt_port: 1883,
             mqtt_topic: String::new(),
-            currency: default_currency(),
-            accent_rgb: default_accent_rgb(),
+            currency: crate::hstr("gbp"),
+            accent_rgb: DEFAULT_ACCENT_RGB,
             auto_brightness: true,
             pool_suggest_diff: 0,
             pool_extranonce_sub: false,
             backup_worker: String::new(),
-            backup_pool_pw: default_pool_pw(),
+            backup_pool_pw: crate::hstr("x"),
             backup_suggest_diff: 0,
             backup_extranonce_sub: false,
-            coin: default_coin(),
+            coin: crate::hstr("auto"),
             flip_display: false,
             invert_colors: false,
-            timezone: default_timezone(),
+            timezone: crate::hstr("UTC0"),
             night_dim: false,
-            night_brightness: default_night_brightness(),
-            night_fade_mins: default_night_fade_mins(),
-            latitude: default_latitude(),
-            longitude: default_longitude(),
+            night_brightness: 8,
+            night_fade_mins: 30,
+            latitude: 51.5074,
+            longitude: -0.1278,
             blocks_found: 0,
             best_diff: 0.0,
             hostname: String::new(),
             mqtt_enabled: true,
             mqtt_user: String::new(),
             mqtt_pass: String::new(),
-            led_mode: default_led_mode(),
-            led_color: default_accent_rgb(),
-            led_brightness: default_led_brightness(),
+            led_mode: crate::hstr("status"),
+            led_color: DEFAULT_ACCENT_RGB,
+            led_brightness: 40,
             led_screen_off: false,
-            temp_limit: default_temp_limit(),
+            temp_limit: 85,
             shares_ok_total: 0,
             shares_rej_total: 0,
             shares_stale_total: 0,
@@ -288,6 +160,39 @@ impl Default for MinerConfig {
             auth_pass: String::new(),
         }
     }
+}
+
+/// Assign `val` into bounded `heapless::String` `dst` if it fits and differs; returns `true` if changed.
+pub fn set_str_bounded<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
+    if dst.as_str() == val || val.len() > dst.capacity() {
+        return false;
+    }
+    dst.clear();
+    let _ = dst.push_str(val);
+    true
+}
+
+/// Split combined `wallet.worker` Stratum identity into bounded `wallet` and `worker` fields.
+pub fn split_user_worker(wallet: &mut String<96>, worker: &mut String<24>, full_user: &str) -> bool {
+    if let Some((u, w)) = full_user.rsplit_once('.')
+        && u.len() <= wallet.capacity()
+    {
+        let c1 = set_str_bounded(wallet, u);
+        let truncated_w = crate::hstr::<24>(w);
+        let c2 = set_str_bounded(worker, &truncated_w);
+        return c1 || c2;
+    }
+    if full_user.len() > wallet.capacity() {
+        return false;
+    }
+    let c1 = set_str_bounded(wallet, full_user);
+    let c2 = if !full_user.contains('.') && !worker.is_empty() {
+        worker.clear();
+        true
+    } else {
+        false
+    };
+    c1 || c2
 }
 
 fn format_stratum_user(wallet: &str, worker: &str) -> String<128> {
@@ -308,16 +213,16 @@ fn format_stratum_user(wallet: &str, worker: &str) -> String<128> {
 }
 
 impl MinerConfig {
-    /// Device hostname used for mDNS, HTTP status, and MQTT (falls back to `worker`).
-    pub fn resolved_hostname(&self) -> &str {
-        if self.hostname.is_empty() {
-            if self.worker.is_empty() {
-                "cyd-rs"
-            } else {
-                self.worker.as_str()
-            }
+    /// Sanitized device hostname used for mDNS, HTTP status, and MQTT (falls back to `worker` or `"cyd-rs"`).
+    pub fn resolved_hostname(&self) -> String<24> {
+        if !self.hostname.is_empty() {
+            return self.hostname.clone();
+        }
+        let clean = Self::sanitize_hostname(&self.worker);
+        if clean.is_empty() {
+            crate::hstr("cyd-rs")
         } else {
-            self.hostname.as_str()
+            clean
         }
     }
 
@@ -360,7 +265,7 @@ impl MinerConfig {
                 format_stratum_user(&self.backup_wallet, &self.backup_worker)
             };
             let pass = if self.backup_pool_pw.is_empty() {
-                default_pool_pw()
+                crate::hstr("x")
             } else {
                 self.backup_pool_pw.clone()
             };
@@ -374,7 +279,7 @@ impl MinerConfig {
             }
         } else {
             let pass = if self.pool_pw.is_empty() {
-                default_pool_pw()
+                crate::hstr("x")
             } else {
                 self.pool_pw.clone()
             };
@@ -387,11 +292,6 @@ impl MinerConfig {
                 extranonce_sub: self.pool_extranonce_sub,
             }
         }
-    }
-
-    /// Blank WiFi + cleared stats config used by `POST /api/reset` to enter AP setup mode.
-    pub fn factory_blank() -> Self {
-        Self::default()
     }
 
     pub fn active_flash_offset() -> u32 {
@@ -429,17 +329,20 @@ impl MinerConfig {
         out
     }
 
+    fn set_enum_str<const N: usize>(dst: &mut String<N>, v: &str, allowed: &[&str]) -> bool {
+        let t = v.trim_ascii();
+        if let Some(&canon) = allowed.iter().find(|&&a| t.eq_ignore_ascii_case(a)) {
+            dst.clear();
+            let _ = dst.push_str(canon);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_led_mode(&mut self, v: &str) -> bool {
-        let t = v.trim();
-        if t.eq_ignore_ascii_case("off")
-            || t.eq_ignore_ascii_case("status")
-            || t.eq_ignore_ascii_case("steady")
-        {
-            self.led_mode.clear();
-            for ch in t.chars() {
-                let _ = self.led_mode.push(ch.to_ascii_lowercase());
-            }
-            self.led_enabled = !t.eq_ignore_ascii_case("off");
+        if Self::set_enum_str(&mut self.led_mode, v, &["off", "status", "steady"]) {
+            self.led_enabled = self.led_mode.as_str() != "off";
             true
         } else {
             false
@@ -461,54 +364,170 @@ impl MinerConfig {
     }
 
     pub fn set_coin(&mut self, v: &str) -> bool {
-        let t = v.trim();
-        if t.eq_ignore_ascii_case("auto")
-            || t.eq_ignore_ascii_case("btc")
-            || t.eq_ignore_ascii_case("bch")
-        {
-            self.coin.clear();
-            for ch in t.chars().take(4) {
-                let _ = self.coin.push(ch.to_ascii_lowercase());
-            }
-            true
-        } else {
-            false
-        }
+        Self::set_enum_str(&mut self.coin, v, &["auto", "btc", "bch"])
     }
 
     pub fn set_currency(&mut self, v: &str) -> bool {
+        Self::set_enum_str(&mut self.currency, v, &["gbp", "usd", "eur"])
+    }
+
+    pub fn set_tz(&mut self, v: &str, reset_offset: bool) -> bool {
         let t = v.trim();
-        if t.eq_ignore_ascii_case("gbp")
-            || t.eq_ignore_ascii_case("usd")
-            || t.eq_ignore_ascii_case("eur")
-        {
-            self.currency.clear();
-            for ch in t.chars().take(4) {
-                let _ = self.currency.push(ch.to_ascii_lowercase());
-            }
-            true
-        } else {
-            false
+        if let Ok(hrs) = t.parse::<i16>() {
+            let mins = hrs.clamp(-12, 14) * 60;
+            let c1 = self.tz_offset_mins != mins;
+            self.tz_offset_mins = mins;
+            let c2 = set_str_bounded(&mut self.timezone, "UTC0");
+            return c1 || c2;
         }
+        if t.len() > self.timezone.capacity() {
+            return false;
+        }
+        let mut changed = set_str_bounded(&mut self.timezone, t);
+        if reset_offset
+            && (t.eq_ignore_ascii_case("UTC") || t.eq_ignore_ascii_case("UTC0"))
+            && self.tz_offset_mins != 0
+        {
+            self.tz_offset_mins = 0;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn set_night(&mut self, enabled: bool, br: Option<u8>, fade: Option<u8>) -> bool {
+        let mut changed = self.night_dim != enabled;
+        self.night_dim = enabled;
+        if let Some(b) = br {
+            let v = b.min(100);
+            changed |= self.night_brightness != v;
+            self.night_brightness = v;
+        }
+        if let Some(f) = fade {
+            let v = f.min(120);
+            changed |= self.night_fade_mins != v;
+            self.night_fade_mins = v;
+        }
+        changed
+    }
+
+    pub fn set_temp_limit(&mut self, v: u8) -> bool {
+        let c = v.min(95);
+        let changed = self.temp_limit != c;
+        self.temp_limit = c;
+        changed
+    }
+
+    pub fn set_temp_offset(&mut self, v: i8) -> bool {
+        let c = v.clamp(-30, 30);
+        let changed = self.temp_offset != c;
+        self.temp_offset = c;
+        changed
+    }
+
+    pub fn set_accent_hex(&mut self, s: &str) -> bool {
+        if let Some(rgb) = crate::parse_hex_rgb(s) {
+            let changed = self.accent_rgb != rgb;
+            self.accent_rgb = rgb;
+            return changed;
+        }
+        false
     }
 
     pub fn sync_stats(&mut self, best_diff: f64, ok: u32, rej: u32, stale: u32) {
         self.best_diff = self.best_diff.max(best_diff);
-        self.best_diff_milli = (self.best_diff * 1000.0).min(u32::MAX as f64) as u32;
         self.shares_ok_total = ok;
         self.shares_rej_total = rej;
         self.shares_stale_total = stale;
     }
 
+    /// Decode a `MinerConfig` JSON object saved in flash without `serde`.
+    pub fn from_json(body: &str) -> Result<Self, &'static str> {
+        let mut cfg = Self::default();
+        let mut best_diff_milli: u32 = 0;
+
+        crate::walk_json_object(body, |key, raw| {
+            if raw == "null" {
+                return Ok(());
+            }
+            match key {
+                "ssid" => cfg.ssid = json_val_str(raw, false)?,
+                "wifi_pw" => cfg.wifi_pw = json_val_str(raw, false)?,
+                "pool_host" => cfg.pool_host = json_val_str(raw, false)?,
+                "pool_port" => cfg.pool_port = json_val_num(raw)?,
+                "wallet" => cfg.wallet = json_val_str(raw, false)?,
+                "worker" => cfg.worker = json_val_str(raw, false)?,
+                "pool_pw" => cfg.pool_pw = json_val_str(raw, false)?,
+                "best_diff_milli" => best_diff_milli = json_val_num(raw)?,
+                "brightness" => cfg.brightness = json_val_num(raw)?,
+                "backup_pool_host" => cfg.backup_pool_host = json_val_str(raw, false)?,
+                "backup_pool_port" => cfg.backup_pool_port = json_val_num(raw)?,
+                "backup_wallet" => cfg.backup_wallet = json_val_str(raw, false)?,
+                "tz_offset_mins" => cfg.tz_offset_mins = json_val_num(raw)?,
+                "screen_timeout_mins" => cfg.screen_timeout_mins = json_val_num(raw)?,
+                "led_enabled" => cfg.led_enabled = json_val_bool(raw)?,
+                "mqtt_host" => cfg.mqtt_host = json_val_str(raw, false)?,
+                "mqtt_port" => cfg.mqtt_port = json_val_num(raw)?,
+                "mqtt_topic" => cfg.mqtt_topic = json_val_str(raw, false)?,
+                "currency" => cfg.currency = json_val_str(raw, false)?,
+                "accent_rgb" => cfg.accent_rgb = json_val_num(raw)?,
+                "auto_brightness" => cfg.auto_brightness = json_val_bool(raw)?,
+                "pool_suggest_diff" => cfg.pool_suggest_diff = json_val_num(raw)?,
+                "pool_extranonce_sub" => cfg.pool_extranonce_sub = json_val_bool(raw)?,
+                "backup_worker" => cfg.backup_worker = json_val_str(raw, false)?,
+                "backup_pool_pw" => cfg.backup_pool_pw = json_val_str(raw, false)?,
+                "backup_suggest_diff" => cfg.backup_suggest_diff = json_val_num(raw)?,
+                "backup_extranonce_sub" => cfg.backup_extranonce_sub = json_val_bool(raw)?,
+                "coin" => cfg.coin = json_val_str(raw, false)?,
+                "flip_display" => cfg.flip_display = json_val_bool(raw)?,
+                "invert_colors" => cfg.invert_colors = json_val_bool(raw)?,
+                "timezone" => cfg.timezone = json_val_str(raw, false)?,
+                "night_dim" => cfg.night_dim = json_val_bool(raw)?,
+                "night_brightness" => cfg.night_brightness = json_val_num(raw)?,
+                "night_fade_mins" => cfg.night_fade_mins = json_val_num(raw)?,
+                "latitude" => cfg.latitude = json_val_f32(raw)?,
+                "longitude" => cfg.longitude = json_val_f32(raw)?,
+                "blocks_found" => cfg.blocks_found = json_val_num(raw)?,
+                "best_diff" => cfg.best_diff = json_val_f64(raw)?,
+                "hostname" => cfg.hostname = json_val_str(raw, false)?,
+                "mqtt_enabled" => cfg.mqtt_enabled = json_val_bool(raw)?,
+                "mqtt_user" => cfg.mqtt_user = json_val_str(raw, false)?,
+                "mqtt_pass" => cfg.mqtt_pass = json_val_str(raw, false)?,
+                "led_mode" => cfg.led_mode = json_val_str(raw, false)?,
+                "led_color" => cfg.led_color = json_val_num(raw)?,
+                "led_brightness" => cfg.led_brightness = json_val_num(raw)?,
+                "led_screen_off" => cfg.led_screen_off = json_val_bool(raw)?,
+                "temp_limit" => cfg.temp_limit = json_val_num(raw)?,
+                "shares_ok_total" => cfg.shares_ok_total = json_val_num(raw)?,
+                "shares_rej_total" => cfg.shares_rej_total = json_val_num(raw)?,
+                "shares_stale_total" => cfg.shares_stale_total = json_val_num(raw)?,
+                "touch_cal" => cfg.touch_cal = json_val_u16_4(raw)?,
+                "temp_offset" => cfg.temp_offset = json_val_num(raw)?,
+                "static_ip" => cfg.static_ip = json_val_str(raw, false)?,
+                "static_gw" => cfg.static_gw = json_val_str(raw, false)?,
+                "static_mask" => cfg.static_mask = json_val_str(raw, false)?,
+                "static_dns" => cfg.static_dns = json_val_str(raw, false)?,
+                "auth_enabled" => cfg.auth_enabled = json_val_bool(raw)?,
+                "auth_pass" => cfg.auth_pass = json_val_str(raw, false)?,
+                _ => {}
+            }
+            Ok(())
+        })?;
+
+        if cfg.best_diff == 0.0 && best_diff_milli > 0 {
+            cfg.best_diff = (best_diff_milli as f64) / 1000.0;
+        }
+        Ok(cfg)
+    }
+
     /// Serialize config as JSON either for `/api/config` (`masked_web = true`) or NVS flash (`false`).
-    pub fn write_json<W: Write>(&self, masked_web: bool, out: &mut W) -> fmt::Result {
-        fn w_str<W: Write>(out: &mut W, first: bool, k: &str, v: &str) -> fmt::Result {
+    pub fn write_json(&self, masked_web: bool, out: &mut dyn Write) -> fmt::Result {
+        fn w_str(out: &mut dyn Write, first: bool, k: &str, v: &str) -> fmt::Result {
             write!(out, "{}\"{}\":\"", if first { "" } else { "," }, k)?;
-            crate::write_json_escaped(out, v);
+            crate::write_json_escaped(out, v)?;
             out.write_char('"')
         }
-        fn mask_or<'a>(masked_web: bool, s: &'a str) -> &'a str {
-            if masked_web { "********" } else { s }
+        fn mask_or(masked_web: bool, s: &str) -> &str {
+            if masked_web && !s.is_empty() { "********" } else { s }
         }
         let lat = if self.latitude.is_finite() { self.latitude } else { 51.5074 };
         let lon = if self.longitude.is_finite() { self.longitude } else { -0.1278 };
@@ -617,8 +636,7 @@ impl MinerConfig {
     }
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+pub(crate) fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
@@ -626,27 +644,146 @@ fn crc32(data: &[u8]) -> u32 {
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
         }
     }
-    !crc
+    crc
 }
 
-fn read_config_slot(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32, MinerConfig)> {
-    let mut words = [0u32; SECTOR_SIZE / 4];
-    if flash.read(offset, &mut words).is_err() {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFF, data)
+}
+
+/// Equivalent to ESP32 ROM `esp_rom_crc32_le(init, data, len)` (`~crc32_update(~init, data)`).
+pub(crate) fn esp_rom_crc32_le(init: u32, data: &[u8]) -> u32 {
+    !crc32_update(!init, data)
+}
+
+pub(crate) fn json_val_str<const N: usize>(
+    raw: &str,
+    strict_len: bool,
+) -> Result<String<N>, &'static str> {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or("expected json string")?;
+    let mut buf = [0u8; N];
+    let len = crate::unescape_json_bytes(inner, &mut buf, strict_len)?;
+    let s = core::str::from_utf8(&buf[..len]).map_err(|_| "invalid utf-8")?;
+    let mut out = String::new();
+    let _ = out.push_str(s);
+    Ok(out)
+}
+
+pub(crate) fn json_val_bool(raw: &str) -> Result<bool, &'static str> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err("expected json boolean"),
+    }
+}
+
+pub(crate) fn json_val_num<T: core::str::FromStr>(raw: &str) -> Result<T, &'static str> {
+    raw.parse::<T>().map_err(|_| "expected json number")
+}
+
+pub(crate) fn json_val_f32(raw: &str) -> Result<f32, &'static str> {
+    let v = crate::parse_f64_ascii(raw).ok_or("expected float")? as f32;
+    v.is_finite().then_some(v).ok_or("non-finite float")
+}
+
+pub(crate) fn json_val_f64(raw: &str) -> Result<f64, &'static str> {
+    crate::parse_f64_ascii(raw).ok_or("expected float")
+}
+
+pub(crate) fn json_val_u16_4(raw: &str) -> Result<[u16; 4], &'static str> {
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or("expected 4-element array")?;
+    let mut out = [0u16; 4];
+    let mut count = 0usize;
+    for part in inner.split(',') {
+        if count >= 4 {
+            return Err("expected 4-element array");
+        }
+        out[count] = part
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "invalid u16 element")?;
+        count += 1;
+    }
+    if count == 4 {
+        Ok(out)
+    } else {
+        Err("expected 4-element array")
+    }
+}
+
+/// Validate header + CRC32 of a config slot and return its sequence number without allocating `MinerConfig`.
+fn probe_config_slot(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<u32> {
+    let mut hdr_words = [0u32; 3];
+    if flash.read(offset, &mut hdr_words).is_err() {
         return None;
     }
-    let buf = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, SECTOR_SIZE) };
-    let (seq, hdr_len) = if buf[0..4] == MAGIC_V2 {
-        (u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]), 12usize)
-    } else if buf[0..4] == MAGIC_V1 {
+    let mut hdr = [0u8; 12];
+    for (dst, &w) in hdr.as_chunks_mut::<4>().0.iter_mut().zip(hdr_words.iter()) {
+        *dst = w.to_le_bytes();
+    }
+    let (seq, hdr_len) = if hdr[0..4] == MAGIC_V2 {
+        (u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 12usize)
+    } else if hdr[0..4] == MAGIC_V1 {
         (1u32, 8usize)
     } else {
         return None;
     };
-    let ver = u16::from_le_bytes([buf[4], buf[5]]);
-    let len = u16::from_le_bytes([buf[6], buf[7]]) as usize;
-    if ver != SCHEMA_VERSION || len == 0 || hdr_len + len + 4 > SECTOR_SIZE {
+    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let len = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+    let total_bytes = hdr_len + len + 4;
+    if ver != SCHEMA_VERSION || len == 0 || total_bytes > CONFIG_BUF_BYTES {
         return None;
     }
+    let total_words = total_bytes.div_ceil(4);
+    let mut words = [0u32; CONFIG_BUF_WORDS];
+    if flash.read(offset, &mut words[..total_words]).is_err() {
+        return None;
+    }
+    let buf = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, total_bytes) };
+    let payload = &buf[hdr_len..hdr_len + len];
+    let stored_crc = u32::from_le_bytes([
+        buf[hdr_len + len],
+        buf[hdr_len + len + 1],
+        buf[hdr_len + len + 2],
+        buf[hdr_len + len + 3],
+    ]);
+    (crc32(payload) == stored_crc).then_some(seq)
+}
+
+fn read_config_slot(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32, MinerConfig)> {
+    let mut hdr_words = [0u32; 3];
+    if flash.read(offset, &mut hdr_words).is_err() {
+        return None;
+    }
+    let mut hdr = [0u8; 12];
+    for (dst, &w) in hdr.as_chunks_mut::<4>().0.iter_mut().zip(hdr_words.iter()) {
+        *dst = w.to_le_bytes();
+    }
+    let (seq, hdr_len) = if hdr[0..4] == MAGIC_V2 {
+        (u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 12usize)
+    } else if hdr[0..4] == MAGIC_V1 {
+        (1u32, 8usize)
+    } else {
+        return None;
+    };
+    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let len = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+    let total_bytes = hdr_len + len + 4;
+    if ver != SCHEMA_VERSION || len == 0 || total_bytes > CONFIG_BUF_BYTES {
+        return None;
+    }
+    let total_words = total_bytes.div_ceil(4);
+    let mut words = [0u32; CONFIG_BUF_WORDS];
+    if flash.read(offset, &mut words[..total_words]).is_err() {
+        return None;
+    }
+    let buf = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, total_bytes) };
     let payload = &buf[hdr_len..hdr_len + len];
     let stored_crc = u32::from_le_bytes([
         buf[hdr_len + len],
@@ -657,47 +794,38 @@ fn read_config_slot(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32
     if crc32(payload) != stored_crc {
         return None;
     }
-    let mut unesc = [0u8; 160];
-    let mut cfg = serde_json_core::from_slice_escaped::<MinerConfig>(payload, &mut unesc)
-        .map(|(cfg, _)| cfg)
-        .ok()?;
-    if cfg.best_diff == 0.0 && cfg.best_diff_milli > 0 {
-        cfg.best_diff = (cfg.best_diff_milli as f64) / 1000.0;
-    }
+    let s = core::str::from_utf8(payload).ok()?;
+    let cfg = MinerConfig::from_json(s).ok()?;
     Some((seq, cfg))
 }
 
 pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
-    let slot_a = read_config_slot(flash, CONFIG_FLASH_OFFSET);
-    let slot_b = read_config_slot(flash, CONFIG_FLASH_OFFSET_B);
-    match (slot_a, slot_b) {
-        (Some((sa, ca)), Some((sb, cb))) => {
-            if (sb.wrapping_sub(sa) as i32) >= 0 {
-                ACTIVE_SLOT.store(1, Ordering::Relaxed);
-                NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
-                cb
-            } else {
-                ACTIVE_SLOT.store(0, Ordering::Relaxed);
-                NEXT_SEQ.store(sa.wrapping_add(1), Ordering::Relaxed);
-                ca
-            }
+    // Two-pass slot selection avoids holding two 1.1 KB MinerConfig structs on stack simultaneously.
+    let seq_a = probe_config_slot(flash, CONFIG_FLASH_OFFSET);
+    let seq_b = probe_config_slot(flash, CONFIG_FLASH_OFFSET_B);
+    let order: [(u8, u32); 2] = match (seq_a, seq_b) {
+        (Some(sa), Some(sb)) if (sb.wrapping_sub(sa) as i32) >= 0 => {
+            [(1, CONFIG_FLASH_OFFSET_B), (0, CONFIG_FLASH_OFFSET)]
         }
-        (Some((sa, ca)), None) => {
-            ACTIVE_SLOT.store(0, Ordering::Relaxed);
-            NEXT_SEQ.store(sa.wrapping_add(1), Ordering::Relaxed);
-            ca
-        }
-        (None, Some((sb, cb))) => {
-            ACTIVE_SLOT.store(1, Ordering::Relaxed);
-            NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
-            cb
-        }
-        (None, None) => {
-            ACTIVE_SLOT.store(0, Ordering::Relaxed);
-            NEXT_SEQ.store(1, Ordering::Relaxed);
-            MinerConfig::default()
+        (None, Some(_)) => [(1, CONFIG_FLASH_OFFSET_B), (0, CONFIG_FLASH_OFFSET)],
+        _ => [(0, CONFIG_FLASH_OFFSET), (1, CONFIG_FLASH_OFFSET_B)],
+    };
+    for (slot_idx, off) in order {
+        if let Some((seq, cfg)) = read_config_slot(flash, off) {
+            ACTIVE_SLOT.store(slot_idx, Ordering::Relaxed);
+            NEXT_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+            return cfg;
         }
     }
+    if let Some(cfg) = crate::migrate::try_migrate_legacy(flash) {
+        ACTIVE_SLOT.store(1, Ordering::Relaxed);
+        NEXT_SEQ.store(1, Ordering::Relaxed);
+        let _ = save_config(flash, &cfg);
+        return cfg;
+    }
+    ACTIVE_SLOT.store(0, Ordering::Relaxed);
+    NEXT_SEQ.store(1, Ordering::Relaxed);
+    MinerConfig::default()
 }
 
 struct SliceWrite<'a> {
@@ -725,11 +853,11 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
         CONFIG_FLASH_OFFSET_B
     };
     let seq = NEXT_SEQ.fetch_add(1, Ordering::AcqRel);
-    let mut words = [0xFFFF_FFFFu32; SECTOR_SIZE / 4];
+    let mut words = [0xFFFF_FFFFu32; CONFIG_BUF_WORDS];
     let write_bytes;
     {
         let buf = unsafe {
-            core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, SECTOR_SIZE)
+            core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, CONFIG_BUF_BYTES)
         };
         buf[0..4].copy_from_slice(&MAGIC_V2);
         buf[4..6].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
@@ -737,7 +865,7 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
 
         let len = {
             let mut sw = SliceWrite {
-                buf: &mut buf[12..SECTOR_SIZE - 4],
+                buf: &mut buf[12..CONFIG_BUF_BYTES - 4],
                 pos: 0,
             };
             cfg.write_json(false, &mut sw).map_err(|_| ())?;
@@ -748,8 +876,20 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
         buf[12 + len..16 + len].copy_from_slice(&sum.to_le_bytes());
         write_bytes = (16 + len).next_multiple_of(4);
     }
-    unsafe { flash.erase(offset, offset + 4096) }.map_err(|_| ())?;
+    unsafe { flash.erase(offset, offset + SECTOR_SIZE as u32) }.map_err(|_| ())?;
     unsafe { flash.write(offset, &words[..write_bytes / 4]) }.map_err(|_| ())?;
     ACTIVE_SLOT.store(next_slot, Ordering::Relaxed);
     Ok(())
+}
+
+/// Erase both alternating flash config sectors and write `cfg` into Slot 0 (`factory_reset`).
+pub fn wipe_and_save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
+    unsafe {
+        flash
+            .erase(CONFIG_FLASH_OFFSET_B, CONFIG_FLASH_OFFSET_B + SECTOR_SIZE as u32)
+            .map_err(|_| ())?;
+    }
+    ACTIVE_SLOT.store(1, Ordering::Relaxed);
+    NEXT_SEQ.store(1, Ordering::Relaxed);
+    save_config(flash, cfg)
 }

@@ -63,10 +63,13 @@ document.getElementById('ghBtn').onclick=async()=>{
     const bin=(rel.assets||[]).find(a=>a.name.endsWith('.bin'));
     const shaAsset=(rel.assets||[]).find(a=>a.name.endsWith('.sha256'));
     if(bin)document.getElementById('url').value=bin.browser_download_url;
-    if(shaAsset){
-      const sr=await fetch(shaAsset.browser_download_url);
-      if(sr.ok){const m=(await sr.text()).match(/[a-fA-F0-9]{64}/);if(m)document.getElementById('sha').value=m[0];}
+    let sha='';
+    if(bin&&typeof bin.digest==='string'){const m=bin.digest.match(/[a-fA-F0-9]{64}/);if(m)sha=m[0];}
+    if(!sha&&rel.body){const m=rel.body.match(/[a-fA-F0-9]{64}/);if(m)sha=m[0];}
+    if(!sha&&shaAsset){
+      try{const sr=await fetch(shaAsset.browser_download_url);if(sr.ok){const m=(await sr.text()).match(/[a-fA-F0-9]{64}/);if(m)sha=m[0];}}catch(_){}
     }
+    if(sha)document.getElementById('sha').value=sha;
     st.textContent='Latest '+rel.tag_name+(bin?' ready — click Pull & Flash URL':' (no .bin asset in release)');
   }catch(e){st.textContent='GitHub check failed: '+e.message;}
 };
@@ -107,6 +110,11 @@ document.getElementById('f').onsubmit=e=>{
 document.getElementById('fu').onsubmit=async e=>{
   e.preventDefault();
   const url=document.getElementById('url').value.trim();if(!url)return;
+  if(needAuth&&!localStorage.getItem('cyd_tok')){
+    const t=prompt('Admin password required:');
+    if(!t)return;
+    localStorage.setItem('cyd_tok',t);
+  }
   const btn=document.querySelector('#fu button');
   btn.disabled=true;
   const st=document.getElementById('st'),pg=document.getElementById('pg');
@@ -117,10 +125,10 @@ document.getElementById('fu').onsubmit=async e=>{
     let tok=localStorage.getItem('cyd_tok');if(tok)h['Authorization']='Bearer '+tok;
     let r=await fetch('/api/ota_url',{method:'POST',headers:h,body:JSON.stringify(sha?{url,sha256:sha}:{url})});
     if(r.status===401){tok=prompt('Admin password required:');if(tok){localStorage.setItem('cyd_tok',tok);h['Authorization']='Bearer '+tok;r=await fetch('/api/ota_url',{method:'POST',headers:h,body:JSON.stringify(sha?{url,sha256:sha}:{url})});}}
-    const d=await r.json();
+    const txt=await r.text();let d={};try{d=JSON.parse(txt);}catch(_){}
     if(r.ok&&d.ok){pg.style.width='100%';st.textContent='Pulled '+d.written+'B! Rebooting...';setTimeout(()=>location.href='/',8000);return;}
-    pg.style.width='0%';st.textContent='Failed: '+(d.error||r.status);
-  }catch(ex){pg.style.width='0%';st.textContent='Pull OTA error';}
+    pg.style.width='0%';st.textContent='Failed: '+(d.error||txt||r.status);
+  }catch(ex){pg.style.width='0%';st.textContent='Pull OTA error: '+(ex&&ex.message?ex.message:'network');}
   btn.disabled=false;
 };
 </script>

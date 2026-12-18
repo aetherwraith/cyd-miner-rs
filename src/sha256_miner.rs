@@ -7,10 +7,11 @@
 
 use core::arch::global_asm;
 use core::ptr::read_volatile;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 pub static HW_FALSE_HITS: AtomicU32 = AtomicU32::new(0);
 static HW_RUN_PTR: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
+static HW_LOOP_TIER: AtomicU8 = AtomicU8::new(0); // 0=fast (247c), 1=margin (257c), 2=wide (317c)
 
 /// Signal any active Core 1 `cyd_hw_mine_v2` loop to stop on the very next nonce check.
 #[esp_hal::ram]
@@ -88,8 +89,12 @@ const fn ssig1(x: u32) -> u32 {
     rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
 }
 
-/// Compress a single 64-byte block (16 big-endian u32 words) into `state`.
-#[inline(always)]
+/// DRAM-resident copy of SHA-256 round constants so Core 1 hit verification never stalls on SPI0 flash cache.
+#[esp_hal::ram]
+static K_DRAM: [u32; 64] = K;
+
+/// Compress a single 64-byte block (16 big-endian u32 words) into `state` (IRAM-resident).
+#[esp_hal::ram]
 pub fn sha256_compress(state: &mut [u32; 8], w_in: &[u32; 16]) {
     let mut w = [0u32; 64];
     w[..16].copy_from_slice(w_in);
@@ -108,7 +113,7 @@ pub fn sha256_compress(state: &mut [u32; 8], w_in: &[u32; 16]) {
         let t1 = h
             .wrapping_add(bsig1(e))
             .wrapping_add(ch(e, f, g))
-            .wrapping_add(K[r])
+            .wrapping_add(K_DRAM[r])
             .wrapping_add(w[r]);
         let t2 = bsig0(a).wrapping_add(maj(a, b, c));
         h = g;
@@ -130,6 +135,40 @@ pub fn sha256_compress(state: &mut [u32; 8], w_in: &[u32; 16]) {
     state[5] = state[5].wrapping_add(f);
     state[6] = state[6].wrapping_add(g);
     state[7] = state[7].wrapping_add(h);
+}
+
+/// Fast IRAM-only double-SHA-256 of an 80-byte Bitcoin header from its precomputed 64-byte `midstate`,
+/// big-endian tail words (`header[64..76]`), and big-endian `nonce_be`. Skips block 1 and avoids SPI0 flash.
+#[esp_hal::ram]
+pub fn sha256d_midstate(midstate: &[u32; 8], tail12_be: &[u32; 3], nonce_be: u32) -> [u8; 32] {
+    let mut state = *midstate;
+    let mut w = [0u32; 16];
+    w[0] = tail12_be[0];
+    w[1] = tail12_be[1];
+    w[2] = tail12_be[2];
+    w[3] = nonce_be;
+    w[4] = 0x8000_0000;
+    w[15] = 640;
+    sha256_compress(&mut state, &w);
+
+    let mut w2 = [0u32; 16];
+    w2[..8].copy_from_slice(&state);
+    w2[8] = 0x8000_0000;
+    w2[15] = 256;
+    let mut state2 = IV;
+    sha256_compress(&mut state2, &w2);
+
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 8 {
+        let b = state2[i].to_be_bytes();
+        out[i * 4] = b[0];
+        out[i * 4 + 1] = b[1];
+        out[i * 4 + 2] = b[2];
+        out[i * 4 + 3] = b[3];
+        i += 1;
+    }
+    out
 }
 
 #[inline(always)]
@@ -314,9 +353,8 @@ pub fn mine_chunk_sw(
             )
         };
         if hit {
-            let mut verify_hdr = job.header;
-            verify_hdr[76..80].copy_from_slice(&nonce.to_le_bytes());
-            let hash = sha256d(&verify_hdr);
+            let tail12_be = [job.bake[0], job.bake[1], job.bake[2]];
+            let hash = sha256d_midstate(&job.midstate, &tail12_be, nonce.swap_bytes());
             if hash[30] == 0 && hash[31] == 0 {
                 let done = nonce.wrapping_sub(start_nonce).wrapping_add(1);
                 return (Some((nonce, hash)), done);
@@ -350,7 +388,6 @@ pub struct PlCtx {
     budget: u32,
     run: u32,
     pad80: u32,
-    chk: u32,
 }
 
 global_asm!(
@@ -387,7 +424,7 @@ global_asm!(
     .endm
 
     .macro PL_MINE name, p1, d2, p2, pl1, d3, p3, pl2, lpos, wgap
-    .section .rwtext, "ax"
+    .section .iram1.plmine2, "ax"
     .global \name
     .type   \name, @function
     .balign 4
@@ -500,12 +537,70 @@ global_asm!(
     .size   \name, . - \name
     .endm
 
-    PL_MINE cyd_hw_mine_v2, 4, 16, 40, 10, 14, 27, 10, 2, 1
+    PL_MINE cyd_hw_mine_v2,        4, 16, 40, 10, 14, 27, 10, 2, 1
+    PL_MINE cyd_hw_mine_v2_margin, 6, 16, 42, 12, 14, 29, 12, 2, 1
+    PL_MINE cyd_hw_mine_v2_wide,  18, 16, 54, 24, 14, 41, 24, 2, 1
     "#
 );
 
+type PlMineFn = unsafe extern "C" fn(*mut u32, *mut PlCtx) -> u32;
+
 unsafe extern "C" {
     fn cyd_hw_mine_v2(sha_text_base: *mut u32, ctx: *mut PlCtx) -> u32;
+    fn cyd_hw_mine_v2_margin(sha_text_base: *mut u32, ctx: *mut PlCtx) -> u32;
+    fn cyd_hw_mine_v2_wide(sha_text_base: *mut u32, ctx: *mut PlCtx) -> u32;
+}
+
+#[esp_hal::ram]
+fn active_pl_fn(tier: u8) -> PlMineFn {
+    match tier {
+        0 => cyd_hw_mine_v2,
+        1 => cyd_hw_mine_v2_margin,
+        _ => cyd_hw_mine_v2_wide,
+    }
+}
+
+fn pl_selftest_fn(pl_fn: PlMineFn) -> bool {
+    const EXPECTED: [u32; 6] = [0xa94c, 0xe496, 0x1f476, 0x302f0, 0x35af9, 0x3cf5c];
+    const FIRST: u32 = 0x1000;
+    let mut ctx = PlCtx {
+        hdr: [0u32; 19],
+        _pad0: 0,
+        nonce: FIRST,
+        budget: 262_144,
+        run: 1,
+        pad80: 0x8000_0000,
+    };
+    for i in 0..19 {
+        ctx.hdr[i] = 0x9E37_79B9u32.wrapping_mul((i + 1) as u32);
+    }
+    let mut found = 0usize;
+    unsafe {
+        while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
+        while ctx.budget > 0 && pl_fn(SHA_TEXT_BASE as *mut u32, &mut ctx as *mut PlCtx) != 0 {
+            let rel = ctx.nonce.wrapping_sub(1).wrapping_sub(FIRST);
+            if found >= EXPECTED.len() || EXPECTED[found] != rel {
+                return false;
+            }
+            found += 1;
+        }
+    }
+    found == EXPECTED.len() && ctx.budget == 0
+}
+
+/// Power-on 262,144-nonce known-answer self-test selecting the fastest verified HW SHA schedule
+/// (`fast` 247c -> `margin` 257c -> `wide` 317c), matching `NerdMiner-Modded`'s `pl_select_loop`.
+pub fn select_hw_loop(_sha_guard: &mut esp_hal::sha::Sha<'_>) -> &'static str {
+    const NAMES: [&str; 3] = ["fast (247c)", "margin (257c)", "wide (317c)"];
+    for tier in 0u8..3 {
+        let f = active_pl_fn(tier);
+        if pl_selftest_fn(f) || pl_selftest_fn(f) || pl_selftest_fn(f) {
+            HW_LOOP_TIER.store(tier, Ordering::Relaxed);
+            return NAMES[tier as usize];
+        }
+    }
+    HW_LOOP_TIER.store(2, Ordering::Relaxed);
+    NAMES[2]
 }
 
 impl PlCtx {
@@ -517,7 +612,6 @@ impl PlCtx {
             budget: 0,
             run: 1,
             pad80: 0x8000_0000,
-            chk: 0,
         };
         for i in 0..19 {
             let off = i * 4;
@@ -536,32 +630,155 @@ impl PlCtx {
     pub fn set_version_le(&mut self, ver_le: u32) {
         self.hdr[0] = ver_le.swap_bytes();
     }
+
+    /// Reset the big-endian nonce cursor (e.g. `0x8000_0000` for upper-half or `0` for full rolled version).
+    #[inline(always)]
+    pub fn set_nonce_be(&mut self, nonce_be: u32) {
+        self.nonce = nonce_be;
+    }
+
+    #[esp_hal::ram]
+    fn compute_midstate(&self) -> [u32; 8] {
+        let mut mid = IV;
+        let w: &[u32; 16] = self.hdr[..16].try_into().unwrap();
+        sha256_compress(&mut mid, w);
+        mid
+    }
 }
 
-/// Pipelined HW SHA-256d miner advancing `ctx.nonce` cleanly across chunks in BE order.
+/// Wrapper proving a [`PlCtx`] lives in `'static` storage so cross-core `HW_RUN_PTR` aborts can never UAF,
+/// paired with its cached 64-byte `midstate` and runtime HW candidate health counters.
+pub struct StaticPlCtx {
+    ctx: &'static mut PlCtx,
+    midstate: [u32; 8],
+    health_hits: u16,
+    health_bad: u16,
+}
+
+impl StaticPlCtx {
+    pub fn new(ctx: &'static mut PlCtx) -> Self {
+        let midstate = ctx.compute_midstate();
+        Self {
+            ctx,
+            midstate,
+            health_hits: 0,
+            health_bad: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn reset_from_header(&mut self, header: &[u8; 80]) {
+        *self.ctx = PlCtx::from_header(header);
+        self.midstate = self.ctx.compute_midstate();
+    }
+
+    #[inline(always)]
+    pub fn set_version_le(&mut self, ver_le: u32) {
+        self.ctx.set_version_le(ver_le);
+        self.midstate = self.ctx.compute_midstate();
+    }
+
+    #[inline(always)]
+    pub fn set_nonce_be(&mut self, nonce_be: u32) {
+        self.ctx.set_nonce_be(nonce_be);
+    }
+
+    #[esp_hal::ram]
+    fn record_health(&mut self, confirmed: bool) {
+        self.health_hits = self.health_hits.wrapping_add(1);
+        if !confirmed {
+            self.health_bad = self.health_bad.wrapping_add(1);
+        }
+        if self.health_hits >= 256 {
+            if self.health_bad >= 8 {
+                let tier = HW_LOOP_TIER.load(Ordering::Relaxed);
+                if tier < 2 {
+                    HW_LOOP_TIER.store(tier + 1, Ordering::Relaxed);
+                }
+            }
+            self.health_hits = 0;
+            self.health_bad = 0;
+        }
+    }
+}
+
+/// Pipelined HW SHA-256d miner running continuously across the full `count` budget in IRAM,
+/// verifying every 16-bit candidate via IRAM midstate SHA-256d and invoking `on_hit` without
+/// exiting `HW_RUN_PTR` or polling `BUSY` between hits. Flushes completed hashes to `hw_hashes`
+/// on every hit (~67 ms) and at chunk exit so 1-second UI readouts stay smooth without chunk aliasing.
 #[esp_hal::ram]
-pub fn mine_chunk_hw_ctx(
+pub fn mine_chunk_hw_ctx<F>(
     _sha_guard: &mut esp_hal::sha::Sha<'_>,
-    ctx: &mut PlCtx,
-    header: &[u8; 80],
+    sctx: &mut StaticPlCtx,
     count: u32,
-) -> (Option<(u32, [u8; 32])>, u32) {
-    ctx.budget = count;
-    ctx.run = 1;
+    hw_hashes: &AtomicU32,
+    mut on_hit: F,
+) -> u32
+where
+    F: FnMut(u32, &[u8; 32]),
+{
+    sctx.ctx.budget = count;
+    sctx.ctx.run = 1;
+    let mut prev_budget = count;
+    let tail12_be = [sctx.ctx.hdr[16], sctx.ctx.hdr[17], sctx.ctx.hdr[18]];
 
     unsafe {
         while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
-        HW_RUN_PTR.store(&raw mut ctx.run, Ordering::Release);
-        let hit = cyd_hw_mine_v2(SHA_TEXT_BASE as *mut u32, ctx as *mut PlCtx);
+        HW_RUN_PTR.store(&raw mut sctx.ctx.run, Ordering::Release);
+        while sctx.ctx.run != 0 && sctx.ctx.budget > 0 {
+            let pl_fn = active_pl_fn(HW_LOOP_TIER.load(Ordering::Relaxed));
+            let hit = pl_fn(SHA_TEXT_BASE as *mut u32, sctx.ctx as *mut PlCtx);
+            let cur_budget = sctx.ctx.budget;
+            let step = prev_budget.saturating_sub(cur_budget);
+            if step > 0 {
+                hw_hashes.fetch_add(step, Ordering::Relaxed);
+                prev_budget = cur_budget;
+            }
+            if hit == 0 {
+                break;
+            }
+            let nonce_be = sctx.ctx.nonce.wrapping_sub(1);
+            let hash = sha256d_midstate(&sctx.midstate, &tail12_be, nonce_be);
+            if hash[30] == 0 && hash[31] == 0 {
+                sctx.record_health(true);
+                on_hit(nonce_be.swap_bytes(), &hash);
+            } else {
+                HW_FALSE_HITS.fetch_add(1, Ordering::Relaxed);
+                sctx.record_health(false);
+            }
+        }
         HW_RUN_PTR.store(core::ptr::null_mut(), Ordering::Release);
+        let rem = prev_budget.saturating_sub(sctx.ctx.budget);
+        if rem > 0 {
+            hw_hashes.fetch_add(rem, Ordering::Relaxed);
+        }
+        count.saturating_sub(sctx.ctx.budget)
+    }
+}
+
+/// Pipelined HW SHA-256d miner starting at explicit little-endian `start_nonce` (for boot self-test).
+pub fn mine_chunk_hw(
+    _sha_guard: &mut esp_hal::sha::Sha<'_>,
+    header: &[u8; 80],
+    start_nonce: u32,
+    count: u32,
+) -> (Option<(u32, [u8; 32])>, u32) {
+    let mut ctx = PlCtx::from_header(header);
+    ctx.nonce = start_nonce.swap_bytes();
+    ctx.budget = count;
+    ctx.run = 1;
+    let mid = ctx.compute_midstate();
+    let tail12_be = [ctx.hdr[16], ctx.hdr[17], ctx.hdr[18]];
+    unsafe {
+        while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
+        let pl_fn = active_pl_fn(HW_LOOP_TIER.load(Ordering::Relaxed));
+        let hit = pl_fn(SHA_TEXT_BASE as *mut u32, &mut ctx as *mut PlCtx);
         let done = count.saturating_sub(ctx.budget);
         if hit != 0 {
-            let hit_nonce = ctx.nonce.wrapping_sub(1).swap_bytes();
-            let mut verify_hdr = *header;
-            verify_hdr[76..80].copy_from_slice(&hit_nonce.to_le_bytes());
-            let hash = sha256d(&verify_hdr);
+            let nonce_be = ctx.nonce.wrapping_sub(1);
+            let hash = sha256d_midstate(&mid, &tail12_be, nonce_be);
             if hash[30] == 0 && hash[31] == 0 {
-                return (Some((hit_nonce, hash)), done);
+                return (Some((nonce_be.swap_bytes(), hash)), done);
             }
             HW_FALSE_HITS.fetch_add(1, Ordering::Relaxed);
         }
@@ -569,17 +786,21 @@ pub fn mine_chunk_hw_ctx(
     }
 }
 
-/// Pipelined HW SHA-256d miner starting at explicit little-endian `start_nonce` (for self-tests).
-#[esp_hal::ram]
-pub fn mine_chunk_hw(
-    sha_guard: &mut esp_hal::sha::Sha<'_>,
-    header: &[u8; 80],
-    start_nonce: u32,
-    count: u32,
-) -> (Option<(u32, [u8; 32])>, u32) {
-    let mut ctx = PlCtx::from_header(header);
-    ctx.nonce = start_nonce.swap_bytes();
-    mine_chunk_hw_ctx(sha_guard, &mut ctx, header, count)
+/// Conservative upper bound on the top 64-bit little-endian word (`hash[24..32]`) for any hash
+/// that could meet `pool_diff` (or any Bitcoin `nbits` block target). Used to skip `f64` math and
+/// cross-core `critical_section` locks on >99.9% of 16-bit HW candidates.
+pub fn pool_diff_top64_thresh(pool_diff: f64) -> u64 {
+    // DIFF1 >> 192 = 0x0000_0000_FFFF_0000 = 4_294_901_760
+    const DIFF1_TOP64: f64 = 4_294_901_760.0;
+    if !pool_diff.is_finite() || pool_diff <= 0.0001 {
+        return u64::MAX;
+    }
+    let thresh = (DIFF1_TOP64 / pool_diff) + 2.0;
+    if thresh >= (u64::MAX as f64) {
+        u64::MAX
+    } else {
+        (thresh as u64).max(0x0000_0000_FFFF_0002)
+    }
 }
 
 /// Convert a 32-byte SHA-256d hash (little-endian 256-bit integer as used by Bitcoin)
