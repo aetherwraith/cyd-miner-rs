@@ -31,14 +31,14 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 - [x] **Screen Timeout & Touch-to-Wake:** Configurable idle timeout turning backlight PWM to `0%` (and skipping SPI draws while off), waking cleanly on touch or `BOOT` button (`GPIO0`).
 - [x] **RGB LED Modes & Share Flash:** `GPIO4`/`17`/`16` status modes (breathing/solid/off) and brief emerald/gold flash on accepted shares.
 
-### `v0.3.0` — Async Web Server, REST API & Fleet Interop
-- [ ] **Embedded HTTP Server (`picoserve` / `edge-http`):** `no_std` async server on port `80` over `embassy-net`.
-- [ ] **NerdMiner-Compatible Endpoints:**
+### `v0.3.0` — Async Web Server, REST API & Fleet Interop (Done ✅)
+- [x] **Embedded HTTP Server (`embassy-net` TCP):** Lightweight `no_std` async HTTP/1.1 server on port `80` (2 concurrent handlers).
+- [x] **NerdMiner-Compatible Endpoints:**
   - `GET /probe` (lightweight identity/version/hashrate/boardModel JSON for fleet scanners & Wotcha)
   - `GET /api/status` (full telemetry JSON)
   - `GET` / `POST /api/config` (live settings update without reboot)
-  - `POST /api/identify` (10s RGB strobe + screen locator banner)
-- [ ] **Gzipped Web Dashboard (`/`):** Live SSE or polling monitor + settings form, matching the `cyd-miner-rs` dark theme.
+  - `POST /api/identify` (10s RGB strobe + screen locator)
+- [x] **Web Dashboard (`/`):** Dark-mode live monitor + settings form, matching the `cyd-miner-rs` theme.
 
 ### `v0.4.0` — Discovery, Live Chain Data & MQTT
 - [ ] **Zero-Touch mDNS:** Advertise `<hostname>.local` and `_nerdminer._tcp` on LAN.

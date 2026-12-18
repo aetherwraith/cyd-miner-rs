@@ -18,6 +18,7 @@ use cyd_miner_rs::stratum::{
     format_subscribe, parse_line,
 };
 use cyd_miner_rs::ui::{ScreenTab, UiSnapshot, draw_full, draw_update};
+use cyd_miner_rs::web::{WebAction, WebTelemetry, apply_config_patch, run_http_server};
 use embassy_executor::Spawner;
 use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::TcpSocket;
@@ -119,6 +120,7 @@ static FLASH_PAUSE: AtomicBool = AtomicBool::new(false);
 static CORE1_PAUSED: AtomicBool = AtomicBool::new(false);
 static BRIGHTNESS_PCT: AtomicU32 = AtomicU32::new(25);
 static BRIGHTNESS_DIRTY: AtomicBool = AtomicBool::new(false);
+static IDENTIFY_REQ: AtomicBool = AtomicBool::new(false);
 
 #[esp_hal::ram]
 fn park_core1_in_iram() {
@@ -128,11 +130,13 @@ fn park_core1_in_iram() {
 }
 
 static SHARED_CFG: Mutex<CriticalSectionRawMutex, Option<MinerConfig>> = Mutex::new(None);
+static SHARED_TELEMETRY: Mutex<CriticalSectionRawMutex, Option<WebTelemetry>> = Mutex::new(None);
+static PENDING_WEB_PATCH: Mutex<CriticalSectionRawMutex, Option<String<512>>> = Mutex::new(None);
 static CURRENT_WORK: Mutex<CriticalSectionRawMutex, Option<PreparedWork>> = Mutex::new(None);
 static SHARE_QUEUE: Mutex<CriticalSectionRawMutex, Vec<ShareSubmit, 8>> = Mutex::new(Vec::new());
 
 static mut APP_CORE_STACK: CoreStack<8192> = CoreStack::new();
-static NET_RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+static NET_RESOURCES: StaticCell<StackResources<6>> = StaticCell::new();
 
 fn update_best_diff(hash: &[u8; 32]) -> f64 {
     let diff = hash_to_difficulty(hash);
@@ -292,6 +296,37 @@ async fn wifi_task(mut controller: WifiController<'static>) {
             }
         }
     }
+}
+
+#[embassy_executor::task(pool_size = 2)]
+async fn http_task(stack: Stack<'static>) {
+    run_http_server(
+        stack,
+        || {
+            let tel = SHARED_TELEMETRY
+                .try_lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_default();
+            let cfg = SHARED_CFG
+                .try_lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_default();
+            (tel, cfg)
+        },
+        |action| match action {
+            WebAction::UpdateConfig { patch_json } => {
+                if let Ok(mut guard) = PENDING_WEB_PATCH.try_lock() {
+                    *guard = Some(patch_json);
+                }
+            }
+            WebAction::Identify => {
+                IDENTIFY_REQ.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .await
 }
 
 #[embassy_executor::task]
@@ -854,6 +889,8 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(wifi_task(wifi_ctrl).expect("spawn wifi"));
     spawner.spawn(sntp_task(stack).expect("spawn sntp"));
     spawner.spawn(stratum_task(stack).expect("spawn stratum"));
+    spawner.spawn(http_task(stack).expect("spawn http0"));
+    spawner.spawn(http_task(stack).expect("spawn http1"));
 
     let default_hdr = genesis_header();
 
@@ -919,6 +956,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_best_save = Instant::now();
     let mut screen_on = true;
     let mut share_flash_until: Option<Instant> = None;
+    let mut identify_until: Option<Instant> = None;
     let mut last_sw = 0u32;
     let mut last_hw = 0u32;
     let start_time = Instant::now();
@@ -973,7 +1011,23 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
 
-        // Persist config to flash if updated via CLI
+        // Apply web config patch if received
+        if let Ok(mut pguard) = PENDING_WEB_PATCH.try_lock() {
+            if let Some(patch_json) = pguard.take() {
+                match apply_config_patch(&mut cfg, &patch_json) {
+                    Ok(net_changed) => {
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                        if net_changed {
+                            WIFI_RECONNECT.store(true, Ordering::Relaxed);
+                        }
+                        info!("Applied web config patch (net_changed={})", net_changed);
+                    }
+                    Err(_) => warn!("Invalid web config JSON"),
+                }
+            }
+        }
+
+        // Persist config to flash if updated via CLI or Web
         if CONFIG_DIRTY.swap(false, Ordering::AcqRel) {
             {
                 let mut guard = SHARED_CFG.lock().await;
@@ -1040,11 +1094,37 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
 
-        // RGB LED: brief bright emerald flash on accepted share, else subtle status
+        // RGB LED: 10s identify strobe, brief emerald flash on accepted share, else subtle status
+        if IDENTIFY_REQ.swap(false, Ordering::AcqRel) {
+            identify_until = Some(Instant::now() + Duration::from_secs(10));
+            last_activity = Instant::now();
+            if !screen_on {
+                screen_on = true;
+                let _ = bl_ch.set_duty(BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8);
+                let _ = draw_full(&mut display, &snap);
+            }
+        }
         if SHARE_FLASH.swap(false, Ordering::AcqRel) {
             share_flash_until = Some(Instant::now() + Duration::from_millis(350));
         }
-        if !cfg.led_enabled {
+        if let Some(until) = identify_until {
+            if Instant::now() < until {
+                let phase = (Instant::now().as_millis() / 150) % 2 == 0;
+                if phase {
+                    // Cyan strobe
+                    led_r.set_high();
+                    led_g.set_low();
+                    led_b.set_low();
+                } else {
+                    // White strobe
+                    led_r.set_low();
+                    led_g.set_low();
+                    led_b.set_low();
+                }
+            } else {
+                identify_until = None;
+            }
+        } else if !cfg.led_enabled {
             led_r.set_high();
             led_g.set_high();
             led_b.set_high();
@@ -1134,6 +1214,31 @@ async fn main(spawner: Spawner) -> ! {
             }
             snap.history_khs.rotate_left(1);
             snap.history_khs[23] = snap.total_khs as u16;
+
+            if let Ok(mut tguard) = SHARED_TELEMETRY.try_lock() {
+                *tguard = Some(WebTelemetry {
+                    worker: snap.worker.clone(),
+                    ip_str: snap.ip_str.clone(),
+                    pool_host: snap.pool_host.clone(),
+                    pool_port: snap.pool_port,
+                    wifi_connected: snap.wifi_connected,
+                    pool_connected: snap.pool_connected,
+                    using_backup: snap.using_backup,
+                    total_khs: snap.total_khs,
+                    hw_khs: snap.hw_khs,
+                    sw_khs: snap.sw_khs,
+                    shares_ok: snap.shares_ok,
+                    shares_rej: snap.shares_rej,
+                    session_best: snap.session_best,
+                    best_diff: snap.best_diff,
+                    pool_diff: snap.pool_diff,
+                    pool_ping_ms: snap.pool_ping_ms,
+                    jobs_recv: snap.jobs_recv,
+                    uptime_secs: snap.uptime_secs,
+                    brightness: BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8,
+                    screen_on,
+                });
+            }
 
             info!(
                 "Rate: {:.1} KH/s (HW {:.1} + SW {:.1}) | WiFi={} Pool={} | Shares={}/{}",
