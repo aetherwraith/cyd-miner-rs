@@ -9,7 +9,11 @@
 
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::net::Ipv4Addr;
+use cyd_miner_rs::chain::{ChainStats, run_chain_task};
 use cyd_miner_rs::config::{MinerConfig, load_config, save_config};
+use cyd_miner_rs::mdns::run_mdns_responder;
+use cyd_miner_rs::mqtt::{MqttCmd, run_mqtt_client};
 use cyd_miner_rs::sha256_miner::{
     PreparedHeader, hash_to_difficulty, mine_chunk_hw, mine_chunk_sw, sha256d,
 };
@@ -121,6 +125,11 @@ static CORE1_PAUSED: AtomicBool = AtomicBool::new(false);
 static BRIGHTNESS_PCT: AtomicU32 = AtomicU32::new(25);
 static BRIGHTNESS_DIRTY: AtomicBool = AtomicBool::new(false);
 static IDENTIFY_REQ: AtomicBool = AtomicBool::new(false);
+static UDP_CELEBRATE_TX: AtomicBool = AtomicBool::new(false);
+static BLOCK_HEIGHT: AtomicU32 = AtomicU32::new(0);
+static FAST_FEE_SAT: AtomicU32 = AtomicU32::new(0);
+static BTC_PRICE: AtomicU32 = AtomicU32::new(0);
+static SCREEN_CMD: AtomicU32 = AtomicU32::new(0); // 1=on, 2=off
 
 #[esp_hal::ram]
 fn park_core1_in_iram() {
@@ -136,7 +145,7 @@ static CURRENT_WORK: Mutex<CriticalSectionRawMutex, Option<PreparedWork>> = Mute
 static SHARE_QUEUE: Mutex<CriticalSectionRawMutex, Vec<ShareSubmit, 8>> = Mutex::new(Vec::new());
 
 static mut APP_CORE_STACK: CoreStack<8192> = CoreStack::new();
-static NET_RESOURCES: StaticCell<StackResources<6>> = StaticCell::new();
+static NET_RESOURCES: StaticCell<StackResources<10>> = StaticCell::new();
 
 fn update_best_diff(hash: &[u8; 32]) -> f64 {
     let diff = hash_to_difficulty(hash);
@@ -295,6 +304,125 @@ async fn wifi_task(mut controller: WifiController<'static>) {
                 Timer::after(Duration::from_secs(4)).await;
             }
         }
+    }
+}
+
+#[embassy_executor::task]
+async fn mdns_task(stack: Stack<'static>) {
+    run_mdns_responder(stack, || {
+        SHARED_CFG
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.worker.clone()))
+            .unwrap_or_else(|| {
+                let mut s = String::new();
+                let _ = s.push_str("cyd-rs");
+                s
+            })
+    })
+    .await
+}
+
+#[embassy_executor::task]
+async fn mqtt_task(stack: Stack<'static>) {
+    run_mqtt_client(
+        stack,
+        || {
+            let tel = SHARED_TELEMETRY
+                .try_lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_default();
+            let cfg = SHARED_CFG
+                .try_lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_default();
+            (tel, cfg)
+        },
+        |cmd| match cmd {
+            MqttCmd::Identify => IDENTIFY_REQ.store(true, Ordering::Relaxed),
+            MqttCmd::ScreenOn => SCREEN_CMD.store(1, Ordering::Relaxed),
+            MqttCmd::ScreenOff => SCREEN_CMD.store(2, Ordering::Relaxed),
+            MqttCmd::Reboot => software_reset(),
+        },
+    )
+    .await
+}
+
+#[embassy_executor::task]
+async fn chain_task(stack: Stack<'static>) {
+    run_chain_task(
+        stack,
+        || {
+            SHARED_CFG
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.currency.clone()))
+                .unwrap_or_default()
+        },
+        |st: ChainStats| {
+            BLOCK_HEIGHT.store(st.block_height, Ordering::Relaxed);
+            FAST_FEE_SAT.store(st.fast_fee_sat as u32, Ordering::Relaxed);
+            BTC_PRICE.store(st.btc_price, Ordering::Relaxed);
+        },
+    )
+    .await
+}
+
+#[embassy_executor::task]
+async fn udp_celebration_task(stack: Stack<'static>) {
+    let mut rx_meta = [PacketMetadata::EMPTY; 2];
+    let mut rx_buf = [0u8; 256];
+    let mut tx_meta = [PacketMetadata::EMPTY; 2];
+    let mut tx_buf = [0u8; 256];
+    let mut msg: String<128> = String::new();
+    let mut pkt = [0u8; 192];
+
+    loop {
+        if !stack.is_link_up() {
+            Timer::after(Duration::from_secs(2)).await;
+            continue;
+        }
+        stack.wait_config_up().await;
+
+        let mut sock = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+        if sock.bind(33339).is_err() {
+            Timer::after(Duration::from_secs(5)).await;
+            continue;
+        }
+
+        loop {
+            if !stack.is_link_up() {
+                break;
+            }
+            if UDP_CELEBRATE_TX.swap(false, Ordering::AcqRel) {
+                let host = SHARED_CFG
+                    .try_lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|c| c.worker.clone()))
+                    .unwrap_or_default();
+                msg.clear();
+                let _ = write!(
+                    msg,
+                    "{{\"event\":\"share\",\"host\":\"{}\",\"best\":{:.2}}}",
+                    host,
+                    (SESSION_BEST_MILLI.load(Ordering::Relaxed) as f64) / 1000.0
+                );
+                let _ = sock
+                    .send_to(msg.as_bytes(), (Ipv4Addr::BROADCAST, 33339))
+                    .await;
+            }
+
+            if let Ok(Ok((n, _))) =
+                embassy_time::with_timeout(Duration::from_millis(200), sock.recv_from(&mut pkt)).await
+            {
+                if n > 0 {
+                    SHARE_FLASH.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        Timer::after(Duration::from_secs(2)).await;
     }
 }
 
@@ -575,6 +703,7 @@ async fn stratum_task(stack: Stack<'static>) {
                                         if accepted {
                                             SHARES_OK.fetch_add(1, Ordering::Relaxed);
                                             SHARE_FLASH.store(true, Ordering::Relaxed);
+                                            UDP_CELEBRATE_TX.store(true, Ordering::Relaxed);
                                             info!("Share #{} ACCEPTED!", id);
                                         } else {
                                             SHARES_REJ.fetch_add(1, Ordering::Relaxed);
@@ -616,6 +745,8 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
             esp_println::println!("  set tz <hours>");
             esp_println::println!("  set timeout <mins>");
             esp_println::println!("  set led <on|off>");
+            esp_println::println!("  set mqtt <host> <port> [topic]");
+            esp_println::println!("  set currency <gbp|usd|eur>");
             esp_println::println!("  save");
             esp_println::println!("  reboot");
         }
@@ -743,7 +874,36 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
                     esp_println::println!("ERR: usage: set led <on|off>");
                 }
             }
-            _ => esp_println::println!("ERR: unknown set target (wifi|pool|backup|brightness|tz|timeout|led)"),
+            Some("mqtt") => {
+                if let (Some(host), Some(port_s)) = (parts.next(), parts.next()) {
+                    if let Ok(port) = port_s.parse::<u16>() {
+                        cfg.mqtt_host.clear();
+                        let _ = cfg.mqtt_host.push_str(host);
+                        cfg.mqtt_port = port;
+                        if let Some(t) = parts.next() {
+                            cfg.mqtt_topic.clear();
+                            let _ = cfg.mqtt_topic.push_str(t);
+                        }
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                        esp_println::println!("OK: MQTT {}:{}", cfg.mqtt_host, port);
+                    } else {
+                        esp_println::println!("ERR: invalid port");
+                    }
+                } else {
+                    esp_println::println!("ERR: usage: set mqtt <host> <port> [topic]");
+                }
+            }
+            Some("currency") => {
+                if let Some(c) = parts.next() {
+                    cfg.currency.clear();
+                    let _ = cfg.currency.push_str(c);
+                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                    esp_println::println!("OK: Currency {}", cfg.currency);
+                } else {
+                    esp_println::println!("ERR: usage: set currency <gbp|usd|eur>");
+                }
+            }
+            _ => esp_println::println!("ERR: unknown set target (wifi|pool|backup|brightness|tz|timeout|led|mqtt|currency)"),
         },
         "save" => {
             CONFIG_DIRTY.store(true, Ordering::Relaxed);
@@ -891,6 +1051,10 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(stratum_task(stack).expect("spawn stratum"));
     spawner.spawn(http_task(stack).expect("spawn http0"));
     spawner.spawn(http_task(stack).expect("spawn http1"));
+    spawner.spawn(mdns_task(stack).expect("spawn mdns"));
+    spawner.spawn(mqtt_task(stack).expect("spawn mqtt"));
+    spawner.spawn(chain_task(stack).expect("spawn chain"));
+    spawner.spawn(udp_celebration_task(stack).expect("spawn udp33339"));
 
     let default_hdr = genesis_header();
 
@@ -1054,6 +1218,21 @@ async fn main(spawner: Spawner) -> ! {
         if BRIGHTNESS_DIRTY.swap(false, Ordering::AcqRel) {
             let pct = BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8;
             let _ = bl_ch.set_duty(pct);
+        }
+
+        // MQTT remote screen command
+        match SCREEN_CMD.swap(0, Ordering::AcqRel) {
+            1 if !screen_on => {
+                screen_on = true;
+                last_activity = Instant::now();
+                let _ = bl_ch.set_duty(BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8);
+                let _ = draw_full(&mut display, &snap);
+            }
+            2 if screen_on => {
+                screen_on = false;
+                let _ = bl_ch.set_duty(0);
+            }
+            _ => {}
         }
 
         // BOOT button (GPIO0) toggles screen on/off
@@ -1237,6 +1416,9 @@ async fn main(spawner: Spawner) -> ! {
                     uptime_secs: snap.uptime_secs,
                     brightness: BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8,
                     screen_on,
+                    block_height: BLOCK_HEIGHT.load(Ordering::Relaxed),
+                    fast_fee_sat: FAST_FEE_SAT.load(Ordering::Relaxed) as u16,
+                    btc_price: BTC_PRICE.load(Ordering::Relaxed),
                 });
             }
 

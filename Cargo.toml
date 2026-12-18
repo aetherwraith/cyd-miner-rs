@@ -2,7 +2,7 @@
 edition      = "2024"
 name         = "cyd-miner-rs"
 rust-version = "1.100"
-version      = "0.3.0"
+version      = "0.4.0"
 
 [[bin]]
 name = "cyd-miner-rs"
@@ -27,6 +27,7 @@ embassy-net = { version = "0.9.1", features = [
   "dns",
   "log",
   "medium-ethernet",
+  "multicast",
   "tcp",
   "udp",
 ] }
@@ -63,6 +64,8 @@ embedded-storage = "0.3.1"
 heapless         = "0.8.0"
 serde            = { version = "1.0", default-features = false, features = ["derive"] }
 serde-json-core  = "0.6.0"
+embedded-tls     = { version = "0.19.0", default-features = false }
+rand_core        = { version = "0.6.4", default-features = false }
 
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html

@@ -24,6 +24,16 @@ fn default_led_enabled() -> bool {
     true
 }
 
+fn default_mqtt_port() -> u16 {
+    1883
+}
+
+fn default_currency() -> String<8> {
+    let mut s = String::new();
+    let _ = s.push_str("gbp");
+    s
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MinerConfig {
     pub ssid: String<32>,
@@ -48,6 +58,14 @@ pub struct MinerConfig {
     pub screen_timeout_mins: u8,
     #[serde(default = "default_led_enabled")]
     pub led_enabled: bool,
+    #[serde(default)]
+    pub mqtt_host: String<64>,
+    #[serde(default = "default_mqtt_port")]
+    pub mqtt_port: u16,
+    #[serde(default)]
+    pub mqtt_topic: String<40>,
+    #[serde(default = "default_currency")]
+    pub currency: String<8>,
 }
 
 impl Default for MinerConfig {
@@ -79,6 +97,10 @@ impl Default for MinerConfig {
             tz_offset_mins: 0,
             screen_timeout_mins: 0,
             led_enabled: true,
+            mqtt_host: String::new(),
+            mqtt_port: 1883,
+            mqtt_topic: String::new(),
+            currency: default_currency(),
         }
     }
 }

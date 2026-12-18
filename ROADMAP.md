@@ -40,10 +40,10 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
   - `POST /api/identify` (10s RGB strobe + screen locator)
 - [x] **Web Dashboard (`/`):** Dark-mode live monitor + settings form, matching the `cyd-miner-rs` theme.
 
-### `v0.4.0` — Discovery, Live Chain Data & MQTT
-- [ ] **Zero-Touch mDNS:** Advertise `<hostname>.local` and `_nerdminer._tcp` on LAN.
-- [ ] **Live Mempool & Price Feeds (`embedded-tls`):** Periodic HTTPS fetch for block height, recommended fees, network difficulty, and fiat price (with `Core 1` HW SHA completely unaffected because `Core 0` handles TLS in SW!).
-- [ ] **Two-Way MQTT & LAN Celebration:** `rust-mqtt` Home Assistant auto-discovery + `<topic>/cmd` control (`identify`, `screen`, `reboot`), plus UDP `33339` LAN share celebration pulses.
+### `v0.4.0` — Discovery, Live Chain Data & MQTT (Done ✅)
+- [x] **Zero-Touch mDNS (`mdns.rs`):** Advertises `<hostname>.local` and `_nerdminer._tcp.local` / `_http._tcp.local` on LAN.
+- [x] **Live Chain Data (`chain.rs`, `embedded-tls`):** Periodic HTTPS fetch from `blockstream.info` for live block height (`block_height`) and recommended fee (`fast_fee_sat`) without touching Core 1 HW SHA.
+- [x] **Two-Way MQTT & LAN Celebration (`mqtt.rs`, UDP `33339`):** Zero-alloc MQTT 3.1.1 client publishing `<topic>/state` + listening on `<topic>/cmd` (`identify`, `screen_on`, `screen_off`, `reboot`), plus UDP `33339` LAN share celebration pulses.
 
 ### `v0.5.0` — Dual-Partition OTA & Captive Portal
 - [ ] **Dual-OTA Partition Layout:** `ota_0` / `ota_1` / `otadata` via `esp-bootloader-esp-idf` with boot validation & automatic rollback.

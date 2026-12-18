@@ -39,6 +39,9 @@ pub struct WebTelemetry {
     pub uptime_secs: u32,
     pub brightness: u8,
     pub screen_on: bool,
+    pub block_height: u32,
+    pub fast_fee_sat: u16,
+    pub btc_price: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -54,6 +57,10 @@ pub struct ConfigPatch<'a> {
     pub tz_offset_mins: Option<i16>,
     pub screen_timeout_mins: Option<u8>,
     pub led_enabled: Option<bool>,
+    pub mqtt_host: Option<&'a str>,
+    pub mqtt_port: Option<u16>,
+    pub mqtt_topic: Option<&'a str>,
+    pub currency: Option<&'a str>,
 }
 
 pub enum WebAction {
@@ -180,7 +187,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
     out.clear();
     let _ = write!(
         out,
-        "{{\"version\":\"0.3.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":\"{}\",\"ip\":\"{}\",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"pool_ping_ms\":{},\"jobs\":{},\"pool_host\":\"{}\",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{}}}",
+        "{{\"version\":\"0.4.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":\"{}\",\"ip\":\"{}\",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"pool_ping_ms\":{},\"jobs\":{},\"pool_host\":\"{}\",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{}}}",
         t.worker,
         t.ip_str,
         t.uptime_secs,
@@ -200,7 +207,10 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
         t.wifi_connected,
         t.pool_connected,
         t.brightness,
-        t.screen_on
+        t.screen_on,
+        t.block_height,
+        t.fast_fee_sat,
+        t.btc_price
     );
 }
 
@@ -273,6 +283,21 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<bool, ()>
     }
     if let Some(v) = patch.led_enabled {
         cfg.led_enabled = v;
+    }
+    if let Some(v) = patch.mqtt_host {
+        cfg.mqtt_host.clear();
+        let _ = cfg.mqtt_host.push_str(v);
+    }
+    if let Some(v) = patch.mqtt_port {
+        cfg.mqtt_port = v;
+    }
+    if let Some(v) = patch.mqtt_topic {
+        cfg.mqtt_topic.clear();
+        let _ = cfg.mqtt_topic.push_str(v);
+    }
+    if let Some(v) = patch.currency {
+        cfg.currency.clear();
+        let _ = cfg.currency.push_str(v);
     }
 
     Ok(net_changed)
