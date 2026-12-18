@@ -68,6 +68,7 @@ pub struct WebTelemetry {
     pub last_share_err: String<64>,
     pub failover_reason: String<32>,
     pub failover_retry_s: u32,
+    pub safe_mode: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -145,6 +146,12 @@ pub struct ConfigPatch {
     #[serde(alias = "tempLimit")]
     pub temp_limit: Option<u8>,
     pub touch_cal: Option<[u16; 4]>,
+    #[serde(alias = "tempOffset")]
+    pub temp_offset: Option<i8>,
+    pub static_ip: Option<String<16>>,
+    pub static_gw: Option<String<16>>,
+    pub static_mask: Option<String<16>>,
+    pub static_dns: Option<String<16>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -283,7 +290,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<2048>) {
     write_json_str(out, &t.pool_host);
     let _ = write!(
         out,
-        ",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"night_dimming\":{},\"flip_display\":{},\"invert_colors\":{},\"hasDualOta\":{},\"ota_slot\":",
+        ",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"night_dimming\":{},\"flip_display\":{},\"invert_colors\":{},\"safe_mode\":{},\"hasDualOta\":{},\"ota_slot\":",
         t.pool_port,
         t.using_backup,
         t.wifi_connected,
@@ -293,6 +300,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<2048>) {
         t.night_dimming,
         t.flip_display,
         t.invert_colors,
+        t.safe_mode,
         t.has_dual_ota
     );
     write_json_str(out, t.ota_slot);
@@ -371,16 +379,25 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut String<2048>) {
     write_json_str(out, &cfg.led_mode);
     let _ = write!(
         out,
-        ",\"led_color\":\"#{:06x}\",\"led_brightness\":{},\"led_screen_off\":{},\"temp_limit\":{},\"touch_cal\":[{},{},{},{}]}}",
+        ",\"led_color\":\"#{:06x}\",\"led_brightness\":{},\"led_screen_off\":{},\"temp_limit\":{},\"temp_offset\":{},\"touch_cal\":[{},{},{},{}],\"static_ip\":",
         cfg.led_color & 0x00FF_FFFF,
         cfg.led_brightness,
         cfg.led_screen_off,
         cfg.temp_limit,
+        cfg.temp_offset,
         cfg.touch_cal[0],
         cfg.touch_cal[1],
         cfg.touch_cal[2],
         cfg.touch_cal[3]
     );
+    write_json_str(out, &cfg.static_ip);
+    let _ = out.push_str(",\"static_gw\":");
+    write_json_str(out, &cfg.static_gw);
+    let _ = out.push_str(",\"static_mask\":");
+    write_json_str(out, &cfg.static_mask);
+    let _ = out.push_str(",\"static_dns\":");
+    write_json_str(out, &cfg.static_dns);
+    let _ = out.push('}');
 }
 
 fn apply_user_split(wallet: &mut String<96>, worker: &mut String<24>, full_user: &str) -> bool {
@@ -567,7 +584,7 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> (bool, 
         cfg.night_dim = v;
     }
     if let Some(v) = patch.night_brightness {
-        cfg.night_brightness = v.clamp(1, 100);
+        cfg.night_brightness = v.min(100);
     }
     if let Some(v) = patch.night_fade_mins {
         cfg.night_fade_mins = v.min(120);
@@ -624,6 +641,21 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> (bool, 
         if cal[1] > cal[0] && cal[3] > cal[2] && cal[1] <= 4095 && cal[3] <= 4095 {
             cfg.touch_cal = cal;
         }
+    }
+    if let Some(v) = patch.temp_offset {
+        cfg.temp_offset = v.clamp(-30, 30);
+    }
+    if let Some(ref v) = patch.static_ip {
+        wifi_changed |= set_str(&mut cfg.static_ip, v);
+    }
+    if let Some(ref v) = patch.static_gw {
+        wifi_changed |= set_str(&mut cfg.static_gw, v);
+    }
+    if let Some(ref v) = patch.static_mask {
+        wifi_changed |= set_str(&mut cfg.static_mask, v);
+    }
+    if let Some(ref v) = patch.static_dns {
+        wifi_changed |= set_str(&mut cfg.static_dns, v);
     }
 
     (wifi_changed, pool_changed)
@@ -736,11 +768,12 @@ async fn write_http_response(
     write_http_response_inner(sock, status, content_type, false, body).await;
 }
 
-pub async fn run_http_server<F, C, S, G, H, U>(
+pub async fn run_http_server<F, C, S, W, G, H, U>(
     stack: Stack<'static>,
     get_tel: F,
     get_cfg: C,
     get_scan: S,
+    mut do_scan: W,
     mut on_action: G,
     mut on_ota: H,
     mut on_ota_url: U,
@@ -749,6 +782,7 @@ where
     F: Fn() -> WebTelemetry,
     C: Fn() -> MinerConfig,
     S: Fn() -> String<512>,
+    W: AsyncFnMut() -> String<512>,
     G: FnMut(WebAction),
     H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>, Option<[u8; 32]>) -> Result<usize, &'static str>,
     U: AsyncFnMut(&str, Option<[u8; 32]>) -> Result<usize, &'static str>,
@@ -1084,6 +1118,16 @@ where
                 }
                 ("GET", "/api/wifi/scan") => {
                     let scan = get_scan();
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        scan.as_bytes(),
+                    )
+                    .await;
+                }
+                ("POST", "/api/wifi/scan") => {
+                    let scan = do_scan().await;
                     write_http_response(
                         &mut sock,
                         "200 OK",

@@ -659,3 +659,294 @@ fn parse_notify_params(arr: &str) -> Option<StratumJob> {
     job.clean_jobs = cur.contains("true");
     Some(job)
 }
+
+struct NotifyStream {
+    job: StratumJob,
+    field: u8,
+    in_str: bool,
+    esc: bool,
+    in_merkle: bool,
+    merkle_buf: [u8; 32],
+    hex_half: Option<u8>,
+    pos: usize,
+    cb1_chunk: [u8; 64],
+    cb1_len: usize,
+    clean_buf: [u8; 8],
+    clean_len: usize,
+    failed: bool,
+}
+
+impl NotifyStream {
+    fn new() -> Self {
+        Self {
+            job: StratumJob::default(),
+            field: 0,
+            in_str: false,
+            esc: false,
+            in_merkle: false,
+            merkle_buf: [0u8; 32],
+            hex_half: None,
+            pos: 0,
+            cb1_chunk: [0u8; 64],
+            cb1_len: 0,
+            clean_buf: [0u8; 8],
+            clean_len: 0,
+            failed: false,
+        }
+    }
+
+    fn feed(&mut self, b: u8) {
+        if self.failed || self.field >= 9 {
+            return;
+        }
+        if !self.in_str {
+            match b {
+                b'"' => {
+                    if self.field != 4 || self.in_merkle {
+                        self.in_str = true;
+                        self.esc = false;
+                        self.hex_half = None;
+                        self.pos = 0;
+                    }
+                }
+                b'[' if self.field == 4 && !self.in_merkle => {
+                    self.in_merkle = true;
+                }
+                b']' if self.field == 4 && self.in_merkle => {
+                    self.in_merkle = false;
+                    self.field = 5;
+                }
+                b']' | b'}' if self.field == 8 => {
+                    self.field = 9;
+                }
+                _ if self.field == 8 && b.is_ascii_alphabetic() => {
+                    if self.clean_len < self.clean_buf.len() {
+                        self.clean_buf[self.clean_len] = b;
+                        self.clean_len += 1;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.esc {
+            self.esc = false;
+            return;
+        }
+        if b == b'\\' {
+            self.esc = true;
+            return;
+        }
+        if b == b'"' {
+            if self.hex_half.is_some() {
+                self.failed = true;
+            }
+            match self.field {
+                0 => {
+                    if self.job.job_id.is_empty() {
+                        self.failed = true;
+                    }
+                    self.field = 1;
+                }
+                1 => {
+                    if self.pos != 32 {
+                        self.failed = true;
+                    }
+                    self.field = 2;
+                }
+                2 => {
+                    if self.cb1_len > 0 {
+                        self.job.coinb1_state.update(&self.cb1_chunk[..self.cb1_len]);
+                        self.cb1_len = 0;
+                    }
+                    self.field = 3;
+                }
+                3 => self.field = 4,
+                4 => {
+                    if self.pos == 32 {
+                        let _ = self.job.merkle_branches.push(self.merkle_buf);
+                    }
+                }
+                5 => {
+                    if self.pos != 4 {
+                        self.failed = true;
+                    }
+                    self.field = 6;
+                }
+                6 => {
+                    if self.pos != 4 {
+                        self.failed = true;
+                    }
+                    self.field = 7;
+                }
+                7 => {
+                    if self.pos != 4 {
+                        self.failed = true;
+                    }
+                    self.field = 8;
+                }
+                _ => {}
+            }
+            self.in_str = false;
+            return;
+        }
+
+        match self.field {
+            0 => {
+                if self.job.job_id.push(b as char).is_err() {
+                    self.failed = true;
+                }
+            }
+            1..=7 => {
+                if self.field == 7 && self.job.ntime_hex.push(b as char).is_err() {
+                    self.failed = true;
+                    return;
+                }
+                let Ok(n) = hex_nibble(b) else {
+                    self.failed = true;
+                    return;
+                };
+                if let Some(hi) = self.hex_half.take() {
+                    let byte = (hi << 4) | n;
+                    match self.field {
+                        1 => {
+                            if self.pos >= 32 {
+                                self.failed = true;
+                            } else {
+                                self.job.prevhash[self.pos] = byte;
+                                self.pos += 1;
+                            }
+                        }
+                        2 => {
+                            self.cb1_chunk[self.cb1_len] = byte;
+                            self.cb1_len += 1;
+                            if self.cb1_len == self.cb1_chunk.len() {
+                                self.job.coinb1_state.update(&self.cb1_chunk);
+                                self.cb1_len = 0;
+                            }
+                        }
+                        3 => {
+                            if self.job.coinb2.push(byte).is_err() {
+                                self.failed = true;
+                            }
+                        }
+                        4 => {
+                            if self.pos >= 32 {
+                                self.failed = true;
+                            } else {
+                                self.merkle_buf[self.pos] = byte;
+                                self.pos += 1;
+                            }
+                        }
+                        5 => {
+                            if self.pos >= 4 {
+                                self.failed = true;
+                            } else {
+                                self.job.version[self.pos] = byte;
+                                self.pos += 1;
+                            }
+                        }
+                        6 => {
+                            if self.pos >= 4 {
+                                self.failed = true;
+                            } else {
+                                self.job.nbits[self.pos] = byte;
+                                self.pos += 1;
+                            }
+                        }
+                        7 => {
+                            if self.pos >= 4 {
+                                self.failed = true;
+                            } else {
+                                self.job.ntime[self.pos] = byte;
+                                self.pos += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.hex_half = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> Option<StratumJob> {
+        if self.failed || self.field < 8 {
+            return None;
+        }
+        self.job.clean_jobs = self.clean_buf[..self.clean_len].eq_ignore_ascii_case(b"true");
+        Some(self.job)
+    }
+}
+
+/// Incremental line decoder that streams arbitrary-length `mining.notify` coinbases without large RAM buffers.
+pub struct StratumLineDecoder {
+    line_buf: String<2048>,
+    notify: Option<NotifyStream>,
+    discard: bool,
+}
+
+impl Default for StratumLineDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StratumLineDecoder {
+    pub const fn new() -> Self {
+        Self {
+            line_buf: String::new(),
+            notify: None,
+            discard: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.line_buf.clear();
+        self.notify = None;
+        self.discard = false;
+    }
+
+    pub fn feed_byte(&mut self, b: u8, conf_id: u32, sub_id: u32) -> Option<StratumEvent> {
+        if b == b'\n' {
+            if let Some(ns) = self.notify.take() {
+                self.line_buf.clear();
+                self.discard = false;
+                return Some(ns.finish().map_or(StratumEvent::Unknown, StratumEvent::Notify));
+            }
+            if self.discard {
+                self.discard = false;
+                self.line_buf.clear();
+                return None;
+            }
+            let ev = parse_line(&self.line_buf, conf_id, sub_id);
+            self.line_buf.clear();
+            return Some(ev);
+        }
+
+        if let Some(ref mut ns) = self.notify {
+            ns.feed(b);
+            return None;
+        }
+        if self.discard || !b.is_ascii() {
+            return None;
+        }
+        if self.line_buf.push(b as char).is_err() {
+            self.discard = true;
+            self.line_buf.clear();
+            return None;
+        }
+        if b == b'[' && self.line_buf.len() < 160 {
+            if find_json_str(&self.line_buf, "\"method\"") == Some("mining.notify")
+                && self.line_buf.contains("\"params\"")
+            {
+                self.notify = Some(NotifyStream::new());
+                self.line_buf.clear();
+            }
+        }
+        None
+    }
+}

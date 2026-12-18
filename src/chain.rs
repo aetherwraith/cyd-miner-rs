@@ -330,6 +330,8 @@ where
                 )
                 .await;
             } else {
+                let mut got_h = false;
+                let mut got_fee = false;
                 https_fetch(
                     stack,
                     "blockstream.info",
@@ -341,15 +343,40 @@ where
                         if idx == 0 {
                             if let Ok(h) = body.trim().parse::<u32>() {
                                 stats.block_height = h;
+                                got_h = true;
                             }
                         } else if let Some(f) = parse_u32_field(body, "\"1\"") {
                             stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
+                            got_fee = true;
                         }
                     },
                 )
                 .await;
+                if !got_h || !got_fee {
+                    https_fetch(
+                        stack,
+                        "mempool.space",
+                        &["/api/blocks/tip/height", "/api/v1/fees/recommended"],
+                        &mut tls_rx,
+                        &mut tls_tx,
+                        &mut resp_buf,
+                        |idx, body| {
+                            if idx == 0 && !got_h {
+                                if let Ok(h) = body.trim().parse::<u32>() {
+                                    stats.block_height = h;
+                                }
+                            } else if idx == 1 && !got_fee {
+                                if let Some(f) = parse_u32_field(body, "\"fastestFee\"") {
+                                    stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                }
             }
 
+            let mut got_price = false;
             let mut path: String<48> = String::new();
             let _ = write!(path, "/v2/prices/{}-{}/spot", coin_upper, cur_upper);
             https_fetch(
@@ -362,10 +389,39 @@ where
                 |_, body| {
                     if let Some(p) = parse_u32_field(body, "\"amount\"") {
                         stats.btc_price = p;
+                        got_price = true;
                     }
                 },
             )
             .await;
+            if !got_price {
+                let cg_id = if coin == "bch" { "bitcoin-cash" } else { "bitcoin" };
+                let cg_cur = if cur_upper == "USD" {
+                    "usd"
+                } else if cur_upper == "EUR" {
+                    "eur"
+                } else {
+                    "gbp"
+                };
+                let mut cg_path: String<96> = String::new();
+                let _ = write!(cg_path, "/api/v3/simple/price?ids={}&vs_currencies={}", cg_id, cg_cur);
+                let mut cur_key: String<8> = String::new();
+                let _ = write!(cur_key, "\"{}\"", cg_cur);
+                https_fetch(
+                    stack,
+                    "api.coingecko.com",
+                    &[&cg_path],
+                    &mut tls_rx,
+                    &mut tls_tx,
+                    &mut resp_buf,
+                    |_, body| {
+                        if let Some(p) = parse_u32_field(body, cur_key.as_str()) {
+                            stats.btc_price = p;
+                        }
+                    },
+                )
+                .await;
+            }
         }
 
         if stats.block_height > 0 || stats.btc_price > 0 {

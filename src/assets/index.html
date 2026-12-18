@@ -144,6 +144,10 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_tz">Legacy Offset (mins)</label><input id="f_tz" type="number"></div>
     <div><label for="f_cur">Fiat Currency</label><select id="f_cur"><option value="gbp">GBP (&pound;)</option><option value="usd">USD ($)</option><option value="eur">EUR (&euro;)</option></select></div>
     <div><label for="f_coin">Coin Feed</label><select id="f_coin"><option value="auto">Auto (Pool / Addr)</option><option value="btc">BTC (Bitcoin)</option><option value="bch">BCH (Bitcoin Cash)</option></select></div>
+    <div><label for="f_sip">Static IPv4 (blank = DHCP)</label><input id="f_sip" placeholder="e.g. 192.168.1.50"></div>
+    <div><label for="f_sgw">Gateway IPv4</label><input id="f_sgw" placeholder="e.g. 192.168.1.1"></div>
+    <div><label for="f_smk">Subnet Mask / Prefix</label><input id="f_smk" placeholder="255.255.255.0"></div>
+    <div><label for="f_sdn">DNS IPv4</label><input id="f_sdn" placeholder="1.1.1.1"></div>
 
     <div class="sec-h"><span>MQTT (Home Assistant)</span></div>
     <div class="chk"><input id="f_mqe" type="checkbox"><label for="f_mqe" style="margin:0">MQTT Enabled</label></div>
@@ -162,11 +166,12 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_to">Screen Timeout (mins)</label><input id="f_to" type="number" min="0"></div>
     <div><label for="f_br">Brightness <span id="f_br_v">25%</span></label><input id="f_br" type="range" min="1" max="100" value="25" oninput="$('f_br_v').textContent=this.value+'%';prv({brightness:+this.value})"></div>
     <div><label for="f_tl">Thermal Limit (&deg;C, 0=off)</label><input id="f_tl" type="number" min="0" max="95" value="85"></div>
+    <div><label for="f_toff">Temp Sensor Offset (&deg;C)</label><input id="f_toff" type="number" min="-30" max="30" value="0"></div>
     <div class="chk"><input id="f_ab" type="checkbox"><label for="f_ab" style="margin:0">Auto Backlight (LDR)</label></div>
     <div class="chk"><input id="f_fl" type="checkbox"><label for="f_fl" style="margin:0">Flip Display 180&deg;</label></div>
     <div class="chk"><input id="f_inv" type="checkbox"><label for="f_inv" style="margin:0">Invert Colors</label></div>
     <div class="chk"><input id="f_nd" type="checkbox"><label for="f_nd" style="margin:0">Solar Night Dimming</label></div>
-    <div><label for="f_nbr">Night Brightness (%)</label><input id="f_nbr" type="number" min="1" max="100" value="8"></div>
+    <div><label for="f_nbr">Night Brightness (%, 0=off)</label><input id="f_nbr" type="number" min="0" max="100" value="8"></div>
     <div><label for="f_nf">Night Fade (mins)</label><input id="f_nf" type="number" min="0" max="120" value="30"></div>
     <div><label for="f_city">Location Preset (sets coords &amp; TZ)</label><select id="f_city" onchange="pickCity()"><option value="">Custom coordinates...</option></select></div>
     <div><label for="f_lat">Latitude</label><input id="f_lat" type="number" step="0.0001" onchange="syncCitySelect()"></div>
@@ -219,7 +224,7 @@ function applyTel(d){
   }else{$('btc').textContent=cn+' --'+(d.block_height?' \u2022 #'+d.block_height:'')+fee;}
   $('wk').textContent=d.hostname;
   const pill=$('st');pill.className='pill'+(d.pool_connected?(d.using_backup?' bk':''):' off');
-  $('st_t').textContent=d.pool_connected?(d.using_backup?'BACKUP'+(d.failover_retry_s?' '+d.failover_retry_s+'s':''):'POOL'):'OFFLINE';
+  $('st_t').textContent=d.safe_mode?'SAFE-MODE':d.pool_connected?(d.using_backup?'BACKUP'+(d.failover_retry_s?' '+d.failover_retry_s+'s':''):'POOL'):'OFFLINE';
   $('ota').textContent='slot: '+(d.ota_slot||'factory')+(d.wifi_rssi<0?' \u2022 '+d.wifi_rssi+'dBm':'')+(d.night_dimming?' \u2022 NIGHT':'');
   $('tmp').textContent=(d.temp_c?d.temp_c.toFixed(0)+'C':'--C')+(d.thermal_throttle?' HOT!':'')+(d.heap_min_free?' \u2022 '+Math.round(d.heap_min_free/1024)+'K min':'');
   $('up').textContent=d.uptime_s+'s';
@@ -281,6 +286,9 @@ function fillForm(c){
   $('f_lc').value=typeof lc==='number'?'#'+lc.toString(16).padStart(6,'0'):(lc||ac||'#00f2fe');
   const lb=c.led_brightness??c.ledBrightness??40;$('f_lb').value=lb;$('f_lb_v').textContent=lb+'%';
   $('f_lso').checked=!!(c.led_screen_off??c.ledScreenOff);$('f_tl').value=c.temp_limit??c.tempLimit??85;
+  $('f_toff').value=c.temp_offset??c.tempOffset??0;
+  $('f_sip').value=c.static_ip||'';$('f_sgw').value=c.static_gw||'';
+  $('f_smk').value=c.static_mask||'';$('f_sdn').value=c.static_dns||'';
   $('f_ab').checked=c.auto_brightness!==false;
   $('f_fl').checked=!!(c.flip_display??c.flipDisplay);$('f_inv').checked=!!(c.invert_colors??c.invertColors);
   $('f_nd').checked=!!(c.night_dim??c.nightDim);$('f_nbr').value=c.night_brightness??c.nightBrightness??8;
@@ -322,9 +330,9 @@ async function testPool(hId,pId,outId){
     el.textContent=d.ok?'('+d.latency_ms+'ms OK)':'('+(d.error||'fail')+')';
   }catch(e){el.textContent='(err)';}
 }
-async function loadScan(){
+async function loadScan(fresh){
   try{
-    const r=await fetch('/api/wifi/scan');const list=await r.json();
+    const r=await fetch('/api/wifi/scan',fresh?{method:'POST'}:{});const list=await r.json();
     const sel=$('f_scan');sel.innerHTML='<option value="">Nearby...</option>';
     const seen=new Set();
     list.forEach(a=>{if(a.ssid&&!seen.has(a.ssid)){seen.add(a.ssid);const o=document.createElement('option');o.value=a.ssid;o.textContent=a.ssid+' ('+a.rssi+')';sel.appendChild(o);}});
@@ -354,10 +362,13 @@ $('cfg').onsubmit=async e=>{
     led_mode:$('f_lm').value,led_color:Number.isFinite(lcNum)?lcNum:0xf2fe,
     led_brightness:Math.max(1,numOr($('f_lb').value,40)|0),led_screen_off:$('f_lso').checked,
     temp_limit:Math.max(0,Math.min(95,numOr($('f_tl').value,85)|0)),
+    temp_offset:Math.max(-30,Math.min(30,numOr($('f_toff').value,0)|0)),
+    static_ip:$('f_sip').value.trim(),static_gw:$('f_sgw').value.trim(),
+    static_mask:$('f_smk').value.trim(),static_dns:$('f_sdn').value.trim(),
     screen_timeout_mins:Math.max(0,numOr($('f_to').value,0)|0),brightness:Math.max(1,numOr($('f_br').value,25)|0),
     accent_rgb:Number.isFinite(acNum)?acNum:0xf2fe,currency:$('f_cur').value,coin:$('f_coin').value,
     auto_brightness:$('f_ab').checked,flip_display:$('f_fl').checked,invert_colors:$('f_inv').checked,
-    night_dim:$('f_nd').checked,night_brightness:Math.max(1,numOr($('f_nbr').value,8)|0),night_fade_mins:Math.max(0,numOr($('f_nf').value,30)|0),
+    night_dim:$('f_nd').checked,night_brightness:Math.max(0,Math.min(100,numOr($('f_nbr').value,8)|0)),night_fade_mins:Math.max(0,numOr($('f_nf').value,30)|0),
     latitude:numOr($('f_lat').value,51.5074),longitude:numOr($('f_lon').value,-0.1278)
   };
   if($('f_wpw').value)body.wifi_pw=$('f_wpw').value;
@@ -389,7 +400,7 @@ async function calTouch(){try{const r=await fetch('/api/touch/calibrate',{method
 async function ident(){try{const r=await fetch('/api/identify',{method:'POST'});$('msg').textContent=r.ok?'Identifying 10s...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',2500);}
 async function rebootDev(){try{const r=await fetch('/api/reboot',{method:'POST'});$('msg').textContent=r.ok?'Rebooting...':'Failed';}catch(e){$('msg').textContent='Error';}}
 async function resetDev(){if(!confirm('Factory reset WiFi & stats?'))return;try{const r=await fetch('/api/reset',{method:'POST'});$('msg').textContent=r.ok?'Resetting...':'Failed';}catch(e){$('msg').textContent='Error';}}
-loadCfg();loadCities();if(location.hostname==='192.168.4.1')loadScan();$('f_scan').onfocus=()=>loadScan();poll();startLive();
+loadCfg();loadCities();if(location.hostname==='192.168.4.1')loadScan(false);$('f_scan').onfocus=()=>loadScan(true);poll();startLive();
 </script>
 </body>
 </html>

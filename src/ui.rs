@@ -94,6 +94,8 @@ pub struct UiSnapshot {
     pub tts_secs: u32,
     pub last_share_err: String<64>,
     pub failover_reason: String<32>,
+    pub night_dim: bool,
+    pub safe_mode: bool,
 }
 
 impl Default for UiSnapshot {
@@ -152,6 +154,8 @@ impl Default for UiSnapshot {
             tts_secs: 0,
             last_share_err: String::new(),
             failover_reason: String::new(),
+            night_dim: false,
+            safe_mode: false,
         }
     }
 }
@@ -621,10 +625,13 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || p.failover_retry_s != snap.failover_retry_s
                     || p.last_share_err != snap.last_share_err
                     || p.night_dimming != snap.night_dimming
+                    || p.night_dim != snap.night_dim
+                    || p.flip_display != snap.flip_display
                     || p.ip_str != snap.ip_str
             });
             if info_dirty {
                 draw_info_values(disp, snap)?;
+                draw_info_buttons(disp, snap)?;
             }
         }
     }
@@ -780,7 +787,7 @@ fn draw_ap_setup<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot)
     let hdr = MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent);
     let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
     let mut_s = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
-    Text::new("WIFI SETUP", Point::new(158, 56), hdr).draw(disp)?;
+    Text::new(if snap.safe_mode { "SAFE-MODE AP" } else { "WIFI SETUP" }, Point::new(158, 56), hdr).draw(disp)?;
     Text::new("1. Scan QR or join:", Point::new(158, 80), mut_s).draw(disp)?;
     Text::new("cyd-miner-setup", Point::new(158, 98), txt).draw(disp)?;
     Text::new("2. Open in browser:", Point::new(158, 122), mut_s).draw(disp)?;
@@ -828,7 +835,6 @@ pub fn draw_touch_cal_target<D: DrawTarget<Color = Rgb565>>(
 fn draw_info<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     draw_card(disp, 6, 34, 308, 162)?;
     let hdr = MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent);
-    let mut_s = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
     Text::new(
         concat!("CYD-MINER-RS v", env!("CARGO_PKG_VERSION")),
         Point::new(16, 54),
@@ -836,12 +842,46 @@ fn draw_info<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     )
     .draw(disp)?;
     draw_info_values(disp, snap)?;
-    Text::new("2xTap: Tab | 2xTop: ID | Hold: Sleep", Point::new(16, 184), mut_s).draw(disp)?;
+    draw_info_buttons(disp, snap)?;
+    Ok(())
+}
+
+fn draw_info_buttons<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+    let btns = [
+        (14i32, "FLIP", snap.flip_display),
+        (88, "NIGHT", snap.night_dim),
+        (162, "BR -", false),
+        (236, "BR +", false),
+    ];
+    for (bx, label, active) in btns {
+        let bg = if active { snap.accent } else { CARD_TOP };
+        let fg = if active { BG } else { TEXT_PRIMARY };
+        let bd = if active { snap.accent } else { CARD_BORDER };
+        RoundedRectangle::with_equal_corners(
+            Rectangle::new(Point::new(bx, 164), Size::new(68, 24)),
+            Size::new(4, 4),
+        )
+        .into_styled(
+            embedded_graphics::primitives::PrimitiveStyleBuilder::new()
+                .fill_color(bg)
+                .stroke_color(bd)
+                .stroke_width(1)
+                .build(),
+        )
+        .draw(disp)?;
+        Text::with_alignment(
+            label,
+            Point::new(bx + 34, 180),
+            MonoTextStyle::new(&FONT_6X10, fg),
+            Alignment::Center,
+        )
+        .draw(disp)?;
+    }
     Ok(())
 }
 
 fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    Rectangle::new(Point::new(12, 60), Size::new(296, 112))
+    Rectangle::new(Point::new(12, 60), Size::new(296, 102))
         .into_styled(PrimitiveStyle::with_fill(CARD_BG))
         .draw(disp)?;
     let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
@@ -872,7 +912,7 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
             if snap.night_dimming { "NIGHT" } else { "DAY" }
         );
     }
-    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 94), txt).draw(disp)?;
+    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 92), txt).draw(disp)?;
 
     line.clear();
     let tot_sh = snap.shares_ok + snap.shares_rej + snap.shares_stale;
@@ -899,24 +939,24 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
             if snap.night_dimming { "NIGHT" } else { "DAY" }
         );
     }
-    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 114), txt).draw(disp)?;
+    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 110), txt).draw(disp)?;
 
     line.clear();
     let _ = write!(line, "Pool: {}:{}", crate::prefix_chars(&snap.pool_host, 28), snap.pool_port);
-    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 134), txt).draw(disp)?;
+    Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 128), txt).draw(disp)?;
 
     line.clear();
     if !snap.last_share_err.is_empty() {
         let _ = write!(line, "Rej: {}", crate::prefix_chars(&snap.last_share_err, 36));
         Text::new(
             crate::prefix_chars(line.as_str(), 41),
-            Point::new(16, 154),
+            Point::new(16, 146),
             MonoTextStyle::new(&FONT_7X13_BOLD, AMBER),
         )
         .draw(disp)?;
     } else {
         let _ = write!(line, "IP  : {}", snap.ip_str);
-        Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 154), txt).draw(disp)?;
+        Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 146), txt).draw(disp)?;
     }
     Ok(())
 }

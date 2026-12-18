@@ -14,7 +14,7 @@ pub const CONFIG_FLASH_OFFSET_B: u32 = 0x3F_1000;
 const MAGIC_V1: [u8; 4] = *b"CYDR";
 const MAGIC_V2: [u8; 4] = *b"CYD2";
 const SCHEMA_VERSION: u16 = 1;
-const SECTOR_SIZE: usize = 3584;
+const SECTOR_SIZE: usize = 4096;
 
 static ACTIVE_SLOT: AtomicU8 = AtomicU8::new(0);
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -207,6 +207,16 @@ pub struct MinerConfig {
     pub shares_stale_total: u32,
     #[serde(default = "default_touch_cal")]
     pub touch_cal: [u16; 4],
+    #[serde(default)]
+    pub temp_offset: i8,
+    #[serde(default)]
+    pub static_ip: String<16>,
+    #[serde(default)]
+    pub static_gw: String<16>,
+    #[serde(default)]
+    pub static_mask: String<16>,
+    #[serde(default)]
+    pub static_dns: String<16>,
 }
 
 impl Default for MinerConfig {
@@ -263,6 +273,11 @@ impl Default for MinerConfig {
             shares_rej_total: 0,
             shares_stale_total: 0,
             touch_cal: default_touch_cal(),
+            temp_offset: 0,
+            static_ip: String::new(),
+            static_gw: String::new(),
+            static_mask: String::new(),
+            static_dns: String::new(),
         }
     }
 }

@@ -23,9 +23,9 @@ use cyd_miner_rs::sha256_miner::{
     mine_chunk_sw, sha256d,
 };
 use cyd_miner_rs::stratum::{
-    PreparedWork, StratumEvent, StratumJob, build_header, compact_nbits_to_diff,
-    format_authorize, format_configure, format_extranonce_subscribe, format_pong, format_submit,
-    format_subscribe, format_suggest_difficulty, hash_meets_nbits, parse_line,
+    PreparedWork, StratumEvent, StratumJob, StratumLineDecoder, build_header,
+    compact_nbits_to_diff, format_authorize, format_configure, format_extranonce_subscribe,
+    format_pong, format_submit, format_subscribe, format_suggest_difficulty, hash_meets_nbits,
 };
 use cyd_miner_rs::time::{SolarCache, local_offset_secs};
 use cyd_miner_rs::ui::{
@@ -174,6 +174,10 @@ static FAILOVER_RETRY_S: AtomicU32 = AtomicU32::new(0);
 static FAILOVER_REASON: CsMutex<RefCell<String<32>>> = CsMutex::new(RefCell::new(String::new()));
 static LAST_SHARE_ERR: CsMutex<RefCell<String<64>>> = CsMutex::new(RefCell::new(String::new()));
 static TOUCH_CAL_REQ: AtomicBool = AtomicBool::new(false);
+static ROLL_EN2_REQ: AtomicBool = AtomicBool::new(false);
+static WIFI_SCAN_REQ: AtomicBool = AtomicBool::new(false);
+static WIFI_SCAN_DONE: AtomicU32 = AtomicU32::new(0);
+static SAFE_MODE_AP: AtomicBool = AtomicBool::new(false);
 static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, String<512>> = Mutex::new(String::new());
 static OTA_SLOT: Mutex<CriticalSectionRawMutex, &'static str> = Mutex::new("factory");
 static SHARED_FLASH: Mutex<CriticalSectionRawMutex, Option<Flash<'static, Blocking>>> =
@@ -182,6 +186,53 @@ static SHARED_FLASH: Mutex<CriticalSectionRawMutex, Option<Flash<'static, Blocki
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut FORCE_AP_MAGIC: u32 = 0;
 const FORCE_AP_TOKEN: u32 = 0xCAFE_A901;
+
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut BOOT_LOOP_MAGIC: u32 = 0;
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut BOOT_LOOP_COUNT: u32 = 0;
+const BOOT_LOOP_TOKEN: u32 = 0xDEAD_C4D0;
+
+fn clear_boot_loop_guard() {
+    unsafe {
+        BOOT_LOOP_MAGIC = BOOT_LOOP_TOKEN;
+        BOOT_LOOP_COUNT = 0;
+    }
+}
+
+fn mask_to_prefix(mask: &str) -> u8 {
+    let t = mask.trim();
+    if t.is_empty() {
+        return 24;
+    }
+    if let Ok(p) = t.parse::<u8>() {
+        return p.clamp(1, 32);
+    }
+    if let Ok(ip) = t.parse::<Ipv4Addr>() {
+        return (u32::from(ip).leading_ones() as u8).clamp(1, 32);
+    }
+    24
+}
+
+fn build_sta_v4(cfg: &MinerConfig) -> embassy_net::ConfigV4 {
+    if let Ok(ip) = cfg.static_ip.trim().parse::<embassy_net::Ipv4Address>() {
+        let prefix = mask_to_prefix(&cfg.static_mask);
+        let gateway = cfg.static_gw.trim().parse::<embassy_net::Ipv4Address>().ok();
+        let mut static_cfg = embassy_net::StaticConfigV4 {
+            address: embassy_net::Ipv4Cidr::new(ip, prefix),
+            gateway,
+            dns_servers: Default::default(),
+        };
+        if let Ok(d) = cfg.static_dns.trim().parse::<embassy_net::Ipv4Address>() {
+            let _ = static_cfg.dns_servers.push(d);
+        } else if let Some(gw) = gateway {
+            let _ = static_cfg.dns_servers.push(gw);
+        }
+        embassy_net::ConfigV4::Static(static_cfg)
+    } else {
+        embassy_net::ConfigV4::Dhcp(Default::default())
+    }
+}
 
 fn start_tsens_sample() {
     let sens = esp_hal::peripherals::SENS::regs();
@@ -459,20 +510,42 @@ async fn wifi_task(mut controller: WifiController<'static>) {
                 ever_connected = true;
                 boot_sta_fails = 0;
                 WIFI_CONNECTED.store(true, Ordering::Relaxed);
-                let disc_fut = controller.wait_for_disconnect_async();
-                let reconf_fut = async {
-                    let mut ticks = 0u32;
-                    while !WIFI_RECONNECT.load(Ordering::Relaxed) {
-                        if ticks % 20 == 0 {
-                            if let Ok(r) = controller.rssi() {
-                                WIFI_RSSI.store(r.clamp(-127, 0) as i8, Ordering::Relaxed);
+                loop {
+                    let disconnected = {
+                        let disc_fut = controller.wait_for_disconnect_async();
+                        let poll_fut = async {
+                            let mut ticks = 0u32;
+                            loop {
+                                if WIFI_RECONNECT.load(Ordering::Relaxed)
+                                    || WIFI_SCAN_REQ.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                if ticks % 20 == 0 {
+                                    if let Ok(r) = controller.rssi() {
+                                        WIFI_RSSI.store(r.clamp(-127, 0) as i8, Ordering::Relaxed);
+                                    }
+                                }
+                                ticks = ticks.wrapping_add(1);
+                                Timer::after(Duration::from_millis(250)).await;
                             }
-                        }
-                        ticks = ticks.wrapping_add(1);
-                        Timer::after(Duration::from_millis(250)).await;
+                        };
+                        matches!(
+                            embassy_futures::select::select(disc_fut, poll_fut).await,
+                            embassy_futures::select::Either::First(_)
+                        )
+                    };
+                    if disconnected || WIFI_RECONNECT.load(Ordering::Relaxed) {
+                        break;
                     }
-                };
-                embassy_futures::select::select(disc_fut, reconf_fut).await;
+                    if WIFI_SCAN_REQ.swap(false, Ordering::AcqRel) {
+                        update_wifi_scan(&mut controller).await;
+                        WIFI_SCAN_DONE.fetch_add(1, Ordering::Release);
+                        if !controller.is_connected() {
+                            break;
+                        }
+                    }
+                }
                 WIFI_RSSI.store(0, Ordering::Relaxed);
                 WIFI_CONNECTED.store(false, Ordering::Relaxed);
                 POOL_CONNECTED.store(false, Ordering::Relaxed);
@@ -626,18 +699,28 @@ async fn http_task(stack: Stack<'static>) {
                 .try_lock()
                 .map(|g| {
                     if g.is_empty() {
-                        let mut s = String::new();
-                        let _ = s.push_str("[]");
-                        s
+                        cyd_miner_rs::hstr("[]")
                     } else {
                         g.clone()
                     }
                 })
-                .unwrap_or_else(|_| {
-                    let mut s = String::new();
-                    let _ = s.push_str("[]");
-                    s
-                })
+                .unwrap_or_else(|_| cyd_miner_rs::hstr("[]"))
+        },
+        async || {
+            if !AP_MODE.load(Ordering::Relaxed) && WIFI_CONNECTED.load(Ordering::Relaxed) {
+                let prev = WIFI_SCAN_DONE.load(Ordering::Acquire);
+                WIFI_SCAN_REQ.store(true, Ordering::Release);
+                for _ in 0..45 {
+                    if WIFI_SCAN_DONE.load(Ordering::Acquire) != prev {
+                        break;
+                    }
+                    Timer::after(Duration::from_millis(100)).await;
+                }
+            }
+            WIFI_SCAN_JSON
+                .try_lock()
+                .map(|g| if g.is_empty() { cyd_miner_rs::hstr("[]") } else { g.clone() })
+                .unwrap_or_else(|_| cyd_miner_rs::hstr("[]"))
         },
         |action| match action {
             WebAction::UpdateConfig(patch) => {
@@ -798,7 +881,7 @@ async fn stratum_task(stack: Stack<'static>) {
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 512];
     let mut read_buf = [0u8; 1024];
-    let mut line_buf: String<2560> = String::new();
+    let mut decoder = StratumLineDecoder::new();
     let mut tx_msg: String<384> = String::new();
     let mut en2_counter = Rng::new().random().max(1);
     let mut primary_fails = 0u8;
@@ -931,8 +1014,7 @@ async fn stratum_task(stack: Stack<'static>) {
         let mut pool_diff = 1.0_f64;
         let mut share_sent_at: Option<Instant> = None;
         let mut last_rx = Instant::now();
-        let mut discard_line = false;
-        line_buf.clear();
+        decoder.clear();
 
         let publish_job = async |job: &StratumJob,
                                  sub: &cyd_miner_rs::stratum::SubscribeInfo,
@@ -994,6 +1076,12 @@ async fn stratum_task(stack: Stack<'static>) {
                 fail_tag = "silence_180s";
                 break;
             }
+            if ROLL_EN2_REQ.swap(false, Ordering::AcqRel) {
+                if let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_ref()) {
+                    info!("Rolling extranonce2 (32-bit nonce window exhausted)");
+                    publish_job(job, sub, &mut en2_counter, version_mask, pool_diff).await;
+                }
+            }
 
             // Flush any queued shares first (FIFO via remove(0) since len <= 8)
             while let Some(sh) = critical_section::with(|cs| {
@@ -1033,116 +1121,108 @@ async fn stratum_task(stack: Stack<'static>) {
                 embassy_futures::select::Either3::Third(Ok(n)) => {
                     last_rx = Instant::now();
                     for &b in &read_buf[..n] {
-                        if b == b'\n' {
-                            if discard_line {
-                                discard_line = false;
-                                line_buf.clear();
-                                continue;
+                        let Some(ev) = decoder.feed_byte(b, conf_id, sub_id) else {
+                            continue;
+                        };
+                        match ev {
+                            StratumEvent::ConfigureOk { version_mask: m } => {
+                                version_mask = m;
+                                if m != 0 {
+                                    info!("Stratum BIP-310 version-rolling mask=0x{:08x}", m);
+                                }
                             }
-                            match parse_line(&line_buf, conf_id, sub_id) {
-                                StratumEvent::ConfigureOk { version_mask: m } => {
-                                    version_mask = m;
-                                    if m != 0 {
-                                        info!("Stratum BIP-310 version-rolling mask=0x{:08x}", m);
-                                    }
+                            StratumEvent::SubscribeOk(info) => {
+                                info!(
+                                    "Stratum subscribed (en2_size={})",
+                                    info.extranonce2_size
+                                );
+                                sub_info = Some(info);
+                            }
+                            StratumEvent::SetExtranonce(info) => {
+                                info!("Stratum extranonce updated (en2_size={})", info.extranonce2_size);
+                                sub_info = Some(info);
+                                if let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_ref()) {
+                                    publish_job(job, sub, &mut en2_counter, version_mask, pool_diff).await;
                                 }
-                                StratumEvent::SubscribeOk(info) => {
-                                    info!(
-                                        "Stratum subscribed (en2_size={})",
-                                        info.extranonce2_size
-                                    );
-                                    sub_info = Some(info);
-                                }
-                                StratumEvent::SetExtranonce(info) => {
-                                    info!("Stratum extranonce updated (en2_size={})", info.extranonce2_size);
-                                    sub_info = Some(info);
-                                    if let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_ref()) {
-                                        publish_job(job, sub, &mut en2_counter, version_mask, pool_diff).await;
-                                    }
-                                }
-                                StratumEvent::Ping { id } => {
-                                    format_pong(id, &mut tx_msg);
-                                    if socket.write_all(tx_msg.as_bytes()).await.is_err() {
-                                        break 'session;
-                                    }
-                                }
-                                StratumEvent::Reconnect { host, port, wait_s } => {
-                                    warn!("Stratum client.reconnect requested (wait={}s)", wait_s);
-                                    if host.is_some() || port.is_some() {
-                                        *RECONNECT_TARGET.lock().await = Some((
-                                            host.unwrap_or_default(),
-                                            port.unwrap_or(p.port),
-                                        ));
-                                    }
-                                    if wait_s > 0 {
-                                        Timer::after(Duration::from_secs(wait_s.min(30) as u64)).await;
-                                    }
+                            }
+                            StratumEvent::Ping { id } => {
+                                format_pong(id, &mut tx_msg);
+                                if socket.write_all(tx_msg.as_bytes()).await.is_err() {
                                     break 'session;
                                 }
-                                StratumEvent::SetDifficulty(d) => {
-                                    pool_diff = d;
-                                    critical_section::with(|cs| {
-                                        POOL_DIFF.borrow(cs).set(d);
-                                    });
-                                    info!("Stratum difficulty: {}", d);
-                                }
-                                StratumEvent::Notify(job) => {
-                                    if let Some(ref sub) = sub_info {
-                                        got_job = true;
-                                        primary_fails = 0;
-                                        publish_job(&job, sub, &mut en2_counter, version_mask, pool_diff).await;
-                                        last_job = Some(job);
-                                    }
-                                }
-                                StratumEvent::ShareReply { id, accepted, stale, error } => {
-                                    if id == auth_id {
-                                        if accepted {
-                                            authorized = true;
-                                            POOL_CONNECTED.store(true, Ordering::Relaxed);
-                                            info!("Stratum authorized!");
-                                        } else {
-                                            fail_tag = "auth";
-                                            warn!("Stratum authorize failed; reconnecting...");
-                                            break 'session;
-                                        }
-                                    } else if id >= first_submit_id {
-                                        if let Some(t) = share_sent_at.take() {
-                                            POOL_PING_MS.store(
-                                                t.elapsed().as_millis().min(9999) as u32,
-                                                Ordering::Relaxed,
-                                            );
-                                        }
-                                        if accepted {
-                                            SHARES_OK.fetch_add(1, Ordering::Relaxed);
-                                            SHARE_FLASH.store(true, Ordering::Relaxed);
-                                            UDP_CELEBRATE_TX.store(true, Ordering::Relaxed);
-                                            critical_section::with(|cs| {
-                                                LAST_SHARE_ERR.borrow(cs).borrow_mut().clear();
-                                            });
-                                            info!("Share #{} ACCEPTED!", id);
-                                        } else {
-                                            let err_s = error.unwrap_or_else(|| {
-                                                cyd_miner_rs::hstr(if stale { "stale" } else { "rejected" })
-                                            });
-                                            critical_section::with(|cs| {
-                                                *LAST_SHARE_ERR.borrow(cs).borrow_mut() = err_s.clone();
-                                            });
-                                            if stale {
-                                                SHARES_STALE.fetch_add(1, Ordering::Relaxed);
-                                                warn!("Share #{} stale ({})", id, err_s);
-                                            } else {
-                                                SHARES_REJ.fetch_add(1, Ordering::Relaxed);
-                                                warn!("Share #{} rejected ({})", id, err_s);
-                                            }
-                                        }
-                                    }
-                                }
-                                StratumEvent::Unknown => {}
                             }
-                            line_buf.clear();
-                        } else if !discard_line && b.is_ascii() && line_buf.push(b as char).is_err() {
-                            discard_line = true;
-                            line_buf.clear();
+                            StratumEvent::Reconnect { host, port, wait_s } => {
+                                warn!("Stratum client.reconnect requested (wait={}s)", wait_s);
+                                if host.is_some() || port.is_some() {
+                                    *RECONNECT_TARGET.lock().await = Some((
+                                        host.unwrap_or_default(),
+                                        port.unwrap_or(p.port),
+                                    ));
+                                }
+                                if wait_s > 0 {
+                                    Timer::after(Duration::from_secs(wait_s.min(30) as u64)).await;
+                                }
+                                break 'session;
+                            }
+                            StratumEvent::SetDifficulty(d) => {
+                                pool_diff = d;
+                                critical_section::with(|cs| {
+                                    POOL_DIFF.borrow(cs).set(d);
+                                });
+                                info!("Stratum difficulty: {}", d);
+                            }
+                            StratumEvent::Notify(job) => {
+                                if let Some(ref sub) = sub_info {
+                                    got_job = true;
+                                    primary_fails = 0;
+                                    publish_job(&job, sub, &mut en2_counter, version_mask, pool_diff).await;
+                                    last_job = Some(job);
+                                }
+                            }
+                            StratumEvent::ShareReply { id, accepted, stale, error } => {
+                                if id == auth_id {
+                                    if accepted {
+                                        authorized = true;
+                                        POOL_CONNECTED.store(true, Ordering::Relaxed);
+                                        info!("Stratum authorized!");
+                                    } else {
+                                        fail_tag = "auth";
+                                        warn!("Stratum authorize failed; reconnecting...");
+                                        break 'session;
+                                    }
+                                } else if id >= first_submit_id {
+                                    if let Some(t) = share_sent_at.take() {
+                                        POOL_PING_MS.store(
+                                            t.elapsed().as_millis().min(9999) as u32,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    if accepted {
+                                        SHARES_OK.fetch_add(1, Ordering::Relaxed);
+                                        SHARE_FLASH.store(true, Ordering::Relaxed);
+                                        UDP_CELEBRATE_TX.store(true, Ordering::Relaxed);
+                                        critical_section::with(|cs| {
+                                            LAST_SHARE_ERR.borrow(cs).borrow_mut().clear();
+                                        });
+                                        info!("Share #{} ACCEPTED!", id);
+                                    } else {
+                                        let err_s = error.unwrap_or_else(|| {
+                                            cyd_miner_rs::hstr(if stale { "stale" } else { "rejected" })
+                                        });
+                                        critical_section::with(|cs| {
+                                            *LAST_SHARE_ERR.borrow(cs).borrow_mut() = err_s.clone();
+                                        });
+                                        if stale {
+                                            SHARES_STALE.fetch_add(1, Ordering::Relaxed);
+                                            warn!("Share #{} stale ({})", id, err_s);
+                                        } else {
+                                            SHARES_REJ.fetch_add(1, Ordering::Relaxed);
+                                            warn!("Share #{} rejected ({})", id, err_s);
+                                        }
+                                    }
+                                }
+                            }
+                            StratumEvent::Unknown => {}
                         }
                     }
                 }
@@ -1462,7 +1542,7 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
                     cfg.night_dim = v == "on" || v == "1" || v == "true";
                     if let Some(br_s) = parts.next() {
                         if let Ok(br) = br_s.parse::<u8>() {
-                            cfg.night_brightness = br.clamp(1, 100);
+                            cfg.night_brightness = br.min(100);
                         }
                     }
                     if let Some(f_s) = parts.next() {
@@ -1502,8 +1582,25 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
                     esp_println::println!("ERR: usage: set city <name>");
                 }
             }
-            _ => esp_println::println!("ERR: unknown set target (wifi|pool|backup|hostname|brightness|auto|accent|tz|city|timeout|led|templimit|mqtt|currency|coin|flip|invert|night)"),
+            Some("tempoffset") => {
+                if let Some(v_s) = parts.next() {
+                    if let Ok(off) = v_s.parse::<i8>() {
+                        cfg.temp_offset = off.clamp(-30, 30);
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                        esp_println::println!("OK: temp_offset={}C", cfg.temp_offset);
+                    } else {
+                        esp_println::println!("ERR: usage: set tempoffset <-30..30>");
+                    }
+                } else {
+                    esp_println::println!("ERR: usage: set tempoffset <-30..30>");
+                }
+            }
+            _ => esp_println::println!("ERR: unknown set target (wifi|pool|backup|hostname|brightness|auto|accent|tz|city|timeout|led|templimit|tempoffset|mqtt|currency|coin|flip|invert|night)"),
         },
+        "calibrate" => {
+            TOUCH_CAL_REQ.store(true, Ordering::Relaxed);
+            esp_println::println!("OK: tap touch targets on CYD screen");
+        }
         "save" => {
             CONFIG_DIRTY.store(true, Ordering::Relaxed);
             esp_println::println!("OK: queued flash save");
@@ -1687,14 +1784,29 @@ async fn main(spawner: Spawner) -> ! {
         let _ = ch_b.set_duty(100);
     }
 
-    // Initialize WiFi + embassy-net (AP captive portal if SSID empty, BOOT held, or STA fallback)
+    // Initialize WiFi + embassy-net (AP captive portal if SSID empty, BOOT held, STA fallback, or 3x rapid boot guard)
     let rtc_force_ap = unsafe {
         let v = FORCE_AP_MAGIC;
         FORCE_AP_MAGIC = 0;
         v == FORCE_AP_TOKEN
     };
-    let ap_mode = cfg.ssid.is_empty() || rtc_force_ap || boot_btn.is_low();
+    let boot_fail_count = unsafe {
+        if BOOT_LOOP_MAGIC == BOOT_LOOP_TOKEN {
+            BOOT_LOOP_COUNT = BOOT_LOOP_COUNT.saturating_add(1);
+        } else {
+            BOOT_LOOP_MAGIC = BOOT_LOOP_TOKEN;
+            BOOT_LOOP_COUNT = 1;
+        }
+        BOOT_LOOP_COUNT
+    };
+    let safe_mode = boot_fail_count >= 3 && !cfg.ssid.is_empty();
+    if safe_mode {
+        clear_boot_loop_guard();
+        warn!("Safe-Mode Soft-AP active after {} rapid resets!", boot_fail_count);
+    }
+    let ap_mode = cfg.ssid.is_empty() || rtc_force_ap || safe_mode || boot_btn.is_low();
     AP_MODE.store(ap_mode, Ordering::Relaxed);
+    SAFE_MODE_AP.store(safe_mode, Ordering::Relaxed);
     STA_FALLBACK_AP.store(rtc_force_ap && !cfg.ssid.is_empty(), Ordering::Relaxed);
     let wifi_ctrl = WifiController::new(peripherals.WIFI, Default::default())
         .expect("WiFi controller init");
@@ -1713,7 +1825,9 @@ async fn main(spawner: Spawner) -> ! {
             dns_servers: Default::default(),
         })
     } else {
-        NetConfig::dhcpv4(Default::default())
+        let mut nc = NetConfig::default();
+        nc.ipv4 = build_sta_v4(&cfg);
+        nc
     };
     let (stack, runner) = embassy_net::new(wifi_iface, net_cfg, net_res, seed);
 
@@ -1746,6 +1860,8 @@ async fn main(spawner: Spawner) -> ! {
                 let mut active_work: Option<PreparedWork> = None;
                 let mut hw_hdr = default_hdr;
                 let mut hw_ctx = PlCtx::from_header(&hw_hdr);
+                let mut job_hashes: u32 = 0;
+                let mut roll_sent = false;
                 const HW_CHUNK: u32 = 262_144;
 
                 loop {
@@ -1760,6 +1876,8 @@ async fn main(spawner: Spawner) -> ! {
                                 hw_ctx = PlCtx::from_header(&hw_hdr);
                                 active_work = Some(w.clone());
                                 local_gen = g;
+                                job_hashes = 0;
+                                roll_sent = false;
                             }
                         }
                     }
@@ -1777,6 +1895,11 @@ async fn main(spawner: Spawner) -> ! {
                         }
                     }
                     HW_HASHES.fetch_add(hw_done, Ordering::Relaxed);
+                    job_hashes = job_hashes.saturating_add(hw_done);
+                    if active_work.is_some() && !roll_sent && job_hashes >= 2_000_000_000 {
+                        ROLL_EN2_REQ.store(true, Ordering::Release);
+                        roll_sent = true;
+                    }
                 }
             },
         )
@@ -1785,6 +1908,8 @@ async fn main(spawner: Spawner) -> ! {
     let mut snap = UiSnapshot::default();
     snap.genesis_ok = genesis_ok;
     snap.ap_mode = ap_mode;
+    snap.safe_mode = safe_mode;
+    snap.night_dim = cfg.night_dim;
     snap.ota_slot = ota_slot;
     snap.blocks_found = cfg.blocks_found;
     snap.flip_display = cfg.flip_display;
@@ -1816,9 +1941,12 @@ async fn main(spawner: Spawner) -> ! {
     let mut ota_prev_pct: u32 = 255;
     start_tsens_sample();
     delay.delay_micros(250);
-    let mut temp_smooth: f32 = finish_tsens_sample().unwrap_or(45.0);
+    let mut temp_smooth: f32 = finish_tsens_sample().unwrap_or(45.0) + (cfg.temp_offset as f32);
     start_tsens_sample();
     let mut solar_cache = SolarCache::new();
+    let mut last_night_frac: f32 = 0.0;
+    let mut night_wake_until: Option<Instant> = None;
+    let mut cleared_boot_guard = false;
     let mut preview = PreviewPatch::default();
     let mut last_stats_save = Instant::now();
     let mut share_flash_until: Option<Instant> = None;
@@ -1974,6 +2102,7 @@ async fn main(spawner: Spawner) -> ! {
 
         // Handle factory reset request from web API
         if !ota_busy && FACTORY_RESET_REQ.swap(false, Ordering::AcqRel) {
+            clear_boot_loop_guard();
             cfg = MinerConfig::factory_blank();
             let mut fguard = SHARED_FLASH.lock().await;
             if let Some(ref mut flash) = *fguard {
@@ -1997,8 +2126,12 @@ async fn main(spawner: Spawner) -> ! {
                 }
             }
             if PENDING_WIFI_RECONNECT.swap(false, Ordering::AcqRel) {
+                if !ap_mode {
+                    stack.set_config_v4(build_sta_v4(&cfg));
+                }
                 WIFI_RECONNECT.store(true, Ordering::Relaxed);
             }
+            snap.night_dim = cfg.night_dim;
             snap.pool_port = cfg.pool_port;
             snap.worker = cfg.worker.clone();
             snap.hostname.clear();
@@ -2058,6 +2191,7 @@ async fn main(spawner: Spawner) -> ! {
                     let _ = with_flash_paused(async { save_config(flash, &cfg) }).await;
                 }
             }
+            clear_boot_loop_guard();
             Timer::after(Duration::from_millis(50)).await;
             software_reset();
         }
@@ -2093,11 +2227,17 @@ async fn main(spawner: Spawner) -> ! {
             _ => {}
         }
 
-        // BOOT button (GPIO0) edge-triggered toggle for screen on/off
+        // BOOT button (GPIO0) edge-triggered toggle (or temporary night wake if at 0% dim)
         let boot_low = boot_btn.is_low();
         if boot_low && !boot_was_low && last_btn_press.elapsed() >= Duration::from_millis(200) {
             last_btn_press = Instant::now();
-            set_screen(!screen_on, &mut screen_on, &mut last_activity, &snap, &mut prev_snap, &mut display);
+            if screen_on && BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                night_wake_until = Some(now + Duration::from_secs(60));
+                BRIGHTNESS_PCT.store(25, Ordering::Relaxed);
+                let _ = bl_ch.set_duty(25);
+            } else {
+                set_screen(!screen_on, &mut screen_on, &mut last_activity, &snap, &mut prev_snap, &mut display);
+            }
         }
         boot_was_low = boot_low;
 
@@ -2166,6 +2306,13 @@ async fn main(spawner: Spawner) -> ! {
                     touch_down_at = Some(Instant::now());
                     touch_down_pos = (tx, ty);
                     touch_long_fired = true;
+                } else if BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                    night_wake_until = Some(now + Duration::from_secs(60));
+                    BRIGHTNESS_PCT.store(25, Ordering::Relaxed);
+                    let _ = bl_ch.set_duty(25);
+                    touch_down_at = Some(Instant::now());
+                    touch_down_pos = (tx, ty);
+                    touch_long_fired = true;
                 } else if touch_down_at.is_none() {
                     touch_down_at = Some(Instant::now());
                     touch_down_pos = (tx, ty);
@@ -2197,6 +2344,25 @@ async fn main(spawner: Spawner) -> ! {
                             let _ = draw_full(&mut display, &snap);
                             prev_snap = Some(snap.clone());
                         }
+                    } else if snap.tab == ScreenTab::Info && (164..=190).contains(&ty) {
+                        last_tap_info = None;
+                        if tx < 85 {
+                            cfg.flip_display = !cfg.flip_display;
+                        } else if tx < 159 {
+                            cfg.night_dim = !cfg.night_dim;
+                            snap.night_dim = cfg.night_dim;
+                        } else if tx < 233 {
+                            cfg.auto_brightness = false;
+                            cfg.brightness = cfg.brightness.saturating_sub(15).clamp(5, 100);
+                            BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
+                            BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
+                        } else {
+                            cfg.auto_brightness = false;
+                            cfg.brightness = (cfg.brightness + 15).clamp(5, 100);
+                            BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
+                            BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
+                        }
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
                     } else {
                         let in_header = ty < 32;
                         if last_tap_info.is_some_and(|(t, h)| h == in_header && t.elapsed() <= Duration::from_millis(450)) {
@@ -2259,7 +2425,18 @@ async fn main(spawner: Spawner) -> ! {
             .led_mode
             .as_deref()
             .unwrap_or(if cfg.led_enabled { cfg.led_mode.as_str() } else { "off" });
-        let eff_led_bright = preview.led_brightness.unwrap_or(cfg.led_brightness).clamp(1, 100);
+        let base_led_bright = preview.led_brightness.unwrap_or(cfg.led_brightness).clamp(1, 100);
+        let eff_led_bright = if cfg.night_dim && last_night_frac > 0.0 {
+            let night_cap = if cfg.night_brightness == 0 && !cfg.led_screen_off {
+                0.0
+            } else {
+                (cfg.night_brightness.clamp(1, 10) as f32).min(base_led_bright as f32)
+            };
+            ((base_led_bright as f32) * (1.0 - last_night_frac) + night_cap * last_night_frac + 0.5)
+                as u8
+        } else {
+            base_led_bright
+        };
         let eff_led_color = preview.led_color.unwrap_or(cfg.led_color);
 
         if let Some(until) = block_alert_until {
@@ -2284,7 +2461,7 @@ async fn main(spawner: Spawner) -> ! {
             } else {
                 identify_until = None;
             }
-        } else if eff_led_mode == "off" || (!screen_on && !cfg.led_screen_off) {
+        } else if eff_led_mode == "off" || eff_led_bright == 0 || (!screen_on && !cfg.led_screen_off) {
             set_rgb_pwm(0, 0, 0, 0);
         } else if share_flash_until.is_some() {
             set_rgb_pwm(0, 255, 110, eff_led_bright.max(60));
@@ -2337,13 +2514,17 @@ async fn main(spawner: Spawner) -> ! {
             snap.sw_khs = (d_sw as f32) / 1000.0 / dt;
             snap.total_khs = snap.hw_khs + snap.sw_khs;
             snap.uptime_secs = now.saturating_duration_since(start_time).as_secs() as u32;
+            if !cleared_boot_guard && snap.uptime_secs >= 15 {
+                clear_boot_loop_guard();
+                cleared_boot_guard = true;
+            }
             snap.wifi_connected = WIFI_CONNECTED.load(Ordering::Relaxed);
             snap.pool_connected = POOL_CONNECTED.load(Ordering::Relaxed);
             snap.shares_ok = SHARES_OK.load(Ordering::Relaxed);
             snap.shares_rej = SHARES_REJ.load(Ordering::Relaxed);
             snap.shares_stale = SHARES_STALE.load(Ordering::Relaxed);
             if let Some(raw_temp) = finish_tsens_sample() {
-                temp_smooth = temp_smooth * 0.7 + raw_temp * 0.3;
+                temp_smooth = temp_smooth * 0.7 + (raw_temp + (cfg.temp_offset as f32)) * 0.3;
             }
             snap.temp_c = temp_smooth;
             let was_hot = THERMAL_THROTTLE.load(Ordering::Relaxed);
@@ -2543,6 +2724,7 @@ async fn main(spawner: Spawner) -> ! {
                 last_share_err: snap.last_share_err.clone(),
                 failover_reason: snap.failover_reason.clone(),
                 failover_retry_s: snap.failover_retry_s,
+                safe_mode: SAFE_MODE_AP.load(Ordering::Relaxed),
             };
             critical_section::with(|cs| {
                 *SHARED_TELEMETRY.borrow(cs).borrow_mut() = Some(tel_snap);
@@ -2595,14 +2777,25 @@ async fn main(spawner: Spawner) -> ! {
                 } else {
                     0.0
                 };
+                last_night_frac = night_frac;
                 snap.night_dimming = night_frac > 0.05;
                 let mut target_pct = ((day_pct as f32) * (1.0 - night_frac)
-                    + (cfg.night_brightness.clamp(1, 100) as f32) * night_frac
+                    + (cfg.night_brightness.min(100) as f32) * night_frac
                     + 0.5) as u8;
+                if night_wake_until.is_some_and(|u| now < u) {
+                    target_pct = target_pct.max(25);
+                } else {
+                    night_wake_until = None;
+                }
                 if snap.thermal_throttle {
                     target_pct = target_pct.min(15);
                 }
-                let target_pct = target_pct.clamp(1, 100);
+                let min_pct = if cfg.night_dim && night_frac >= 0.99 && cfg.night_brightness == 0 {
+                    0
+                } else {
+                    1
+                };
+                let target_pct = target_pct.clamp(min_pct, 100);
                 if BRIGHTNESS_PCT.swap(target_pct as u32, Ordering::Relaxed) != target_pct as u32 {
                     let _ = bl_ch.set_duty(target_pct);
                 }
