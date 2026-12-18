@@ -217,6 +217,10 @@ pub struct MinerConfig {
     pub static_mask: String<16>,
     #[serde(default)]
     pub static_dns: String<16>,
+    #[serde(default)]
+    pub auth_enabled: bool,
+    #[serde(default)]
+    pub auth_pass: String<32>,
 }
 
 impl Default for MinerConfig {
@@ -278,6 +282,8 @@ impl Default for MinerConfig {
             static_gw: String::new(),
             static_mask: String::new(),
             static_dns: String::new(),
+            auth_enabled: false,
+            auth_pass: String::new(),
         }
     }
 }
@@ -385,13 +391,79 @@ impl MinerConfig {
     pub fn factory_blank() -> Self {
         Self::default()
     }
-    pub fn last_flash_offset(&self) -> u32 {
-        let _ = self;
+
+    pub fn active_flash_offset() -> u32 {
         if ACTIVE_SLOT.load(Ordering::Relaxed) == 0 {
             CONFIG_FLASH_OFFSET
         } else {
             CONFIG_FLASH_OFFSET_B
         }
+    }
+
+    /// Optional Web/API password when `auth_enabled` is true and a non-empty password is set.
+    pub fn active_auth_pass(&self) -> Option<&str> {
+        (self.auth_enabled && !self.auth_pass.is_empty()).then_some(self.auth_pass.as_str())
+    }
+
+    /// Sanitize an mDNS/MQTT-safe hostname (ASCII alphanumeric + `-` / `_`, max 24 chars).
+    pub fn sanitize_hostname(raw: &str) -> String<24> {
+        let mut out: String<24> = String::new();
+        for ch in raw.trim().chars() {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                let _ = out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Sanitize an MQTT topic prefix (no wildcards `+`/`#` or whitespace).
+    pub fn sanitize_mqtt_topic(raw: &str) -> String<40> {
+        let mut out: String<40> = String::new();
+        for ch in raw.trim().chars() {
+            if !matches!(ch, '+' | '#' | ' ' | '\t' | '\r' | '\n') {
+                let _ = out.push(ch);
+            }
+        }
+        out
+    }
+
+    pub fn set_led_mode(&mut self, v: &str) -> bool {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("status")
+            || t.eq_ignore_ascii_case("steady")
+        {
+            self.led_mode.clear();
+            for ch in t.chars() {
+                let _ = self.led_mode.push(ch.to_ascii_lowercase());
+            }
+            self.led_enabled = !t.eq_ignore_ascii_case("off");
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_city(&mut self, city: &str, reset_offset: bool) -> bool {
+        if let Some((_, lat, lon, tz)) = crate::time::lookup_city(city) {
+            self.latitude = lat;
+            self.longitude = lon;
+            self.timezone = crate::hstr(tz);
+            if reset_offset {
+                self.tz_offset_mins = 0;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn sync_stats(&mut self, best_diff: f64, ok: u32, rej: u32, stale: u32) {
+        self.best_diff = self.best_diff.max(best_diff);
+        self.best_diff_milli = (self.best_diff * 1000.0).min(u32::MAX as f64) as u32;
+        self.shares_ok_total = ok;
+        self.shares_rej_total = rej;
+        self.shares_stale_total = stale;
     }
 }
 

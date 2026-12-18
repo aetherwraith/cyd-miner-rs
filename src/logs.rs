@@ -38,6 +38,8 @@ impl ByteRing {
 
     fn dump_to(&self, out: &mut String<2048>) {
         out.clear();
+        let mut linear = [0u8; RING_CAP];
+        let mut n = 0usize;
         let mut skipped_partial = self.len < RING_CAP;
         for i in 0..self.len {
             let b = self.buf[(self.head + i) % RING_CAP];
@@ -47,7 +49,14 @@ impl ByteRing {
                 }
                 continue;
             }
-            if out.push(b as char).is_err() {
+            linear[n] = b;
+            n += 1;
+        }
+        for chunk in linear[..n].utf8_chunks() {
+            if out.push_str(chunk.valid()).is_err() {
+                break;
+            }
+            if !chunk.invalid().is_empty() && out.push('\u{FFFD}').is_err() {
                 break;
             }
         }

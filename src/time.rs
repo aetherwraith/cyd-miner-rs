@@ -321,7 +321,7 @@ fn sqrt_f64(x: f64) -> f64 {
         return 0.0;
     }
     let mut g = if x > 1.0 { x * 0.5 } else { 1.0 };
-    for _ in 0..10 {
+    for _ in 0..16 {
         g = 0.5 * (g + x / g);
     }
     g
@@ -355,63 +355,7 @@ fn signed_minute_diff(a: f64, b: f64) -> f64 {
 
 /// NOAA solar position night fraction in `0.0..=1.0` (`0.0` = full day, `1.0` = full night).
 pub fn sun_night_fraction(utc_secs: u32, lat_deg: f64, lon_deg: f64, fade_mins: u8) -> f32 {
-    let days = (utc_secs as i64).div_euclid(86_400);
-    let tod_secs = (utc_secs as i64).rem_euclid(86_400);
-    let (_, _, _, yday, _) = civil_from_days(days);
-
-    let lat = lat_deg.clamp(-89.9, 89.9);
-    let gamma = (TAU / 365.0) * (yday as f64);
-    let (sg1, cg1) = sin_cos_f64(gamma);
-    let (sg2, cg2) = sin_cos_f64(2.0 * gamma);
-    let (sg3, cg3) = sin_cos_f64(3.0 * gamma);
-
-    let eq_time = 229.18
-        * (0.000075 + 0.001868 * cg1 - 0.032077 * sg1 - 0.014615 * cg2 - 0.040849 * sg2);
-    let decl = 0.006918 - 0.399912 * cg1 + 0.070257 * sg1 - 0.006758 * cg2 + 0.000907 * sg2
-        - 0.002697 * cg3
-        + 0.00148 * sg3;
-
-    let lat_rad = lat * (PI / 180.0);
-    let (slat, clat) = sin_cos_f64(lat_rad);
-    let (sdecl, cdecl) = sin_cos_f64(decl);
-    let (_, czen) = sin_cos_f64(90.833 * (PI / 180.0));
-
-    let denom = clat * cdecl;
-    if denom.abs() < 1e-9 {
-        return 0.0;
-    }
-    let ha_arg = czen / denom - (slat / clat) * (sdecl / cdecl);
-    if ha_arg <= -1.0 {
-        return 0.0;
-    }
-    if ha_arg >= 1.0 {
-        return 1.0;
-    }
-
-    let ha_deg = acos_f64(ha_arg) * (180.0 / PI);
-    let solar_noon = 720.0 - 4.0 * lon_deg - eq_time;
-    let sunrise = wrap_minutes(solar_noon - 4.0 * ha_deg);
-    let sunset = wrap_minutes(solar_noon + 4.0 * ha_deg);
-
-    let now = (tod_secs as f64) / 60.0;
-    let half = if fade_mins > 0 {
-        (fade_mins as f64) * 0.5
-    } else {
-        0.5
-    };
-
-    let past_sunset = signed_minute_diff(now, sunset);
-    if past_sunset.abs() <= half {
-        return (0.5 + past_sunset / (2.0 * half)).clamp(0.0, 1.0) as f32;
-    }
-    let past_sunrise = signed_minute_diff(now, sunrise);
-    if past_sunrise.abs() <= half {
-        return (0.5 - past_sunrise / (2.0 * half)).clamp(0.0, 1.0) as f32;
-    }
-
-    let day_len = wrap_minutes(sunset - sunrise);
-    let since_rise = wrap_minutes(now - sunrise);
-    if since_rise < day_len { 0.0 } else { 1.0 }
+    SolarCache::new().night_fraction(utc_secs, lat_deg, lon_deg, fade_mins)
 }
 
 /// Daily sunrise/sunset cache avoiding repeated soft-float `f64` trig calls on tick updates.

@@ -5,7 +5,6 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use embassy_net::Stack;
-use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Timer};
 use embedded_io_async::Write as AsyncWrite;
@@ -45,11 +44,6 @@ pub struct ChainStats {
     pub btc_price: u32,
 }
 
-fn is_chunked(hdr: &[u8]) -> bool {
-    crate::find_http_header(hdr, "transfer-encoding")
-        .is_some_and(|v| v.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked")))
-}
-
 fn chunked_body_complete(body: &[u8]) -> bool {
     let mut r = 0usize;
     while r < body.len() {
@@ -77,45 +71,109 @@ fn chunked_body_complete(body: &[u8]) -> bool {
 
 async fn read_http_response(
     tls: &mut TlsConnection<'_, TcpSocket<'_>, Aes128GcmSha256>,
-    out: &mut [u8],
+    body_out: &mut [u8],
 ) -> Option<usize> {
-    let mut total = 0usize;
-    let mut hdr_end_pos: Option<usize> = None;
-    let mut target_end: Option<usize> = None;
+    let mut rx = [0u8; 128];
+    let mut rx_len = 0usize;
+    let mut rx_pos = 0usize;
+    let mut line: [u8; 160] = [0u8; 160];
+    let mut line_idx = 0usize;
+    let mut status: u16 = 0;
+    let mut cl: Option<usize> = None;
     let mut chunked = false;
-    while total < out.len() {
-        match embassy_time::with_timeout(Duration::from_secs(4), tls.read(&mut out[total..])).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-            Ok(Ok(n)) => {
-                total += n;
-                if hdr_end_pos.is_none() {
-                    if let Some(hdr_end) = crate::find_http_header_end(&out[..total]) {
-                        hdr_end_pos = Some(hdr_end);
-                        let cl = crate::parse_content_length(&out[..hdr_end]);
-                        if cl > 0 {
-                            let end = hdr_end.saturating_add(cl);
-                            if end > out.len() {
-                                return None;
-                            }
-                            target_end = Some(end);
-                        } else if is_chunked(&out[..hdr_end]) {
-                            chunked = true;
-                        }
-                    }
-                }
-                if let Some(end) = target_end {
-                    if total >= end {
-                        break;
-                    }
-                } else if let Some(he) = hdr_end_pos {
-                    if chunked && chunked_body_complete(&out[he..total]) {
-                        break;
+    let mut hdr_line_count = 0u16;
+
+    // Stream headers line-by-line so arbitrary CDN headers never overflow a fixed buffer.
+    loop {
+        if rx_pos >= rx_len {
+            rx_pos = 0;
+            rx_len = match embassy_time::with_timeout(Duration::from_secs(4), tls.read(&mut rx)).await
+            {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return None,
+            };
+        }
+        let b = rx[rx_pos];
+        rx_pos += 1;
+        if b == b'\r' {
+            continue;
+        }
+        if b == b'\n' {
+            if line_idx == 0 {
+                break;
+            }
+            if let Ok(s) = core::str::from_utf8(&line[..line_idx]) {
+                if hdr_line_count == 0 {
+                    status = s
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|c| c.parse::<u16>().ok())
+                        .unwrap_or(0);
+                } else if let Some((k, v)) = s.split_once(':') {
+                    let kt = k.trim();
+                    let vt = v.trim();
+                    if kt.eq_ignore_ascii_case("content-length") {
+                        cl = vt.parse::<usize>().ok();
+                    } else if kt.eq_ignore_ascii_case("transfer-encoding")
+                        && vt.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                    {
+                        chunked = true;
                     }
                 }
             }
+            hdr_line_count += 1;
+            line_idx = 0;
+            continue;
+        }
+        if line_idx < line.len() {
+            line[line_idx] = b;
+            line_idx += 1;
         }
     }
-    if total == 0 { None } else { Some(total) }
+
+    if status != 200 {
+        return None;
+    }
+
+    // Pull remaining body into `body_out` (handles plain CL, chunked, or close-terminated).
+    let mut written = 0usize;
+    let take_buffered = |rx: &[u8], rx_pos: &mut usize, rx_len: usize, dst: &mut [u8], w: &mut usize| {
+        while *rx_pos < rx_len && *w < dst.len() {
+            dst[*w] = rx[*rx_pos];
+            *rx_pos += 1;
+            *w += 1;
+        }
+    };
+
+    if chunked {
+        let mut raw_chunked = [0u8; 768];
+        let mut raw_len = 0usize;
+        take_buffered(&rx, &mut rx_pos, rx_len, &mut raw_chunked, &mut raw_len);
+        while raw_len < raw_chunked.len() && !chunked_body_complete(&raw_chunked[..raw_len]) {
+            match embassy_time::with_timeout(Duration::from_secs(4), tls.read(&mut raw_chunked[raw_len..])).await {
+                Ok(Ok(n)) if n > 0 => raw_len += n,
+                _ => break,
+            }
+        }
+        let end = decode_chunked_in_place(&mut raw_chunked, 0, raw_len)?;
+        let n = end.min(body_out.len());
+        body_out[..n].copy_from_slice(&raw_chunked[..n]);
+        Some(n)
+    } else {
+        let target = cl.unwrap_or(body_out.len()).min(body_out.len());
+        take_buffered(&rx, &mut rx_pos, rx_len, &mut body_out[..target], &mut written);
+        while written < target {
+            match embassy_time::with_timeout(Duration::from_secs(4), tls.read(&mut body_out[written..target])).await {
+                Ok(Ok(n)) if n > 0 => written += n,
+                _ => break,
+            }
+        }
+        if let Some(expected) = cl {
+            (written >= expected.min(body_out.len())).then_some(written)
+        } else {
+            (written > 0).then_some(written)
+        }
+    }
 }
 
 async fn https_fetch<F: FnMut(usize, &str)>(
@@ -124,17 +182,13 @@ async fn https_fetch<F: FnMut(usize, &str)>(
     paths: &[&str],
     tls_rx: &mut [u8],
     tls_tx: &mut [u8],
-    out: &mut [u8],
+    body_buf: &mut [u8],
     mut on_resp: F,
 ) {
-    let addrs = match stack.dns_query(host, DnsQueryType::A).await {
-        Ok(a) if !a.is_empty() => a,
-        _ => {
-            warn!("TLS {}: DNS failed", host);
-            return;
-        }
+    let Some(embassy_net::IpAddress::Ipv4(ip)) = crate::resolve_host(stack, host).await else {
+        warn!("TLS {}: DNS failed", host);
+        return;
     };
-    let ip = addrs[0];
 
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 1024];
@@ -178,8 +232,8 @@ async fn https_fetch<F: FnMut(usize, &str)>(
             return;
         }
         let _ = tls.flush().await;
-        if let Some(n) = read_http_response(&mut tls, out).await {
-            if let Some(body) = extract_body(&mut out[..n]) {
+        if let Some(n) = read_http_response(&mut tls, body_buf).await {
+            if let Ok(body) = core::str::from_utf8(&body_buf[..n]) {
                 on_resp(idx, body);
             }
         } else {
@@ -208,24 +262,6 @@ fn decode_chunked_in_place(buf: &mut [u8], body_start: usize, end: usize) -> Opt
         r += sz + 2;
     }
     None
-}
-
-fn extract_body(raw: &mut [u8]) -> Option<&str> {
-    let pos = crate::find_http_header_end(raw)?;
-    let is_200 = core::str::from_utf8(&raw[..pos - 4])
-        .ok()
-        .and_then(|h| h.lines().next())
-        .is_some_and(|s| s.contains(" 200 "));
-    if !is_200 {
-        return None;
-    }
-    let chunked = is_chunked(&raw[..pos]);
-    let end = if chunked {
-        decode_chunked_in_place(raw, pos, raw.len())?
-    } else {
-        raw.len()
-    };
-    core::str::from_utf8(&raw[pos..end]).ok()
 }
 
 fn parse_u32_field(s: &str, key: &str) -> Option<u32> {
@@ -264,7 +300,7 @@ where
     P: Fn() -> bool,
     G: FnMut(ChainStats),
 {
-    let mut resp_buf = [0u8; 3072];
+    let mut resp_buf = [0u8; 512];
     let mut stats = ChainStats::default();
     let mut last_cur = get_currency();
     let mut last_coin = get_coin();
@@ -297,10 +333,11 @@ where
         };
         let coin_upper = if coin == "bch" { "BCH" } else { "BTC" };
 
-        if is_paused() {
-            continue;
-        }
         {
+            let _gate = crate::TLS_GATE.lock().await;
+            if is_paused() {
+                continue;
+            }
             let mut tls_rx = Vec::new();
             let mut tls_tx = Vec::new();
             if tls_rx.try_reserve_exact(16384).is_err() || tls_tx.try_reserve_exact(1024).is_err() {
@@ -353,22 +390,27 @@ where
                 )
                 .await;
                 if !got_h || !got_fee {
+                    let mempool_paths: &[&str] = match (got_h, got_fee) {
+                        (false, false) => &["/api/blocks/tip/height", "/api/v1/fees/recommended"],
+                        (false, true) => &["/api/blocks/tip/height"],
+                        (true, false) => &["/api/v1/fees/recommended"],
+                        (true, true) => &[],
+                    };
                     https_fetch(
                         stack,
                         "mempool.space",
-                        &["/api/blocks/tip/height", "/api/v1/fees/recommended"],
+                        mempool_paths,
                         &mut tls_rx,
                         &mut tls_tx,
                         &mut resp_buf,
                         |idx, body| {
-                            if idx == 0 && !got_h {
+                            let path = mempool_paths[idx];
+                            if path.ends_with("height") {
                                 if let Ok(h) = body.trim().parse::<u32>() {
                                     stats.block_height = h;
                                 }
-                            } else if idx == 1 && !got_fee {
-                                if let Some(f) = parse_u32_field(body, "\"fastestFee\"") {
-                                    stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
-                                }
+                            } else if let Some(f) = parse_u32_field(body, "\"fastestFee\"") {
+                                stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
                             }
                         },
                     )
@@ -430,8 +472,8 @@ where
                 coin_upper, stats.block_height, stats.fast_fee_sat, stats.btc_price
             );
             on_update(stats.clone());
-            // Sleep 120s total, waking early if user switches fiat currency or coin
-            for _ in 0..60 {
+            let total_steps = if stats.block_height > 0 && stats.btc_price > 0 { 60 } else { 15 };
+            for _ in 0..total_steps {
                 Timer::after(Duration::from_secs(2)).await;
                 let now_cur = get_currency();
                 let now_coin = get_coin();

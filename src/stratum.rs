@@ -11,7 +11,7 @@ pub struct StratumJob {
     pub job_id: String<64>,
     pub prevhash: [u8; 32],
     pub coinb1_state: Sha256State,
-    pub coinb2: Vec<u8, 1024>,
+    pub coinb2: Vec<u8, 1536>,
     pub merkle_branches: Vec<[u8; 32], MAX_MERKLE_BRANCHES>,
     pub version: [u8; 4],
     pub nbits: [u8; 4],
@@ -46,6 +46,7 @@ pub struct PreparedWork {
     pub nbits: [u8; 4],
     pub pool_diff: f64,
     pub version_bits: Option<u32>,
+    pub version_mask: u32,
 }
 
 /// Check if a 32-byte little-endian `sha256d` hash meets the block's compact `nbits` network target.
@@ -674,6 +675,8 @@ struct NotifyStream {
     clean_buf: [u8; 8],
     clean_len: usize,
     failed: bool,
+    small_raw: String<128>,
+    small_overflow: bool,
 }
 
 impl NotifyStream {
@@ -692,10 +695,23 @@ impl NotifyStream {
             clean_buf: [0u8; 8],
             clean_len: 0,
             failed: false,
+            small_raw: String::new(),
+            small_overflow: false,
         }
     }
 
+    fn is_done(&self) -> bool {
+        self.field >= 9
+    }
+
     fn feed(&mut self, b: u8) {
+        if !self.small_overflow && b.is_ascii() {
+            if self.small_raw.push(b as char).is_err() {
+                self.small_overflow = true;
+            }
+        } else {
+            self.small_overflow = true;
+        }
         if self.failed || self.field >= 9 {
             return;
         }
@@ -764,8 +780,8 @@ impl NotifyStream {
                 }
                 3 => self.field = 4,
                 4 => {
-                    if self.pos == 32 {
-                        let _ = self.job.merkle_branches.push(self.merkle_buf);
+                    if self.pos == 32 && self.job.merkle_branches.push(self.merkle_buf).is_err() {
+                        self.failed = true;
                     }
                 }
                 5 => {
@@ -786,6 +802,9 @@ impl NotifyStream {
                     }
                     self.field = 8;
                 }
+                8 => {
+                    self.field = 9;
+                }
                 _ => {}
             }
             self.in_str = false;
@@ -796,6 +815,12 @@ impl NotifyStream {
             0 => {
                 if self.job.job_id.push(b as char).is_err() {
                     self.failed = true;
+                }
+            }
+            8 if b.is_ascii_alphabetic() => {
+                if self.clean_len < self.clean_buf.len() {
+                    self.clean_buf[self.clean_len] = b;
+                    self.clean_len += 1;
                 }
             }
             1..=7 => {
@@ -884,8 +909,11 @@ impl NotifyStream {
 
 /// Incremental line decoder that streams arbitrary-length `mining.notify` coinbases without large RAM buffers.
 pub struct StratumLineDecoder {
-    line_buf: String<2048>,
+    line_buf: String<768>,
+    pre_params: String<96>,
     notify: Option<NotifyStream>,
+    notify_had_method: bool,
+    notify_tail_mode: bool,
     discard: bool,
 }
 
@@ -899,36 +927,59 @@ impl StratumLineDecoder {
     pub const fn new() -> Self {
         Self {
             line_buf: String::new(),
+            pre_params: String::new(),
             notify: None,
+            notify_had_method: false,
+            notify_tail_mode: false,
             discard: false,
         }
     }
 
     pub fn clear(&mut self) {
         self.line_buf.clear();
+        self.pre_params.clear();
         self.notify = None;
+        self.notify_had_method = false;
+        self.notify_tail_mode = false;
         self.discard = false;
     }
 
     pub fn feed_byte(&mut self, b: u8, conf_id: u32, sub_id: u32) -> Option<StratumEvent> {
         if b == b'\n' {
-            if let Some(ns) = self.notify.take() {
-                self.line_buf.clear();
-                self.discard = false;
-                return Some(ns.finish().map_or(StratumEvent::Unknown, StratumEvent::Notify));
-            }
-            if self.discard {
-                self.discard = false;
-                self.line_buf.clear();
-                return None;
-            }
-            let ev = parse_line(&self.line_buf, conf_id, sub_id);
-            self.line_buf.clear();
-            return Some(ev);
+            let ev = if let Some(ns) = self.notify.take() {
+                let is_notify = self.notify_had_method
+                    || find_json_str(&self.line_buf, "\"method\"") == Some("mining.notify");
+                if is_notify {
+                    Some(ns.finish().map_or(StratumEvent::Unknown, StratumEvent::Notify))
+                } else if !ns.small_overflow {
+                    let mut full: String<768> = String::new();
+                    let _ = full.push_str(&self.pre_params);
+                    let _ = full.push_str(&ns.small_raw);
+                    let _ = full.push_str(&self.line_buf);
+                    Some(parse_line(&full, conf_id, sub_id))
+                } else {
+                    Some(StratumEvent::Unknown)
+                }
+            } else if self.discard {
+                None
+            } else {
+                Some(parse_line(&self.line_buf, conf_id, sub_id))
+            };
+            self.clear();
+            return ev;
         }
 
+        if self.notify_tail_mode {
+            if b.is_ascii() {
+                let _ = self.line_buf.push(b as char);
+            }
+            return None;
+        }
         if let Some(ref mut ns) = self.notify {
             ns.feed(b);
+            if ns.is_done() {
+                self.notify_tail_mode = true;
+            }
             return None;
         }
         if self.discard || !b.is_ascii() {
@@ -939,11 +990,21 @@ impl StratumLineDecoder {
             self.line_buf.clear();
             return None;
         }
-        if b == b'[' && self.line_buf.len() < 160 {
-            if find_json_str(&self.line_buf, "\"method\"") == Some("mining.notify")
-                && self.line_buf.contains("\"params\"")
-            {
+        if b == b'[' && self.line_buf.len() < 192 {
+            let method = find_json_str(&self.line_buf, "\"method\"");
+            let before_bracket = self.line_buf[..self.line_buf.len() - 1].trim_end();
+            let after_params = before_bracket.ends_with(':')
+                && before_bracket[..before_bracket.len() - 1]
+                    .trim_end()
+                    .ends_with("\"params\"");
+            if after_params && (method == Some("mining.notify") || method.is_none()) {
+                self.notify_had_method = method == Some("mining.notify");
+                self.pre_params.clear();
+                if !self.notify_had_method {
+                    let _ = self.pre_params.push_str(&self.line_buf);
+                }
                 self.notify = Some(NotifyStream::new());
+                self.notify_tail_mode = false;
                 self.line_buf.clear();
             }
         }

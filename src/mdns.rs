@@ -135,6 +135,8 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
         let mut second_len = 0usize;
         let mut third_lbl: [u8; 16] = [0; 16];
         let mut third_len = 0usize;
+        let mut fourth_lbl: [u8; 16] = [0; 16];
+        let mut fourth_len = 0usize;
 
         let mut cur = pos;
         let mut jumped = false;
@@ -176,6 +178,9 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
             } else if lbl_idx == 2 && l <= third_lbl.len() {
                 third_lbl[..l].copy_from_slice(&pkt[cur..cur + l]);
                 third_len = l;
+            } else if lbl_idx == 3 && l <= fourth_lbl.len() {
+                fourth_lbl[..l].copy_from_slice(&pkt[cur..cur + l]);
+                fourth_len = l;
             }
             cur += l;
             if !jumped {
@@ -199,6 +204,15 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
             && second_lbl[..second_len].eq_ignore_ascii_case(b"_tcp")
             && (third_len == 0 || third_lbl[..third_len].eq_ignore_ascii_case(b"local"))
         {
+            want_ptr = true;
+        } else if first_len == hostname.len()
+            && first_lbl[..first_len].eq_ignore_ascii_case(hostname)
+            && (second_lbl[..second_len].eq_ignore_ascii_case(b"_nerdminer")
+                || second_lbl[..second_len].eq_ignore_ascii_case(b"_http"))
+            && third_lbl[..third_len].eq_ignore_ascii_case(b"_tcp")
+            && fourth_lbl[..fourth_len].eq_ignore_ascii_case(b"local")
+        {
+            want_a = true;
             want_ptr = true;
         }
     }
@@ -249,10 +263,23 @@ where
             let _ = sock.send_to(&resp[..n_ptr], (MDNS_ADDR, MDNS_PORT)).await;
         }
 
+        let mut last_host = host;
         let mut pkt = [0u8; 384];
         loop {
             if !stack.is_link_up() {
                 break;
+            }
+            let h_now = get_hostname();
+            if h_now != last_host && !h_now.is_empty() {
+                last_host = h_now;
+                let n_a = build_a_response(last_host.as_bytes(), ip, &mut resp);
+                if n_a > 0 {
+                    let _ = sock.send_to(&resp[..n_a], (MDNS_ADDR, MDNS_PORT)).await;
+                }
+                let n_ptr = build_ptr_response(last_host.as_bytes(), ip, &mut resp);
+                if n_ptr > 0 {
+                    let _ = sock.send_to(&resp[..n_ptr], (MDNS_ADDR, MDNS_PORT)).await;
+                }
             }
             let cur_ip = stack
                 .config_v4()

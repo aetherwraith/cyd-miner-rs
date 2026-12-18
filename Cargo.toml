@@ -2,7 +2,7 @@
 edition      = "2024"
 name         = "cyd-miner-rs"
 rust-version = "1.100"
-version      = "0.10.0"
+version      = "0.11.0"
 
 [[bin]]
 name = "cyd-miner-rs"
@@ -20,7 +20,7 @@ esp-rtos = { version = "0.5.0", features = [
 ] }
 
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["embedded-storage", "esp32", "log-04", "unstable-hal"] }
-log                    = "0.4.27"
+log                    = { version = "0.4.27", features = ["release_max_level_info"] }
 
 embassy-net = { version = "0.9.1", features = [
   "dhcpv4",

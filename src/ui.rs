@@ -96,6 +96,8 @@ pub struct UiSnapshot {
     pub failover_reason: String<32>,
     pub night_dim: bool,
     pub safe_mode: bool,
+    pub brightness: u8,
+    pub auto_brightness: bool,
 }
 
 impl Default for UiSnapshot {
@@ -156,6 +158,8 @@ impl Default for UiSnapshot {
             failover_reason: String::new(),
             night_dim: false,
             safe_mode: false,
+            brightness: 25,
+            auto_brightness: true,
         }
     }
 }
@@ -286,7 +290,9 @@ fn draw_header_status<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnap
         .into_styled(PrimitiveStyle::with_fill(CARD_TOP))
         .draw(disp)?;
 
-    let (status_txt, status_col) = if snap.ap_mode {
+    let (status_txt, status_col) = if snap.safe_mode {
+        ("SAFE", AMBER)
+    } else if snap.ap_mode {
         ("SETUP", AMBER)
     } else if snap.thermal_throttle {
         ("HOT!", AMBER)
@@ -410,13 +416,16 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || (p.hw_khs - snap.hw_khs).abs() >= 0.05
                     || (p.sw_khs - snap.sw_khs).abs() >= 0.05
                     || p.accent != snap.accent
-                    || p.fast_fee_sat != snap.fast_fee_sat
-                    || (p.net_diff - snap.net_diff).abs() >= 1.0
                     || p.block_alert != snap.block_alert
-                    || p.blocks_found != snap.blocks_found
             });
+            let sub2_dirty = hero_dirty
+                || prev.map_or(true, |p| {
+                    p.fast_fee_sat != snap.fast_fee_sat
+                        || (p.net_diff - snap.net_diff).abs() >= 1.0
+                        || p.blocks_found != snap.blocks_found
+                });
             if hero_dirty {
-                Rectangle::new(Point::new(14, 54), Size::new(172, 62))
+                Rectangle::new(Point::new(14, 54), Size::new(172, 46))
                     .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                     .draw(disp)?;
 
@@ -453,7 +462,11 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     MonoTextStyle::new(&FONT_6X10, BLUE),
                 )
                 .draw(disp)?;
-
+            }
+            if sub2_dirty {
+                Rectangle::new(Point::new(14, 100), Size::new(172, 16))
+                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+                    .draw(disp)?;
                 let mut sub2: String<28> = String::new();
                 let mut odds_str: String<16> = String::new();
                 format_solo_odds(snap.total_khs, snap.net_diff, &mut odds_str);
@@ -627,10 +640,19 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || p.night_dimming != snap.night_dimming
                     || p.night_dim != snap.night_dim
                     || p.flip_display != snap.flip_display
+                    || p.brightness != snap.brightness
+                    || p.auto_brightness != snap.auto_brightness
                     || p.ip_str != snap.ip_str
+            });
+            let info_btns_dirty = prev.map_or(true, |p| {
+                p.flip_display != snap.flip_display
+                    || p.night_dim != snap.night_dim
+                    || p.accent != snap.accent
             });
             if info_dirty {
                 draw_info_values(disp, snap)?;
+            }
+            if info_btns_dirty {
                 draw_info_buttons(disp, snap)?;
             }
         }
@@ -846,7 +868,44 @@ fn draw_info<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     Ok(())
 }
 
-fn draw_info_buttons<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+fn draw_pill_button<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    radius: u32,
+    label: &str,
+    active: bool,
+    inactive_bg: Rgb565,
+    accent: Rgb565,
+) -> Result<(), D::Error> {
+    let bg = if active { accent } else { inactive_bg };
+    let fg = if active { BG } else { TEXT_PRIMARY };
+    let bd = if active { accent } else { CARD_BORDER };
+    RoundedRectangle::with_equal_corners(
+        Rectangle::new(Point::new(x, y), Size::new(w, h)),
+        Size::new(radius, radius),
+    )
+    .into_styled(
+        embedded_graphics::primitives::PrimitiveStyleBuilder::new()
+            .fill_color(bg)
+            .stroke_color(bd)
+            .stroke_width(1)
+            .build(),
+    )
+    .draw(disp)?;
+    Text::with_alignment(
+        label,
+        Point::new(x + (w as i32) / 2, y + (h as i32) - 8),
+        MonoTextStyle::new(&FONT_6X10, fg),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+    Ok(())
+}
+
+pub fn draw_info_buttons<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     let btns = [
         (14i32, "FLIP", snap.flip_display),
         (88, "NIGHT", snap.night_dim),
@@ -854,28 +913,7 @@ fn draw_info_buttons<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnaps
         (236, "BR +", false),
     ];
     for (bx, label, active) in btns {
-        let bg = if active { snap.accent } else { CARD_TOP };
-        let fg = if active { BG } else { TEXT_PRIMARY };
-        let bd = if active { snap.accent } else { CARD_BORDER };
-        RoundedRectangle::with_equal_corners(
-            Rectangle::new(Point::new(bx, 164), Size::new(68, 24)),
-            Size::new(4, 4),
-        )
-        .into_styled(
-            embedded_graphics::primitives::PrimitiveStyleBuilder::new()
-                .fill_color(bg)
-                .stroke_color(bd)
-                .stroke_width(1)
-                .build(),
-        )
-        .draw(disp)?;
-        Text::with_alignment(
-            label,
-            Point::new(bx + 34, 180),
-            MonoTextStyle::new(&FONT_6X10, fg),
-            Alignment::Center,
-        )
-        .draw(disp)?;
+        draw_pill_button(disp, bx, 164, 68, 24, 4, label, active, CARD_TOP, snap.accent)?;
     }
     Ok(())
 }
@@ -909,7 +947,7 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
             snap.temp_c,
             snap.pool_ping_ms,
             if snap.flip_display { "180" } else { "0" },
-            if snap.night_dimming { "NIGHT" } else { "DAY" }
+            if snap.invert_colors { "Inv" } else { "Norm" }
         );
     }
     Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 92), txt).draw(disp)?;
@@ -932,10 +970,11 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
     } else {
         let _ = write!(
             line,
-            "Acc:{:.1}% | {}{} | {}",
+            "Acc:{:.1}% | Br:{}{} | {} | {}",
             acc_pct,
+            if snap.auto_brightness { "A" } else { "" },
+            snap.brightness,
             if snap.flip_display { "180" } else { "0" },
-            if snap.invert_colors { " Inv" } else { "" },
             if snap.night_dimming { "NIGHT" } else { "DAY" }
         );
     }
@@ -978,29 +1017,7 @@ fn draw_footer<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
         (ScreenTab::Info, "INFO", 270),
     ];
     for (tab, label, x) in tabs {
-        let active = snap.tab == tab;
-        let bg = if active { snap.accent } else { CARD_BG };
-        let fg = if active { BG } else { TEXT_PRIMARY };
-        let border = if active { snap.accent } else { CARD_BORDER };
-        RoundedRectangle::with_equal_corners(
-            Rectangle::new(Point::new(x, 211), Size::new(44, 23)),
-            Size::new(5, 5),
-        )
-        .into_styled(
-            embedded_graphics::primitives::PrimitiveStyleBuilder::new()
-                .fill_color(bg)
-                .stroke_color(border)
-                .stroke_width(1)
-                .build(),
-        )
-        .draw(disp)?;
-        Text::with_alignment(
-            label,
-            Point::new(x + 22, 226),
-            MonoTextStyle::new(&FONT_6X10, fg),
-            Alignment::Center,
-        )
-        .draw(disp)?;
+        draw_pill_button(disp, x, 211, 44, 23, 5, label, snap.tab == tab, CARD_BG, snap.accent)?;
     }
     Ok(())
 }

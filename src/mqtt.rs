@@ -15,6 +15,9 @@ pub enum MqttCmd {
     ScreenOn,
     ScreenOff,
     Reboot,
+    NightDim(bool),
+    AutoBrightness(bool),
+    Brightness(u8),
 }
 
 fn encode_rem_len(mut len: usize, out: &mut [u8], pos: &mut usize) {
@@ -135,6 +138,7 @@ const HA_SENSORS: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("best_diff", "Best Difficulty", "{{ value_json.best_diff }}", "", "", "measurement"),
     ("blocks_found", "Blocks Found", "{{ value_json.blocks_found }}", "", "", "total_increasing"),
     ("temp_c", "Chip Temperature", "{{ value_json.temp_c }}", "°C", "temperature", "measurement"),
+    ("wifi_rssi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength", "measurement"),
     ("uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration", "total_increasing"),
 ];
 
@@ -144,7 +148,7 @@ async fn publish_ha_discovery(
     base_topic: &str,
     pkt_buf: &mut [u8],
     topic_buf: &mut String<80>,
-    payload_buf: &mut String<512>,
+    payload_buf: &mut String<640>,
 ) -> bool {
     for &(key, label, tmpl, unit, dev_cls, st_cls) in HA_SENSORS {
         topic_buf.clear();
@@ -187,17 +191,23 @@ async fn publish_ha_discovery(
     true
 }
 
-pub async fn run_mqtt_client<F, G>(stack: Stack<'static>, get_state: F, mut on_cmd: G) -> !
+pub async fn run_mqtt_client<K, F, G>(
+    stack: Stack<'static>,
+    get_cfg_gen: K,
+    get_state: F,
+    mut on_cmd: G,
+) -> !
 where
+    K: Fn() -> u32,
     F: Fn() -> (WebTelemetry, MinerConfig),
     G: FnMut(MqttCmd),
 {
     let mut rx_buf = [0u8; 1024];
     let mut tx_buf = [0u8; 1024];
-    let mut pkt_buf = [0u8; 640];
+    let mut pkt_buf = [0u8; 768];
     let mut rx_stream = [0u8; 512];
     let mut topic_buf: String<80> = String::new();
-    let mut payload_buf: String<512> = String::new();
+    let mut payload_buf: String<640> = String::new();
 
     loop {
         if !stack.is_link_up() {
@@ -283,8 +293,12 @@ where
         }
         info!("MQTT connected to {}:{}", cfg.mqtt_host, cfg.mqtt_port);
 
+        let mut last_cfg_gen = get_cfg_gen();
         if let Some(n_on) = build_publish(&topic_buf, b"online", true, &mut pkt_buf) {
-            let _ = sock.write_all(&pkt_buf[..n_on]).await;
+            if sock.write_all(&pkt_buf[..n_on]).await.is_err() {
+                Timer::after(Duration::from_secs(5)).await;
+                continue;
+            }
         }
         if !publish_ha_discovery(
             &mut sock,
@@ -303,7 +317,10 @@ where
         topic_buf.clear();
         let _ = write!(topic_buf, "{}/cmd", base_topic);
         if let Some(n_sub) = build_subscribe(1, &topic_buf, &mut pkt_buf) {
-            let _ = sock.write_all(&pkt_buf[..n_sub]).await;
+            if sock.write_all(&pkt_buf[..n_sub]).await.is_err() {
+                Timer::after(Duration::from_secs(5)).await;
+                continue;
+            }
         }
 
         let mut last_pub = Instant::now() - Duration::from_secs(30);
@@ -315,32 +332,38 @@ where
             if !stack.is_link_up() || last_rx.elapsed() >= Duration::from_secs(75) {
                 break;
             }
-            let (tel, cur_cfg) = get_state();
-            if !cur_cfg.mqtt_enabled
-                || cur_cfg.mqtt_host != cfg.mqtt_host
-                || cur_cfg.mqtt_port != cfg.mqtt_port
-                || cur_cfg.mqtt_topic != cfg.mqtt_topic
-                || cur_cfg.mqtt_user != cfg.mqtt_user
-                || cur_cfg.mqtt_pass != cfg.mqtt_pass
-                || cur_cfg.resolved_hostname() != host_name
-            {
-                break;
+            let cur_gen = get_cfg_gen();
+            if cur_gen != last_cfg_gen {
+                last_cfg_gen = cur_gen;
+                let (_, cur_cfg) = get_state();
+                if !cur_cfg.mqtt_enabled
+                    || cur_cfg.mqtt_host != cfg.mqtt_host
+                    || cur_cfg.mqtt_port != cfg.mqtt_port
+                    || cur_cfg.mqtt_topic != cfg.mqtt_topic
+                    || cur_cfg.mqtt_user != cfg.mqtt_user
+                    || cur_cfg.mqtt_pass != cfg.mqtt_pass
+                    || cur_cfg.resolved_hostname() != host_name
+                {
+                    break;
+                }
             }
 
             if last_pub.elapsed() >= Duration::from_secs(30) {
                 last_pub = Instant::now();
+                let (tel, _) = get_state();
                 topic_buf.clear();
                 let _ = write!(topic_buf, "{}/state", base_topic);
                 payload_buf.clear();
                 let _ = write!(
                     payload_buf,
-                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"temp_c\":{:.1},\"uptime_s\":{},\"jobs\":{},\"pool\":{}}}",
+                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"temp_c\":{:.1},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{}}}",
                     tel.total_khs,
                     tel.shares_ok,
                     tel.shares_stale,
                     tel.best_diff,
                     tel.blocks_found,
                     tel.temp_c,
+                    tel.wifi_rssi,
                     tel.uptime_secs,
                     tel.jobs_recv,
                     tel.pool_connected
@@ -417,6 +440,10 @@ where
                             let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
                             let qos = (hdr >> 1) & 0x03;
                             let pid_bytes = if qos > 0 { 2 } else { 0 };
+                            if qos == 1 && 2 + tlen + 2 <= body.len() {
+                                let ack = [0x40, 0x02, body[2 + tlen], body[3 + tlen]];
+                                let _ = sock.write_all(&ack).await;
+                            }
                             if 2 + tlen + pid_bytes <= body.len() {
                                 let payload = &body[2 + tlen + pid_bytes..];
                                 if let Ok(text) = core::str::from_utf8(payload) {
@@ -429,6 +456,18 @@ where
                                         on_cmd(MqttCmd::ScreenOn);
                                     } else if cmd.eq_ignore_ascii_case("reboot") {
                                         on_cmd(MqttCmd::Reboot);
+                                    } else if let Some(val) = cmd.strip_prefix("night_dim:") {
+                                        if let Some(b) = crate::parse_bool_flag(val) {
+                                            on_cmd(MqttCmd::NightDim(b));
+                                        }
+                                    } else if let Some(val) = cmd.strip_prefix("auto_brightness:") {
+                                        if let Some(b) = crate::parse_bool_flag(val) {
+                                            on_cmd(MqttCmd::AutoBrightness(b));
+                                        }
+                                    } else if let Some(val) = cmd.strip_prefix("brightness:") {
+                                        if let Ok(b) = val.trim().parse::<u8>() {
+                                            on_cmd(MqttCmd::Brightness(b.clamp(1, 100)));
+                                        }
                                     }
                                 }
                             }

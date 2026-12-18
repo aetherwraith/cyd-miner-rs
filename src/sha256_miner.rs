@@ -528,6 +528,12 @@ impl PlCtx {
         }
         ctx
     }
+
+    /// Update the 32-bit Bitcoin block version word (`header[0..4]`) in-place for BIP-310 rolling.
+    #[inline(always)]
+    pub fn set_version_le(&mut self, ver_le: u32) {
+        self.hdr[0] = ver_le.swap_bytes();
+    }
 }
 
 /// Pipelined HW SHA-256d miner advancing `ctx.nonce` cleanly across chunks in BE order.

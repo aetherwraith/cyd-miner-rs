@@ -92,7 +92,7 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
     let mut tx_meta = [PacketMetadata::EMPTY; 2];
     let mut tx_buf = [0u8; 768];
     let mut pkt = [0u8; 576];
-    let mut resp = [0u8; 320];
+    let mut resp = [0u8; 344];
     let mut next_host: u8 = 2;
 
     loop {
@@ -217,6 +217,12 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                         resp[p..p + 2].copy_from_slice(&[6, 4]);
                         resp[p + 2..p + 6].copy_from_slice(&ap_ip);
                         p += 6;
+                        // Option 114: RFC 8910 Captive Portal API URI ("http://192.168.4.1/")
+                        const CAP_URI: &[u8] = b"http://192.168.4.1/";
+                        resp[p] = 114;
+                        resp[p + 1] = CAP_URI.len() as u8;
+                        resp[p + 2..p + 2 + CAP_URI.len()].copy_from_slice(CAP_URI);
+                        p += 2 + CAP_URI.len();
                     }
                     resp[p] = 255;
                     p += 1;

@@ -69,6 +69,9 @@ pub struct WebTelemetry {
     pub failover_reason: String<32>,
     pub failover_retry_s: u32,
     pub safe_mode: bool,
+    pub ap_mode: bool,
+    pub reset_reason: &'static str,
+    pub auth_enabled: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -152,6 +155,8 @@ pub struct ConfigPatch {
     pub static_gw: Option<String<16>>,
     pub static_mask: Option<String<16>>,
     pub static_dns: Option<String<16>>,
+    pub auth_enabled: Option<bool>,
+    pub auth_pass: Option<String<32>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -220,7 +225,7 @@ fn set_str<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
     true
 }
 
-pub fn format_probe_json(t: &WebTelemetry, out: &mut String<2048>) {
+pub fn format_probe_json<const N: usize>(t: &WebTelemetry, out: &mut String<N>) {
     out.clear();
     let _ = out.push_str(concat!(
         "{\"version\":\"",
@@ -232,18 +237,28 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut String<2048>) {
     write_json_str(out, &t.ip_str);
     let _ = write!(
         out,
-        ",\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"best_diff\":{:.3},\"pool_connected\":{},\"uptime_s\":{},\"hasDualOta\":{}}}",
+        ",\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"best_diff\":{:.3},\"pool_connected\":{},\"uptime_s\":{},\"temp_c\":{:.1},\"wifi_rssi\":{},\"safe_mode\":{},\"auth_enabled\":{},\"hasDualOta\":{},\"ota_slot\":",
         t.total_khs,
         t.shares_ok,
         t.shares_rej,
         t.best_diff,
         t.pool_connected,
         t.uptime_secs,
+        t.temp_c,
+        t.wifi_rssi,
+        t.safe_mode,
+        t.auth_enabled,
         t.has_dual_ota
     );
+    write_json_str(out, t.ota_slot);
+    let _ = out.push_str(",\"coin\":");
+    write_json_str(out, t.coin);
+    let _ = out.push_str(",\"reset_reason\":");
+    write_json_str(out, t.reset_reason);
+    let _ = out.push('}');
 }
 
-pub fn format_status_json(t: &WebTelemetry, out: &mut String<2048>) {
+pub fn format_status_json<const N: usize>(t: &WebTelemetry, out: &mut String<N>) {
     out.clear();
     let _ = out.push_str(concat!(
         "{\"version\":\"",
@@ -290,7 +305,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<2048>) {
     write_json_str(out, &t.pool_host);
     let _ = write!(
         out,
-        ",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"night_dimming\":{},\"flip_display\":{},\"invert_colors\":{},\"safe_mode\":{},\"hasDualOta\":{},\"ota_slot\":",
+        ",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"night_dimming\":{},\"flip_display\":{},\"invert_colors\":{},\"safe_mode\":{},\"auth_enabled\":{},\"hasDualOta\":{},\"ota_slot\":",
         t.pool_port,
         t.using_backup,
         t.wifi_connected,
@@ -301,9 +316,12 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<2048>) {
         t.flip_display,
         t.invert_colors,
         t.safe_mode,
+        t.auth_enabled,
         t.has_dual_ota
     );
     write_json_str(out, t.ota_slot);
+    let _ = out.push_str(",\"reset_reason\":");
+    write_json_str(out, t.reset_reason);
     let _ = write!(
         out,
         ",\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{},\"currency\":",
@@ -317,7 +335,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<2048>) {
     let _ = write!(out, ",\"accent\":\"#{:06x}\"}}", t.accent_rgb & 0x00FF_FFFF);
 }
 
-pub fn format_config_json(cfg: &MinerConfig, out: &mut String<2048>) {
+pub fn format_config_json<const N: usize>(cfg: &MinerConfig, out: &mut String<N>) {
     out.clear();
     let _ = out.push_str("{\"ssid\":");
     write_json_str(out, &cfg.ssid);
@@ -397,7 +415,7 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut String<2048>) {
     write_json_str(out, &cfg.static_mask);
     let _ = out.push_str(",\"static_dns\":");
     write_json_str(out, &cfg.static_dns);
-    let _ = out.push('}');
+    let _ = write!(out, ",\"auth_enabled\":{},\"auth_pass\":\"********\"}}", cfg.auth_enabled);
 }
 
 fn apply_user_split(wallet: &mut String<96>, worker: &mut String<24>, full_user: &str) -> bool {
@@ -409,7 +427,7 @@ fn apply_user_split(wallet: &mut String<96>, worker: &mut String<24>, full_user:
         }
     }
     let c1 = set_str(wallet, full_user);
-    let c2 = if c1 && !worker.is_empty() {
+    let c2 = if !full_user.contains('.') && !worker.is_empty() {
         worker.clear();
         true
     } else {
@@ -456,7 +474,7 @@ fn apply_pool_patch(
         changed |= set_str(worker, v);
     }
     if let Some(v) = p_pw {
-        if !v.is_empty() && v.as_str() != "********" {
+        if v.as_str() != "********" {
             changed |= set_str(pw, v);
         }
     }
@@ -473,6 +491,29 @@ fn apply_pool_patch(
         }
     }
     changed
+}
+
+pub fn validate_config_patch(patch: &ConfigPatch) -> Result<(), &'static str> {
+    for (val, is_mask) in [
+        (&patch.static_ip, false),
+        (&patch.static_gw, false),
+        (&patch.static_dns, false),
+        (&patch.static_mask, true),
+    ] {
+        if let Some(v) = val {
+            let t = v.trim();
+            if !t.is_empty() {
+                if is_mask {
+                    if crate::mask_to_prefix(t).is_none() {
+                        return Err("invalid static_mask (use e.g. 255.255.255.0 or /24)");
+                    }
+                } else if !crate::is_valid_ipv4(t) {
+                    return Err("invalid static IPv4 address");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> (bool, bool) {
@@ -539,7 +580,8 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> (bool, 
         cfg.mqtt_port = v;
     }
     if let Some(ref v) = patch.mqtt_topic {
-        set_str(&mut cfg.mqtt_topic, v);
+        let clean = MinerConfig::sanitize_mqtt_topic(v);
+        set_str(&mut cfg.mqtt_topic, &clean);
     }
     if let Some(ref v) = patch.currency {
         set_str(&mut cfg.currency, v);
@@ -563,14 +605,7 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> (bool, 
         cfg.invert_colors = v;
     }
     if let Some(ref c) = patch.city {
-        if let Some((_, lat, lon, tz)) = crate::time::lookup_city(c) {
-            cfg.latitude = lat;
-            cfg.longitude = lon;
-            set_str(&mut cfg.timezone, tz);
-            if patch.tz_offset_mins.is_none() {
-                cfg.tz_offset_mins = 0;
-            }
-        }
+        cfg.set_city(c, patch.tz_offset_mins.is_none());
     }
     if let Some(ref v) = patch.timezone {
         set_str(&mut cfg.timezone, v);
@@ -600,7 +635,8 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> (bool, 
         }
     }
     if let Some(ref v) = patch.hostname {
-        set_str(&mut cfg.hostname, v);
+        let clean = MinerConfig::sanitize_hostname(v);
+        set_str(&mut cfg.hostname, &clean);
     }
     if let Some(v) = patch.mqtt_enabled {
         cfg.mqtt_enabled = v;
@@ -614,16 +650,7 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> (bool, 
         }
     }
     if let Some(ref v) = patch.led_mode {
-        if v.eq_ignore_ascii_case("off")
-            || v.eq_ignore_ascii_case("status")
-            || v.eq_ignore_ascii_case("steady")
-        {
-            cfg.led_mode.clear();
-            for ch in v.chars() {
-                let _ = cfg.led_mode.push(ch.to_ascii_lowercase());
-            }
-            cfg.led_enabled = !v.eq_ignore_ascii_case("off");
-        }
+        cfg.set_led_mode(v);
     }
     if let Some(v) = patch.led_color {
         cfg.led_color = v & 0x00FF_FFFF;
@@ -646,16 +673,24 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> (bool, 
         cfg.temp_offset = v.clamp(-30, 30);
     }
     if let Some(ref v) = patch.static_ip {
-        wifi_changed |= set_str(&mut cfg.static_ip, v);
+        wifi_changed |= set_str(&mut cfg.static_ip, v.trim());
     }
     if let Some(ref v) = patch.static_gw {
-        wifi_changed |= set_str(&mut cfg.static_gw, v);
+        wifi_changed |= set_str(&mut cfg.static_gw, v.trim());
     }
     if let Some(ref v) = patch.static_mask {
-        wifi_changed |= set_str(&mut cfg.static_mask, v);
+        wifi_changed |= set_str(&mut cfg.static_mask, v.trim());
     }
     if let Some(ref v) = patch.static_dns {
-        wifi_changed |= set_str(&mut cfg.static_dns, v);
+        wifi_changed |= set_str(&mut cfg.static_dns, v.trim());
+    }
+    if let Some(v) = patch.auth_enabled {
+        cfg.auth_enabled = v;
+    }
+    if let Some(ref v) = patch.auth_pass {
+        if v.as_str() != "********" {
+            set_str(&mut cfg.auth_pass, v);
+        }
     }
 
     (wifi_changed, pool_changed)
@@ -688,7 +723,7 @@ fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
         .map(|_| out)
 }
 
-fn format_metrics_prom(t: &WebTelemetry, out: &mut String<2048>) {
+fn format_metrics_prom<const N: usize>(t: &WebTelemetry, out: &mut String<N>) {
     out.clear();
     let _ = write!(
         out,
@@ -721,7 +756,7 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut String<2048>) {
     );
 }
 
-fn format_cities_json(out: &mut String<2048>) {
+fn format_cities_json<const N: usize>(out: &mut String<N>) {
     out.clear();
     let _ = out.push('[');
     for (i, &(name, lat, lon, tz)) in crate::time::CITIES.iter().enumerate() {
@@ -742,16 +777,25 @@ async fn write_http_response_inner(
     status: &str,
     content_type: &str,
     gzip: bool,
+    cacheable: bool,
+    extra_hdr: &str,
     body: &[u8],
 ) {
-    let mut hdr: String<256> = String::new();
+    let mut hdr: String<320> = String::new();
     let enc = if gzip { "Content-Encoding: gzip\r\n" } else { "" };
+    let cc = if cacheable {
+        "Cache-Control: public, max-age=300\r\n"
+    } else {
+        ""
+    };
     let _ = write!(
         hdr,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{}{}{}Content-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         enc,
+        cc,
+        extra_hdr,
         body.len()
     );
     let _ = sock.write_all(hdr.as_bytes()).await;
@@ -765,7 +809,50 @@ async fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) {
-    write_http_response_inner(sock, status, content_type, false, body).await;
+    write_http_response_inner(sock, status, content_type, false, false, "", body).await;
+}
+
+async fn write_auth_required(sock: &mut TcpSocket<'_>) {
+    write_http_response_inner(
+        sock,
+        "401 Unauthorized",
+        "application/json",
+        false,
+        false,
+        "WWW-Authenticate: Bearer realm=\"cyd-miner-rs\"\r\n",
+        b"{\"error\":\"auth required\"}",
+    )
+    .await;
+}
+
+async fn finish_ota_reply<G: FnMut(WebAction), const N: usize>(
+    sock: &mut TcpSocket<'_>,
+    res: Result<usize, &'static str>,
+    json_buf: &mut String<N>,
+    on_action: &mut G,
+) {
+    json_buf.clear();
+    match res {
+        Ok(written) => {
+            let _ = write!(json_buf, "{{\"ok\":true,\"written\":{}}}", written);
+            write_http_response(sock, "200 OK", "application/json", json_buf.as_bytes()).await;
+            sock.close();
+            Timer::after(Duration::from_millis(300)).await;
+            on_action(WebAction::Reboot);
+        }
+        Err(msg) => {
+            let _ = json_buf.push_str("{\"ok\":false,\"error\":");
+            write_json_str(json_buf, msg);
+            let _ = json_buf.push('}');
+            write_http_response(
+                sock,
+                "500 Internal Server Error",
+                "application/json",
+                json_buf.as_bytes(),
+            )
+            .await;
+        }
+    }
 }
 
 pub async fn run_http_server<F, C, S, W, G, H, U>(
@@ -787,10 +874,10 @@ where
     H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>, Option<[u8; 32]>) -> Result<usize, &'static str>,
     U: AsyncFnMut(&str, Option<[u8; 32]>) -> Result<usize, &'static str>,
 {
-    let mut rx_buf = [0u8; 2048];
+    let mut rx_buf = [0u8; 1536];
     let mut tx_buf = [0u8; 1024];
-    let mut req_buf = [0u8; 2560];
-    let mut json_buf: String<2048> = String::new();
+    let mut req_buf = [0u8; 2048];
+    let mut json_buf: String<2304> = String::new();
 
     loop {
         if !stack.is_link_up() {
@@ -847,16 +934,42 @@ where
             let path = raw_path.split('?').next().unwrap_or("/");
             let cl_hdr = crate::parse_content_length(&req_buf[..hdr_end_pos]);
 
+            let protected = method == "POST"
+                && !matches!(
+                    path,
+                    "/generate_204" | "/hotspot-detect.html" | "/ncsi.txt" | "/connecttest.txt" | "/fwlink"
+                );
+            if protected {
+                if let Some(pass) = get_cfg().active_auth_pass() {
+                    if !crate::check_http_auth(&req_buf[..hdr_end_pos], pass) {
+                        write_auth_required(&mut sock).await;
+                        sock.close();
+                        Timer::after(Duration::from_millis(2)).await;
+                        continue;
+                    }
+                }
+            }
+
             match (method, path) {
                 ("GET", "/") => {
-                    write_http_response_inner(
-                        &mut sock,
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        true,
-                        INDEX_HTML_GZ,
-                    )
-                    .await;
+                    let host_hdr = crate::find_http_header(&req_buf[..hdr_end_pos], "host").unwrap_or("");
+                    if get_tel().ap_mode && !host_hdr.is_empty() && !host_hdr.starts_with("192.168.4.1") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://192.168.4.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = sock.flush().await;
+                    } else {
+                        write_http_response_inner(
+                            &mut sock,
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            true,
+                            true,
+                            "",
+                            INDEX_HTML_GZ,
+                        )
+                        .await;
+                    }
                 }
                 ("GET", "/probe") => {
                     let tel = get_tel();
@@ -905,12 +1018,13 @@ where
                     .await;
                 }
                 ("GET", "/api/logs") => {
-                    crate::logs::read_logs(&mut json_buf);
+                    let mut log_tmp: String<2048> = String::new();
+                    crate::logs::read_logs(&mut log_tmp);
                     write_http_response(
                         &mut sock,
                         "200 OK",
                         "text/plain; charset=utf-8",
-                        json_buf.as_bytes(),
+                        log_tmp.as_bytes(),
                     )
                     .await;
                 }
@@ -927,25 +1041,43 @@ where
                 ("POST", "/api/config") => match extract_req_body(&req_buf, total, cl_hdr) {
                     Ok(body) => {
                         let mut unesc = [0u8; 160];
-                        if let Ok((patch, _)) =
-                            serde_json_core::from_str_escaped::<ConfigPatch>(body, &mut unesc)
-                        {
-                            on_action(WebAction::UpdateConfig(patch));
-                            write_http_response(
-                                &mut sock,
-                                "200 OK",
-                                "application/json",
-                                b"{\"ok\":true}",
-                            )
-                            .await;
-                        } else {
-                            write_http_response(
-                                &mut sock,
-                                "400 Bad Request",
-                                "application/json",
-                                b"{\"error\":\"invalid or oversized json\"}",
-                            )
-                            .await;
+                        match serde_json_core::from_str_escaped::<ConfigPatch>(body, &mut unesc) {
+                            Ok((patch, _)) => match validate_config_patch(&patch) {
+                                Ok(()) => {
+                                    write_http_response(
+                                        &mut sock,
+                                        "200 OK",
+                                        "application/json",
+                                        b"{\"ok\":true}",
+                                    )
+                                    .await;
+                                    sock.close();
+                                    Timer::after(Duration::from_millis(80)).await;
+                                    on_action(WebAction::UpdateConfig(patch));
+                                }
+                                Err(msg) => {
+                                    json_buf.clear();
+                                    let _ = json_buf.push_str("{\"error\":");
+                                    write_json_str(&mut json_buf, msg);
+                                    let _ = json_buf.push('}');
+                                    write_http_response(
+                                        &mut sock,
+                                        "400 Bad Request",
+                                        "application/json",
+                                        json_buf.as_bytes(),
+                                    )
+                                    .await;
+                                }
+                            },
+                            Err(_) => {
+                                write_http_response(
+                                    &mut sock,
+                                    "400 Bad Request",
+                                    "application/json",
+                                    b"{\"error\":\"invalid or oversized json\"}",
+                                )
+                                .await;
+                            }
                         }
                     }
                     Err(true) => {
@@ -973,6 +1105,8 @@ where
                         "200 OK",
                         "text/html; charset=utf-8",
                         true,
+                        true,
+                        "",
                         UPDATE_HTML_GZ,
                     )
                     .await;
@@ -1006,40 +1140,15 @@ where
                             let _ = sock.flush().await;
                         }
                         let cl = crate::parse_content_length(&req_buf[..hdr_end]);
-                        let mut b_buf: String<80> = String::new();
+                        let mut b_buf: String<128> = String::new();
                         if let Some(b) = parse_boundary(&req_buf[..hdr_end]) {
                             let _ = b_buf.push_str(b);
                         }
                         let b_opt = if b_buf.is_empty() { None } else { Some(b_buf.as_str()) };
                         let sha_opt = crate::find_http_header(&req_buf[..hdr_end], "x-firmware-sha256")
                             .and_then(parse_sha256_hex);
-                        match on_ota(&mut sock, &req_buf[hdr_end..total], cl, b_opt, sha_opt).await {
-                            Ok(written) => {
-                                json_buf.clear();
-                                let _ = write!(json_buf, "{{\"ok\":true,\"written\":{}}}", written);
-                                write_http_response(
-                                    &mut sock,
-                                    "200 OK",
-                                    "application/json",
-                                    json_buf.as_bytes(),
-                                )
-                                .await;
-                                sock.close();
-                                Timer::after(Duration::from_millis(300)).await;
-                                on_action(WebAction::Reboot);
-                            }
-                            Err(msg) => {
-                                json_buf.clear();
-                                let _ = write!(json_buf, "{{\"ok\":false,\"error\":\"{}\"}}", msg);
-                                write_http_response(
-                                    &mut sock,
-                                    "500 Internal Server Error",
-                                    "application/json",
-                                    json_buf.as_bytes(),
-                                )
-                                .await;
-                            }
-                        }
+                        let res = on_ota(&mut sock, &req_buf[hdr_end..total], cl, b_opt, sha_opt).await;
+                        finish_ota_reply(&mut sock, res, &mut json_buf, &mut on_action).await;
                     } else {
                         write_http_response(
                             &mut sock,
@@ -1050,72 +1159,73 @@ where
                         .await;
                     }
                 }
-                ("POST", "/api/ota_url") => {
-                    let body = extract_req_body(&req_buf, total, cl_hdr).unwrap_or("");
-                    let mut unesc = [0u8; 160];
-                    if let Ok((req, _)) = serde_json_core::from_str_escaped::<OtaUrlReq>(body, &mut unesc) {
-                        let sha_opt = req.sha256.as_deref().and_then(parse_sha256_hex);
-                        match on_ota_url(req.url.as_str(), sha_opt).await {
-                            Ok(written) => {
-                                json_buf.clear();
-                                let _ = write!(json_buf, "{{\"ok\":true,\"written\":{}}}", written);
-                                write_http_response(&mut sock, "200 OK", "application/json", json_buf.as_bytes()).await;
-                                sock.close();
-                                Timer::after(Duration::from_millis(300)).await;
-                                on_action(WebAction::Reboot);
-                            }
-                            Err(msg) => {
-                                json_buf.clear();
-                                let _ = write!(json_buf, "{{\"ok\":false,\"error\":\"{}\"}}", msg);
-                                write_http_response(&mut sock, "500 Internal Server Error", "application/json", json_buf.as_bytes()).await;
-                            }
+                ("POST", "/api/ota_url") => match extract_req_body(&req_buf, total, cl_hdr) {
+                    Ok(body) => {
+                        let mut unesc = [0u8; 160];
+                        if let Ok((req, _)) = serde_json_core::from_str_escaped::<OtaUrlReq>(body, &mut unesc) {
+                            let sha_opt = req.sha256.as_deref().and_then(parse_sha256_hex);
+                            let res = on_ota_url(req.url.as_str(), sha_opt).await;
+                            finish_ota_reply(&mut sock, res, &mut json_buf, &mut on_action).await;
+                        } else {
+                            write_http_response(&mut sock, "400 Bad Request", "application/json", b"{\"ok\":false,\"error\":\"invalid json\"}").await;
                         }
-                    } else {
-                        write_http_response(&mut sock, "400 Bad Request", "application/json", b"{\"ok\":false,\"error\":\"invalid json\"}").await;
                     }
-                }
+                    Err(true) => {
+                        write_http_response(&mut sock, "413 Payload Too Large", "application/json", b"{\"ok\":false,\"error\":\"body truncated\"}").await;
+                    }
+                    Err(false) => {
+                        write_http_response(&mut sock, "400 Bad Request", "application/json", b"{\"ok\":false,\"error\":\"missing body\"}").await;
+                    }
+                },
                 ("POST", "/api/touch/calibrate") => {
                     on_action(WebAction::CalibrateTouch);
                     write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}").await;
                 }
-                ("POST", "/api/pools/test") => {
-                    let body = extract_req_body(&req_buf, total, cl_hdr).unwrap_or("");
-                    if let Ok((req, _)) = serde_json_core::from_str::<PoolTestReq>(body) {
-                        let ip_opt = crate::resolve_host(stack, req.host.as_str()).await;
-                        json_buf.clear();
-                        if let Some(ip) = ip_opt {
-                            let mut trx = [0u8; 256];
-                            let mut ttx = [0u8; 256];
-                            let mut tsock = TcpSocket::new(stack, &mut trx, &mut ttx);
-                            tsock.set_timeout(Some(Duration::from_secs(4)));
-                            let t0 = Instant::now();
-                            if tsock.connect((ip, req.port)).await.is_ok() {
-                                let ms = t0.elapsed().as_millis();
-                                tsock.abort();
-                                let _ = write!(json_buf, "{{\"ok\":true,\"latency_ms\":{}}}", ms);
+                ("POST", "/api/pools/test") => match extract_req_body(&req_buf, total, cl_hdr) {
+                    Ok(body) => {
+                        if let Ok((req, _)) = serde_json_core::from_str::<PoolTestReq>(body) {
+                            let ip_opt = crate::resolve_host(stack, req.host.as_str()).await;
+                            json_buf.clear();
+                            if let Some(ip) = ip_opt {
+                                let mut trx = [0u8; 256];
+                                let mut ttx = [0u8; 256];
+                                let mut tsock = TcpSocket::new(stack, &mut trx, &mut ttx);
+                                tsock.set_timeout(Some(Duration::from_secs(4)));
+                                let t0 = Instant::now();
+                                if tsock.connect((ip, req.port)).await.is_ok() {
+                                    let ms = t0.elapsed().as_millis();
+                                    tsock.abort();
+                                    let _ = write!(json_buf, "{{\"ok\":true,\"latency_ms\":{}}}", ms);
+                                } else {
+                                    let _ = json_buf.push_str("{\"ok\":false,\"error\":\"connect failed\"}");
+                                }
                             } else {
-                                let _ = json_buf.push_str("{\"ok\":false,\"error\":\"connect failed\"}");
+                                let _ = json_buf.push_str("{\"ok\":false,\"error\":\"dns failed\"}");
                             }
+                            write_http_response(
+                                &mut sock,
+                                "200 OK",
+                                "application/json",
+                                json_buf.as_bytes(),
+                            )
+                            .await;
                         } else {
-                            let _ = json_buf.push_str("{\"ok\":false,\"error\":\"dns failed\"}");
+                            write_http_response(
+                                &mut sock,
+                                "400 Bad Request",
+                                "application/json",
+                                b"{\"ok\":false,\"error\":\"invalid json\"}",
+                            )
+                            .await;
                         }
-                        write_http_response(
-                            &mut sock,
-                            "200 OK",
-                            "application/json",
-                            json_buf.as_bytes(),
-                        )
-                        .await;
-                    } else {
-                        write_http_response(
-                            &mut sock,
-                            "400 Bad Request",
-                            "application/json",
-                            b"{\"ok\":false,\"error\":\"invalid json\"}",
-                        )
-                        .await;
                     }
-                }
+                    Err(true) => {
+                        write_http_response(&mut sock, "413 Payload Too Large", "application/json", b"{\"ok\":false,\"error\":\"body truncated\"}").await;
+                    }
+                    Err(false) => {
+                        write_http_response(&mut sock, "400 Bad Request", "application/json", b"{\"ok\":false,\"error\":\"missing body\"}").await;
+                    }
+                },
                 ("GET", "/api/wifi/scan") => {
                     let scan = get_scan();
                     write_http_response(
@@ -1146,34 +1256,48 @@ where
                     )
                     .await;
                 }
-                ("POST", "/api/preview") => {
-                    let body = extract_req_body(&req_buf, total, cl_hdr).unwrap_or("");
-                    let mut unesc = [0u8; 64];
-                    if let Ok((p, _)) = serde_json_core::from_str_escaped::<PreviewPatch>(body, &mut unesc) {
-                        on_action(WebAction::Preview(p));
-                        write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}").await;
-                    } else {
+                ("POST", "/api/preview") => match extract_req_body(&req_buf, total, cl_hdr) {
+                    Ok(body) => {
+                        let mut unesc = [0u8; 64];
+                        if let Ok((p, _)) = serde_json_core::from_str_escaped::<PreviewPatch>(body, &mut unesc) {
+                            on_action(WebAction::Preview(p));
+                            write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}").await;
+                        } else {
+                            write_http_response(&mut sock, "400 Bad Request", "application/json", b"{\"ok\":false}").await;
+                        }
+                    }
+                    Err(true) => {
+                        write_http_response(&mut sock, "413 Payload Too Large", "application/json", b"{\"ok\":false}").await;
+                    }
+                    Err(false) => {
                         write_http_response(&mut sock, "400 Bad Request", "application/json", b"{\"ok\":false}").await;
                     }
-                }
-                ("POST", "/api/screen") => {
-                    let body = extract_req_body(&req_buf, total, cl_hdr).unwrap_or("");
-                    let tel = get_tel();
-                    let next = serde_json_core::from_str::<ScreenReq>(body)
-                        .ok()
-                        .and_then(|(r, _)| r.on)
-                        .unwrap_or(!tel.screen_on);
-                    on_action(WebAction::SetScreen(next));
-                    json_buf.clear();
-                    let _ = write!(json_buf, "{{\"ok\":true,\"screen_on\":{}}}", next);
-                    write_http_response(
-                        &mut sock,
-                        "200 OK",
-                        "application/json",
-                        json_buf.as_bytes(),
-                    )
-                    .await;
-                }
+                },
+                ("POST", "/api/screen") => match extract_req_body(&req_buf, total, cl_hdr) {
+                    Ok(body) => {
+                        let tel = get_tel();
+                        let next = serde_json_core::from_str::<ScreenReq>(body)
+                            .ok()
+                            .and_then(|(r, _)| r.on)
+                            .unwrap_or(!tel.screen_on);
+                        on_action(WebAction::SetScreen(next));
+                        json_buf.clear();
+                        let _ = write!(json_buf, "{{\"ok\":true,\"screen_on\":{}}}", next);
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            json_buf.as_bytes(),
+                        )
+                        .await;
+                    }
+                    Err(true) => {
+                        write_http_response(&mut sock, "413 Payload Too Large", "application/json", b"{\"ok\":false}").await;
+                    }
+                    Err(false) => {
+                        write_http_response(&mut sock, "400 Bad Request", "application/json", b"{\"ok\":false}").await;
+                    }
+                },
                 ("GET", "/events") => {
                     let claimed = SSE_ACTIVE
                         .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
@@ -1227,10 +1351,12 @@ where
                                     }
                                 }
                                 json_buf.clear();
-                                format_status_json(&tel, &mut json_buf);
-                                if sock.write_all(b"event: state\ndata: ").await.is_err()
-                                    || sock.write_all(json_buf.as_bytes()).await.is_err()
-                                    || sock.write_all(b"\n\n").await.is_err()
+                                let _ = json_buf.push_str("event: state\ndata: ");
+                                let mut state_json: String<2048> = String::new();
+                                format_status_json(&tel, &mut state_json);
+                                let _ = json_buf.push_str(&state_json);
+                                let _ = json_buf.push_str("\n\n");
+                                if sock.write_all(json_buf.as_bytes()).await.is_err()
                                     || sock.flush().await.is_err()
                                 {
                                     break;
