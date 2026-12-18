@@ -84,7 +84,7 @@ fn hex_nibble(b: u8) -> Result<u8, ()> {
 
 pub fn build_header(job: &StratumJob, en1: &[u8], en2: &[u8]) -> [u8; 80] {
     // 1. Coinbase = coinb1 + extranonce1 + extranonce2 + coinbase2
-    let mut cb: Vec<u8, 300> = Vec::new();
+    let mut cb: Vec<u8, 540> = Vec::new();
     let _ = cb.extend_from_slice(&job.coinb1);
     let _ = cb.extend_from_slice(en1);
     let _ = cb.extend_from_slice(en2);

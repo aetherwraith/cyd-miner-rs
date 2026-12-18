@@ -28,7 +28,7 @@ fn encode_dns_name(labels: &[&[u8]], buf: &mut [u8], pos: &mut usize) -> bool {
 }
 
 fn build_a_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
-    if out.len() < 64 {
+    if hostname.is_empty() || out.len() < 64 {
         return 0;
     }
     // Header: ID=0, Flags=0x8400 (Response, Authoritative), QD=0, AN=1, NS=0, AR=0
@@ -95,7 +95,7 @@ fn append_srv(
 }
 
 fn build_ptr_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
-    if out.len() < 64 {
+    if hostname.is_empty() || out.len() < 64 {
         return 0;
     }
     // Header: AN=2 (PTR _nerdminer._tcp.local, PTR _http._tcp.local), AR=3 (2x SRV + A)
@@ -238,7 +238,7 @@ where
         info!("mDNS active: {}.local -> {}.{}.{}.{}", host, ip[0], ip[1], ip[2], ip[3]);
 
         // Unsolicited announcement on boot/connect
-        let mut resp = [0u8; 384];
+        let mut resp = [0u8; 448];
         let n_a = build_a_response(host.as_bytes(), ip, &mut resp);
         if n_a > 0 {
             let _ = sock.send_to(&resp[..n_a], (MDNS_ADDR, MDNS_PORT)).await;

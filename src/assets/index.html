@@ -106,8 +106,10 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
   <div class="card blue"><div class="lbl">Jobs &amp; Network</div><div class="val" id="jb">#0</div><div class="sub" id="ip">--</div></div>
 </div>
 <div class="card cfg-card">
-  <div class="lbl" style="margin-bottom:12px">Miner Configuration</div>
+  <div class="lbl" style="margin-bottom:12px">Miner &amp; WiFi Configuration</div>
   <form id="cfg">
+    <div><label for="f_ssid">WiFi SSID</label><div style="display:flex;gap:6px"><input name="ssid" id="f_ssid"><select id="f_scan" style="width:120px;background:rgba(6,9,16,.85);border:1px solid var(--bd);color:var(--txt);padding:6px;border-radius:8px;font-size:12px"><option value="">Scan...</option></select></div></div>
+    <div><label for="f_wpw">WiFi Password</label><input name="wifi_pw" id="f_wpw" type="password" placeholder="leave blank to keep"></div>
     <div><label for="f_ph">Pool Host</label><input name="pool_host" id="f_ph"></div>
     <div><label for="f_pp">Pool Port</label><input name="pool_port" id="f_pp" type="number"></div>
     <div><label for="f_wl">Wallet</label><input name="wallet" id="f_wl"></div>
@@ -123,6 +125,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
       <button type="submit">Save &amp; Apply</button>
       <button type="button" class="sec" onclick="ident()">Identify LED</button>
       <button type="button" class="sec" onclick="rebootDev()">Reboot</button>
+      <button type="button" class="sec" onclick="resetDev()" style="color:var(--err)">Reset</button>
       <span id="msg"></span>
     </div>
   </form>
@@ -144,9 +147,10 @@ async function poll(){
     const r=await fetch('/api/status');const d=await r.json();
     if(d.accent)document.documentElement.style.setProperty('--cyan',d.accent);
     if(d.btc_price>0){
-      const sym=d.currency==='usd'?'$':d.currency==='eur'?'\u20ac':'\u00a3';
+      const cur=(d.currency||'gbp').toLowerCase();
+      const sym=cur==='usd'?'$':cur==='eur'?'\u20ac':'\u00a3';
       $('btc').textContent='BTC '+sym+d.btc_price.toLocaleString()+(d.block_height?' \u2022 #'+d.block_height:'');
-    }
+    }else{$('btc').textContent=d.block_height?'BTC -- \u2022 #'+d.block_height:'BTC --';}
     $('wk').textContent=d.hostname;
     const pill=$('st');pill.className='pill'+(d.pool_connected?(d.using_backup?' bk':''):' off');
     $('st_t').textContent=d.pool_connected?(d.using_backup?'BACKUP':'POOL'):'OFFLINE';
@@ -162,6 +166,7 @@ async function poll(){
 }
 async function loadCfg(){
   const r=await fetch('/api/config');const c=await r.json();
+  $('f_ssid').value=c.ssid||'';$('f_wpw').value='';
   $('f_ph').value=c.pool_host||'';$('f_pp').value=c.pool_port||3351;
   $('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';
   $('f_bh').value=c.backup_pool_host||'';$('f_bp').value=c.backup_pool_port||3333;
@@ -170,23 +175,35 @@ async function loadCfg(){
   if(c.currency)$('f_cur').value=c.currency.toLowerCase();
   $('f_ab').checked=c.auto_brightness!==false;
 }
+async function loadScan(){
+  try{
+    const r=await fetch('/api/wifi/scan');const list=await r.json();
+    const sel=$('f_scan');sel.innerHTML='<option value="">Nearby...</option>';
+    const seen=new Set();
+    list.forEach(a=>{if(a.ssid&&!seen.has(a.ssid)){seen.add(a.ssid);const o=document.createElement('option');o.value=a.ssid;o.textContent=a.ssid+' ('+a.rssi+')';sel.appendChild(o);}});
+  }catch(e){}
+}
+$('f_scan').onchange=e=>{if(e.target.value)$('f_ssid').value=e.target.value;};
 $('cfg').onsubmit=async e=>{
   e.preventDefault();
   const acHex=$('f_ac').value.replace('#','');
   const body={
+    ssid:$('f_ssid').value,
     pool_host:$('f_ph').value,pool_port:+$('f_pp').value,
     wallet:$('f_wl').value,worker:$('f_wk').value,
     backup_pool_host:$('f_bh').value,backup_pool_port:+$('f_bp').value,
     tz_offset_mins:+$('f_tz').value,screen_timeout_mins:+$('f_to').value,
     accent_rgb:parseInt(acHex,16)||0xf2fe,currency:$('f_cur').value,auto_brightness:$('f_ab').checked
   };
+  if($('f_wpw').value)body.wifi_pw=$('f_wpw').value;
   document.documentElement.style.setProperty('--cyan',$('f_ac').value);
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   $('msg').textContent=r.ok?'Saved!':'Error';setTimeout(()=>$('msg').textContent='',2500);
 };
 async function ident(){await fetch('/api/identify',{method:'POST'});$('msg').textContent='Identifying 10s...';setTimeout(()=>$('msg').textContent='',2500);}
 async function rebootDev(){await fetch('/api/reboot',{method:'POST'});$('msg').textContent='Rebooting...';}
-loadCfg();poll();setInterval(poll,2000);
+async function resetDev(){if(!confirm('Factory reset WiFi & stats?'))return;await fetch('/api/reset',{method:'POST'});$('msg').textContent='Resetting...';}
+loadCfg();loadScan();poll();setInterval(poll,2000);
 </script>
 </body>
 </html>

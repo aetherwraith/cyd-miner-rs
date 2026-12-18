@@ -140,6 +140,8 @@ static FAST_FEE_SAT: AtomicU32 = AtomicU32::new(0);
 static BTC_PRICE: AtomicU32 = AtomicU32::new(0);
 static SCREEN_CMD: AtomicU32 = AtomicU32::new(0); // 1=on, 2=off
 static HAS_DUAL_OTA: AtomicBool = AtomicBool::new(false);
+static PENDING_WIFI_RECONNECT: AtomicBool = AtomicBool::new(false);
+static REBOOT_REQ: AtomicBool = AtomicBool::new(false);
 static FACTORY_RESET_REQ: AtomicBool = AtomicBool::new(false);
 static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, String<512>> = Mutex::new(String::new());
 static OTA_SLOT: Mutex<CriticalSectionRawMutex, &'static str> = Mutex::new("factory");
@@ -356,11 +358,6 @@ async fn wifi_task(mut controller: WifiController<'static>) {
             continue;
         }
 
-        let need_scan = WIFI_SCAN_JSON.try_lock().map(|g| g.is_empty()).unwrap_or(false);
-        if need_scan {
-            update_wifi_scan(&mut controller).await;
-        }
-
         info!("WiFi connecting to '{}'...", ssid);
         match controller.connect_async().await {
             Ok(_) => {
@@ -402,28 +399,30 @@ async fn mdns_task(stack: Stack<'static>) {
     .await
 }
 
+fn read_state() -> (WebTelemetry, MinerConfig) {
+    let tel = SHARED_TELEMETRY
+        .try_lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+    let cfg = SHARED_CFG
+        .try_lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+    (tel, cfg)
+}
+
 #[embassy_executor::task]
 async fn mqtt_task(stack: Stack<'static>) {
     run_mqtt_client(
         stack,
-        || {
-            let tel = SHARED_TELEMETRY
-                .try_lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .unwrap_or_default();
-            let cfg = SHARED_CFG
-                .try_lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .unwrap_or_default();
-            (tel, cfg)
-        },
+        read_state,
         |cmd| match cmd {
             MqttCmd::Identify => IDENTIFY_REQ.store(true, Ordering::Relaxed),
             MqttCmd::ScreenOn => SCREEN_CMD.store(1, Ordering::Relaxed),
             MqttCmd::ScreenOff => SCREEN_CMD.store(2, Ordering::Relaxed),
-            MqttCmd::Reboot => software_reset(),
+            MqttCmd::Reboot => REBOOT_REQ.store(true, Ordering::Relaxed),
         },
     )
     .await
@@ -519,19 +518,7 @@ async fn ap_dhcp_task(stack: Stack<'static>) {
 async fn http_task(stack: Stack<'static>) {
     run_http_server(
         stack,
-        || {
-            let tel = SHARED_TELEMETRY
-                .try_lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .unwrap_or_default();
-            let cfg = SHARED_CFG
-                .try_lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .unwrap_or_default();
-            (tel, cfg)
-        },
+        read_state,
         || {
             WIFI_SCAN_JSON
                 .try_lock()
@@ -560,7 +547,7 @@ async fn http_task(stack: Stack<'static>) {
                 IDENTIFY_REQ.store(true, Ordering::Relaxed);
             }
             WebAction::Reboot => {
-                software_reset();
+                REBOOT_REQ.store(true, Ordering::Relaxed);
             }
             WebAction::FactoryReset => {
                 FACTORY_RESET_REQ.store(true, Ordering::Relaxed);
@@ -652,7 +639,10 @@ async fn stratum_task(stack: Stack<'static>) {
         }
         stack.wait_config_up().await;
 
-        POOL_RECONNECT.store(false, Ordering::Relaxed);
+        if POOL_RECONNECT.swap(false, Ordering::AcqRel) {
+            use_backup = false;
+            primary_fails = 0;
+        }
         let cfg = {
             let guard = SHARED_CFG.lock().await;
             guard.as_ref().unwrap().clone()
@@ -828,7 +818,8 @@ async fn stratum_task(stack: Stack<'static>) {
                                         if accepted {
                                             info!("Stratum authorized!");
                                         } else {
-                                            warn!("Stratum authorize failed!");
+                                            warn!("Stratum authorize failed; reconnecting...");
+                                            break;
                                         }
                                     } else {
                                         if let Some(t) = share_sent_at.take() {
@@ -1075,7 +1066,7 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
         }
         "reboot" => {
             esp_println::println!("Rebooting...");
-            software_reset();
+            REBOOT_REQ.store(true, Ordering::Relaxed);
         }
         _ => esp_println::println!("ERR: unknown command '{}' (try 'help')", cmd),
     }
@@ -1323,6 +1314,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_btn_press = Instant::now();
     let mut last_best_save = Instant::now();
     let mut screen_on = true;
+    let mut last_rgb: u8 = 0xFF;
     let mut share_flash_until: Option<Instant> = None;
     let mut identify_until: Option<Instant> = None;
     let mut last_sw = 0u32;
@@ -1383,11 +1375,20 @@ async fn main(spawner: Spawner) -> ! {
         // Apply web config patch if received
         if let Ok(mut pguard) = PENDING_WEB_PATCH.try_lock() {
             if let Some(patch_json) = pguard.take() {
+                let prev_cur = cfg.currency.clone();
+                let prev_auto = cfg.auto_brightness;
                 match apply_config_patch(&mut cfg, &patch_json) {
                     Ok((wifi_changed, pool_changed)) => {
+                        if !cfg.currency.as_str().eq_ignore_ascii_case(prev_cur.as_str()) {
+                            BTC_PRICE.store(0, Ordering::Relaxed);
+                        }
+                        if !cfg.auto_brightness && (prev_auto || BRIGHTNESS_PCT.load(Ordering::Relaxed) != cfg.brightness as u32) {
+                            BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
+                            BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
+                        }
                         CONFIG_DIRTY.store(true, Ordering::Relaxed);
                         if wifi_changed {
-                            WIFI_RECONNECT.store(true, Ordering::Relaxed);
+                            PENDING_WIFI_RECONNECT.store(true, Ordering::Relaxed);
                         }
                         if pool_changed {
                             POOL_RECONNECT.store(true, Ordering::Relaxed);
@@ -1404,7 +1405,7 @@ async fn main(spawner: Spawner) -> ! {
 
         // Handle factory reset request from web API
         if FACTORY_RESET_REQ.swap(false, Ordering::AcqRel) {
-            cfg = MinerConfig::default();
+            cfg = MinerConfig::factory_blank();
             let mut fguard = SHARED_FLASH.lock().await;
             if let Some(ref mut flash) = *fguard {
                 let _ = with_flash_paused(async { save_config(flash, &cfg) }).await;
@@ -1430,6 +1431,9 @@ async fn main(spawner: Spawner) -> ! {
                     warn!("Failed to save config to flash!");
                 }
             }
+            if PENDING_WIFI_RECONNECT.swap(false, Ordering::AcqRel) {
+                WIFI_RECONNECT.store(true, Ordering::Relaxed);
+            }
             snap.worker = cfg.worker.clone();
             snap.pool_host.clear();
             let _ = snap.pool_host.push_str(&cfg.pool_host);
@@ -1443,6 +1447,13 @@ async fn main(spawner: Spawner) -> ! {
                 }
             }
             snap.pool_port = cfg.pool_port;
+        }
+
+        // Clean synchronized reboot after any pending flash write settles
+        if REBOOT_REQ.swap(false, Ordering::AcqRel) {
+            let _fguard = SHARED_FLASH.lock().await;
+            Timer::after(Duration::from_millis(50)).await;
+            software_reset();
         }
 
         // Apply backlight duty changes
@@ -1508,6 +1519,11 @@ async fn main(spawner: Spawner) -> ! {
 
         // RGB LED: 10s identify strobe, brief emerald flash on accepted share, else accent status
         let mut set_rgb = |r: bool, g: bool, b: bool| {
+            let bits = (r as u8) | ((g as u8) << 1) | ((b as u8) << 2);
+            if bits == last_rgb {
+                return;
+            }
+            last_rgb = bits;
             if r { led_r.set_low(); } else { led_r.set_high(); }
             if g { led_g.set_low(); } else { led_g.set_high(); }
             if b { led_b.set_low(); } else { led_b.set_high(); }
@@ -1674,8 +1690,9 @@ async fn main(spawner: Spawner) -> ! {
                             } else {
                                 (75 - ((ldr_smooth * 67) / 2500)) as u8
                             };
-                            BRIGHTNESS_PCT.store(bl_pct as u32, Ordering::Relaxed);
-                            let _ = bl_ch.set_duty(bl_pct);
+                            if BRIGHTNESS_PCT.swap(bl_pct as u32, Ordering::Relaxed) != bl_pct as u32 {
+                                let _ = bl_ch.set_duty(bl_pct);
+                            }
                             break;
                         }
                     }

@@ -50,7 +50,7 @@ pub enum ScreenTab {
 #[derive(Clone)]
 pub struct UiSnapshot {
     pub worker: String<24>,
-    pub pool_host: String<40>,
+    pub pool_host: String<64>,
     pub pool_port: u16,
     pub wifi_connected: bool,
     pub pool_connected: bool,
@@ -200,24 +200,21 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
 
     match snap.tab {
         ScreenTab::Dash => {
-            let hero_dirty = prev.map_or(true, |p| {
-                (p.total_khs - snap.total_khs).abs() >= 0.05
-                    || (p.hw_khs - snap.hw_khs).abs() >= 0.05
-                    || (p.sw_khs - snap.sw_khs).abs() >= 0.05
-                    || p.accent != snap.accent
-                    || p.btc_price != snap.btc_price
-                    || p.currency != snap.currency
+            let price_dirty = prev.map_or(true, |p| {
+                p.btc_price != snap.btc_price || p.currency != snap.currency
             });
-            if hero_dirty {
+            if price_dirty {
                 Rectangle::new(Point::new(82, 40), Size::new(104, 14))
                     .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                     .draw(disp)?;
                 if snap.btc_price > 0 {
                     let mut p_str: String<16> = String::new();
-                    let cur = match snap.currency.as_str() {
-                        "usd" | "USD" => "USD $",
-                        "eur" | "EUR" => "EUR ",
-                        _ => "GBP ",
+                    let cur = if snap.currency.as_str().eq_ignore_ascii_case("usd") {
+                        "USD $"
+                    } else if snap.currency.as_str().eq_ignore_ascii_case("eur") {
+                        "EUR "
+                    } else {
+                        "GBP "
                     };
                     if snap.btc_price >= 1000 {
                         let _ = write!(
@@ -237,7 +234,15 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     )
                     .draw(disp)?;
                 }
+            }
 
+            let hero_dirty = prev.map_or(true, |p| {
+                (p.total_khs - snap.total_khs).abs() >= 0.05
+                    || (p.hw_khs - snap.hw_khs).abs() >= 0.05
+                    || (p.sw_khs - snap.sw_khs).abs() >= 0.05
+                    || p.accent != snap.accent
+            });
+            if hero_dirty {
                 Rectangle::new(Point::new(14, 56), Size::new(172, 52))
                     .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                     .draw(disp)?;
@@ -511,8 +516,9 @@ fn draw_info<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     Text::new("Panel : ILI9341 320x240 SPI", Point::new(16, 106), txt).draw(disp)?;
     Text::new("Touch : XPT2046 (GPIO33/36)", Point::new(16, 128), txt).draw(disp)?;
 
-    let mut p: String<40> = String::new();
-    let _ = write!(p, "Pool  : {}:{}", snap.pool_host, snap.pool_port);
+    let mut p: String<48> = String::new();
+    let ph_len = snap.pool_host.len().min(28);
+    let _ = write!(p, "Pool  : {}:{}", &snap.pool_host.as_str()[..ph_len], snap.pool_port);
     Text::new(p.as_str(), Point::new(16, 150), txt).draw(disp)?;
     Text::new("Serial: 115200 baud CLI", Point::new(16, 172), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED)).draw(disp)?;
     Ok(())

@@ -120,6 +120,17 @@ impl Default for MinerConfig {
     }
 }
 
+impl MinerConfig {
+    /// Blank WiFi + cleared stats config used by `POST /api/reset` to enter AP setup mode.
+    pub fn factory_blank() -> Self {
+        let mut cfg = Self::default();
+        cfg.ssid.clear();
+        cfg.wifi_pw.clear();
+        cfg.best_diff_milli = 0;
+        cfg
+    }
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {

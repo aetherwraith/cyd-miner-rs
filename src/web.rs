@@ -21,7 +21,7 @@ use serde::Deserialize;
 pub struct WebTelemetry {
     pub worker: String<24>,
     pub ip_str: String<16>,
-    pub pool_host: String<40>,
+    pub pool_host: String<64>,
     pub pool_port: u16,
     pub wifi_connected: bool,
     pub pool_connected: bool,
@@ -67,6 +67,7 @@ pub struct ConfigPatch<'a> {
     pub currency: Option<&'a str>,
     pub accent_rgb: Option<u32>,
     pub auto_brightness: Option<bool>,
+    pub brightness: Option<u8>,
 }
 
 pub enum WebAction {
@@ -254,6 +255,9 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bo
     if let Some(v) = patch.auto_brightness {
         cfg.auto_brightness = v;
     }
+    if let Some(v) = patch.brightness {
+        cfg.brightness = v.min(100);
+    }
 
     Ok((wifi_changed, pool_changed))
 }
@@ -303,8 +307,8 @@ where
     H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>) -> Result<usize, &'static str>,
 {
     let mut rx_buf = [0u8; 2048];
-    let mut tx_buf = [0u8; 2048];
-    let mut req_buf = [0u8; 1024];
+    let mut tx_buf = [0u8; 1024];
+    let mut req_buf = [0u8; 1536];
     let mut json_buf: String<768> = String::new();
 
     loop {
@@ -328,7 +332,7 @@ where
         let mut total = 0usize;
         while total < req_buf.len() {
             match embassy_time::with_timeout(
-                Duration::from_millis(300),
+                Duration::from_millis(1000),
                 sock.read(&mut req_buf[total..]),
             )
             .await
@@ -341,7 +345,7 @@ where
                         if first.starts_with("POST /update") {
                             break;
                         }
-                        let cl = parse_content_length(&req_buf[..hdr_end]);
+                        let cl = crate::parse_content_length(&req_buf[..hdr_end]);
                         if total >= hdr_end + cl {
                             break;
                         }
@@ -408,7 +412,9 @@ where
                     if let Some(hdr_end) = crate::find_http_header_end(&req_buf[..total]) {
                         let body = core::str::from_utf8(&req_buf[hdr_end..total]).unwrap_or("");
                         let mut p: String<512> = String::new();
-                        if p.push_str(body).is_ok() {
+                        if serde_json_core::from_str::<ConfigPatch>(body).is_ok()
+                            && p.push_str(body).is_ok()
+                        {
                             on_action(WebAction::UpdateConfig { patch_json: p });
                             write_http_response(
                                 &mut sock,
@@ -422,7 +428,7 @@ where
                                 &mut sock,
                                 "400 Bad Request",
                                 "application/json",
-                                b"{\"error\":\"body too large\"}",
+                                b"{\"error\":\"invalid or oversized json\"}",
                             )
                             .await;
                         }
@@ -473,7 +479,7 @@ where
                             let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
                             let _ = sock.flush().await;
                         }
-                        let cl = parse_content_length(&req_buf[..hdr_end]);
+                        let cl = crate::parse_content_length(&req_buf[..hdr_end]);
                         let mut b_buf: String<80> = String::new();
                         if let Some(b) = parse_boundary(&req_buf[..hdr_end]) {
                             let _ = b_buf.push_str(b);
@@ -590,23 +596,15 @@ where
     }
 }
 
-fn parse_content_length(hdr_bytes: &[u8]) -> usize {
-    let s = core::str::from_utf8(hdr_bytes).unwrap_or("");
-    for line in s.lines() {
-        if line.len() > 15 && line[..15].eq_ignore_ascii_case("content-length:") {
-            if let Ok(n) = line[15..].trim().parse::<usize>() {
-                return n;
-            }
-        }
-    }
-    0
-}
-
 fn parse_boundary(hdr_bytes: &[u8]) -> Option<&str> {
     let s = core::str::from_utf8(hdr_bytes).ok()?;
     for line in s.lines() {
         if line.len() > 13 && line[..13].eq_ignore_ascii_case("content-type:") {
-            if let Some(idx) = line.find("boundary=") {
+            let lower_idx = line
+                .as_bytes()
+                .windows(9)
+                .position(|w| w.eq_ignore_ascii_case(b"boundary="));
+            if let Some(idx) = lower_idx {
                 let raw_b = line[idx + 9..].split(';').next().unwrap_or("");
                 let b = raw_b.trim().trim_matches('"');
                 if !b.is_empty() {

@@ -33,7 +33,7 @@ pub async fn run_captive_dns(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
             }
             match embassy_time::with_timeout(Duration::from_secs(5), sock.recv_from(&mut pkt)).await
             {
-                Ok(Ok((n, ep))) if n >= 12 => {
+                Ok(Ok((n, ep))) if n >= 12 && (pkt[2] & 0x80) == 0 => {
                     // Find end of first question (QNAME + QTYPE + QCLASS)
                     let mut q_end = 12usize;
                     while q_end < n {
@@ -51,24 +51,31 @@ pub async fn run_captive_dns(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                     if q_end + 4 > n || q_end + 4 + 16 > resp.len() {
                         continue;
                     }
+                    let qtype = u16::from_be_bytes([pkt[q_end], pkt[q_end + 1]]);
                     let q_len = (q_end + 4) - 12;
                     resp[..12].copy_from_slice(&pkt[..12]);
                     resp[2] = 0x81; // QR=1, RD=1
                     resp[3] = 0x80; // RA=1, RCODE=0
                     resp[4..6].copy_from_slice(&[0x00, 0x01]); // QDCOUNT=1
-                    resp[6..8].copy_from_slice(&[0x00, 0x01]); // ANCOUNT=1
                     resp[8..12].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
                     resp[12..12 + q_len].copy_from_slice(&pkt[12..12 + q_len]);
                     let ans = 12 + q_len;
-                    resp[ans..ans + 12].copy_from_slice(&[
-                        0xC0, 0x0C, // pointer to QNAME
-                        0x00, 0x01, // TYPE A
-                        0x00, 0x01, // CLASS IN
-                        0x00, 0x00, 0x00, 0x3C, // TTL 60s
-                        0x00, 0x04, // RDLENGTH 4
-                    ]);
-                    resp[ans + 12..ans + 16].copy_from_slice(&ap_ip);
-                    let _ = sock.send_to(&resp[..ans + 16], ep).await;
+                    if qtype == 1 || qtype == 255 {
+                        resp[6..8].copy_from_slice(&[0x00, 0x01]); // ANCOUNT=1
+                        resp[ans..ans + 12].copy_from_slice(&[
+                            0xC0, 0x0C, // pointer to QNAME
+                            0x00, 0x01, // TYPE A
+                            0x00, 0x01, // CLASS IN
+                            0x00, 0x00, 0x00, 0x3C, // TTL 60s
+                            0x00, 0x04, // RDLENGTH 4
+                        ]);
+                        resp[ans + 12..ans + 16].copy_from_slice(&ap_ip);
+                        let _ = sock.send_to(&resp[..ans + 16], ep).await;
+                    } else {
+                        // Return clean NODATA for AAAA / HTTPS / SRV / etc.
+                        resp[6..8].copy_from_slice(&[0x00, 0x00]); // ANCOUNT=0
+                        let _ = sock.send_to(&resp[..ans], ep).await;
+                    }
                 }
                 Ok(Err(_)) => break,
                 _ => {}
@@ -141,19 +148,40 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                         _ => continue,
                     };
 
-                    let offer_last = if req_ip[0] == ap_ip[0]
-                        && req_ip[1] == ap_ip[1]
-                        && req_ip[2] == ap_ip[2]
-                        && req_ip[3] >= 2
-                        && req_ip[3] <= 250
-                    {
-                        req_ip[3]
+                    let requested = if req_ip != [0u8; 4] {
+                        req_ip
+                    } else {
+                        [pkt[12], pkt[13], pkt[14], pkt[15]] // ciaddr on RENEW
+                    };
+
+                    let mut nak = false;
+                    let offer_last = if requested != [0u8; 4] {
+                        if requested[0] == ap_ip[0]
+                            && requested[1] == ap_ip[1]
+                            && requested[2] == ap_ip[2]
+                            && requested[3] >= 2
+                            && requested[3] <= 250
+                        {
+                            requested[3]
+                        } else if msg_type == 3 {
+                            nak = true;
+                            0
+                        } else {
+                            let h = next_host;
+                            next_host = if next_host >= 20 { 2 } else { next_host + 1 };
+                            h
+                        }
                     } else {
                         let h = next_host;
                         next_host = if next_host >= 20 { 2 } else { next_host + 1 };
                         h
                     };
-                    let yiaddr = [ap_ip[0], ap_ip[1], ap_ip[2], offer_last];
+                    let reply_type = if nak { 6u8 } else { reply_type };
+                    let yiaddr = if nak {
+                        [0u8; 4]
+                    } else {
+                        [ap_ip[0], ap_ip[1], ap_ip[2], offer_last]
+                    };
 
                     resp.fill(0);
                     resp[0] = 2; // BOOTREPLY

@@ -34,3 +34,16 @@ pub fn write_json_escaped(out: &mut impl core::fmt::Write, s: &str) {
 pub fn find_http_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
+
+/// Parse `Content-Length` from an HTTP header slice (case-insensitive).
+pub fn parse_content_length(hdr_bytes: &[u8]) -> usize {
+    let s = core::str::from_utf8(hdr_bytes).unwrap_or("");
+    for line in s.lines() {
+        if line.len() > 15 && line[..15].eq_ignore_ascii_case("content-length:") {
+            if let Ok(n) = line[15..].trim().parse::<usize>() {
+                return n;
+            }
+        }
+    }
+    0
+}
