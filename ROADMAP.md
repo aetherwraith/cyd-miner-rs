@@ -45,7 +45,21 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 - [x] **Live Chain Data (`chain.rs`, `embedded-tls`):** Periodic HTTPS fetch from `blockstream.info` for live block height (`block_height`) and recommended fee (`fast_fee_sat`) without touching Core 1 HW SHA.
 - [x] **Two-Way MQTT & LAN Celebration (`mqtt.rs`, UDP `33339`):** Zero-alloc MQTT 3.1.1 client publishing `<topic>/state` + listening on `<topic>/cmd` (`identify`, `screen_on`, `screen_off`, `reboot`), plus UDP `33339` LAN share celebration pulses.
 
-### `v0.5.0` — Dual-Partition OTA & Captive Portal
+### `v0.5.0` — Dual-Partition OTA & Captive Portal (Done ✅)
 - [x] **Dual-OTA Partition Layout:** `ota_0` / `ota_1` / `otadata` via `esp-bootloader-esp-idf` with boot validation & automatic rollback.
 - [x] **`POST /update` Rolling OTA:** Compatible with `NerdMiner-Modded/tools/flash_provision_fleet.py --ota --rolling` for 1-by-1 fleet upgrades.
 - [x] **AP Captive Portal Fallback:** Spin up a soft-AP (`cyd-miner-setup`) with DNS redirect + WiFi setup page when no WiFi credentials are saved.
+
+---
+
+## 🗺️ Single-Device Parity Roadmap (`ESP32-2432S028R`)
+
+### `v0.6.0` — Live Price, Captive DNS & Web/OTA Polish
+- [ ] **Live BTC Price & Fiat Currency (`chain.rs`):** Fetch BTC spot price over TLS (e.g. Coinbase / Mempool / CoinGecko fallback) with configurable fiat currency (`USD`, `GBP`, `EUR`) rendered in the CYD header and `/api/status`.
+- [ ] **Captive-Portal UDP DNS Redirect (`dns.rs`):** Lightweight UDP port `53` wildcard DNS responder during `cyd-miner-setup` AP mode so phones/laptops auto-open `http://192.168.4.1/`, plus `GET /api/wifi/scan` SSID list on the setup page.
+- [ ] **OTA `100 Continue` & Web Control Endpoints (`web.rs`):** Reply `HTTP/1.1 100 Continue` when `Expect: 100-continue` is present on `POST /update`, and add `POST /api/reboot` + `POST /api/reset` (clear saved config / all-time best).
+
+### `v0.7.0` — Display ergonomics, Timezone DST & Live Monitor
+- [ ] **180° Screen Rotation & Colour-Inversion Toggle (`ui.rs`, `config.rs`):** Persist CYD orientation (`landscape` / `landscape_flipped`) and panel inversion (`Normal` / `Inverted` for `2432S028R` USB-left vs USB-right variants) with matching `XPT2046` touch calibration.
+- [ ] **Touch Gestures & Night-Mode Scheduling:** Double-tap / long-press shortcuts (e.g. toggle backlight or trigger identify) and optional POSIX DST / sunrise–sunset dimming schedule alongside `GPIO34` LDR auto-brightness.
+- [ ] **SSE Live Monitor Stream (`web.rs`):** Lightweight `/events` Server-Sent Events stream pushing 2s telemetry + share events to the browser dashboard without polling.
