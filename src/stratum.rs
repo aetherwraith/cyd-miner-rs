@@ -43,7 +43,56 @@ pub struct PreparedWork {
     pub ntime_hex: String<10>,
     pub extranonce2_hex: String<16>,
     pub header: [u8; 80],
+    pub nbits: [u8; 4],
     pub pool_diff: f64,
+}
+
+/// Check if a 32-byte little-endian `sha256d` hash meets the block's compact `nbits` network target.
+pub fn hash_meets_nbits(hash: &[u8; 32], nbits: &[u8; 4]) -> bool {
+    let bits = u32::from_be_bytes(*nbits);
+    if bits == 0 || (bits & 0x0080_0000) != 0 {
+        return false;
+    }
+    let exp = (bits >> 24) as isize;
+    let mant = bits & 0x007F_FFFF;
+    let mut target = [0u8; 32];
+    for k in 0..3isize {
+        let pos = exp - 3 + k;
+        if (0..32).contains(&pos) {
+            target[pos as usize] = ((mant >> (8 * k)) & 0xFF) as u8;
+        }
+    }
+    for i in (0..32).rev() {
+        if hash[i] != target[i] {
+            return hash[i] < target[i];
+        }
+    }
+    true
+}
+
+/// Convert compact `nbits` (`[u8; 4]` big-endian) into network mining difficulty.
+pub fn compact_nbits_to_diff(nbits: &[u8; 4]) -> f64 {
+    let bits = u32::from_be_bytes(*nbits);
+    if bits == 0 || (bits & 0x0080_0000) != 0 {
+        return 0.0;
+    }
+    let exp = (bits >> 24) as i32;
+    let mant = (bits & 0x007F_FFFF) as f64;
+    if mant <= 0.0 {
+        return 0.0;
+    }
+    let mut diff = 65535.0 / mant;
+    let shift_bytes = 0x1D - exp;
+    if shift_bytes > 0 {
+        for _ in 0..shift_bytes {
+            diff *= 256.0;
+        }
+    } else {
+        for _ in 0..(-shift_bytes) {
+            diff /= 256.0;
+        }
+    }
+    diff
 }
 
 #[derive(Clone)]
@@ -137,7 +186,7 @@ pub fn format_subscribe(id: u32, out: &mut String<256>) {
     out.clear();
     let _ = write!(
         out,
-        "{{\"id\":{},\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/0.6.0\"]}}\n",
+        "{{\"id\":{},\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/0.7.0\"]}}\n",
         id
     );
 }

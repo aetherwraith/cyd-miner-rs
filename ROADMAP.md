@@ -59,12 +59,12 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 - [x] **Captive-Portal UDP DNS Redirect (`dns.rs`):** Lightweight UDP port `53` wildcard DNS responder during `cyd-miner-setup` AP mode so phones/laptops auto-open `http://192.168.4.1/`, plus `GET /api/wifi/scan` SSID list on the setup page.
 - [x] **OTA `100 Continue` & Web Control Endpoints (`web.rs`):** Reply `HTTP/1.1 100 Continue` when `Expect: 100-continue` is present on `POST /update`, and add `POST /api/reboot` + `POST /api/reset` (clear saved config / all-time best).
 
-### `v0.7.0` — Display Settings, Night Dimming & Live Monitor
-- [ ] **Display & Brightness Settings (`ui.rs`, `config.rs`):** Persist `flipDisplay` (180° rotation + matching `XPT2046` touch calibration), `invertColors` (`Normal` / `Inverted`), and an `autoBrightness` toggle (`GPIO34` LDR vs manual `brightness`).
-- [ ] **Captive-Portal QR, Auto-AP Fallback & Dashboard QoL (`ui.rs`, `web.rs`, `main.rs`):** On-screen `WIFI:S:cyd-miner-setup` QR/setup view in AP mode, automatic STA-failure fallback to AP mode (or `BOOT`-hold on startup), manual brightness slider, `/api/screen` toggle, active OTA slot badge, and JSON config Export/Import.
-- [ ] **Live Mempool Fee, Solo Odds & Block-Found Celebration (`ui.rs`, `stratum.rs`):** Render already-fetched `fast_fee_sat` (`sat/vB`) + estimated solo odds in the UIs, and detect network-target hits (`nbits`) with persistent `blocks_found` + jackpot alert.
-- [ ] **Timezone DST, Solar Night-Dimming & Touch Gestures:** POSIX/IANA `timezone` with DST, `nightDim` / `nightBrightness` / `nightFade` / `latitude` / `longitude` schedule, and double-tap / long-press shortcuts.
-- [ ] **SSE Live Monitor Stream (`web.rs`):** Lightweight `/events` Server-Sent Events stream pushing 2s telemetry + share events to the browser dashboard without polling.
+### `v0.7.0` — Display Settings, Night Dimming & Live Monitor (Done ✅)
+- [x] **Display & Brightness Settings (`ui.rs`, `config.rs`):** Persist `flipDisplay` (180° rotation + matching `XPT2046` touch calibration), `invertColors` (`Normal` / `Inverted`), and an `autoBrightness` toggle (`GPIO34` LDR vs manual `brightness`).
+- [x] **Captive-Portal QR, Auto-AP Fallback & Dashboard QoL (`ui.rs`, `web.rs`, `main.rs`):** On-screen `WIFI:S:cyd-miner-setup` QR/setup view in AP mode, automatic STA-failure fallback to AP mode (or `BOOT`-hold on startup), manual brightness slider, `/api/screen` toggle, active OTA slot badge, and JSON config Export/Import.
+- [x] **Live Mempool Fee, Solo Odds & Block-Found Celebration (`ui.rs`, `stratum.rs`):** Render already-fetched `fast_fee_sat` (`sat/vB`) + estimated solo odds in the UIs, and detect network-target hits (`nbits`) with persistent `blocks_found` + jackpot alert.
+- [x] **Timezone DST, Solar Night-Dimming & Touch Gestures:** POSIX/IANA `timezone` with DST, `nightDim` / `nightBrightness` / `nightFade` / `latitude` / `longitude` schedule, and double-tap / long-press shortcuts.
+- [x] **SSE Live Monitor Stream (`web.rs`):** Lightweight `/events` Server-Sent Events stream pushing 2s telemetry + share events to the browser dashboard without polling.
 
 ### `v0.8.0` — Network, LED & Persistence Parity
 - [ ] **Hostname & MQTT Settings (`config.rs`, `mqtt.rs`, `mdns.rs`):** Separate `hostname` (decoupled from `worker`), `mqttEnabled` / `mqttUser` / `mqttPass`, Home Assistant MQTT auto-discovery payloads, and Stratum `mining.ping` / `client.reconnect` support. *(Symmetric AxeForge/Bitaxe Primary & Fallback pool config + `suggest_diff` + `extranonce.subscribe` + `/api/pools/test` already landed in `v0.6.1`.)*

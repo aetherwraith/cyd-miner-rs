@@ -76,6 +76,15 @@ pub struct UiSnapshot {
     pub btc_price: u32,
     pub currency: String<8>,
     pub coin: &'static str,
+    pub ap_mode: bool,
+    pub fast_fee_sat: u16,
+    pub net_diff: f64,
+    pub blocks_found: u32,
+    pub block_alert: bool,
+    pub ota_slot: &'static str,
+    pub night_dimming: bool,
+    pub flip_display: bool,
+    pub invert_colors: bool,
 }
 
 impl Default for UiSnapshot {
@@ -116,7 +125,46 @@ impl Default for UiSnapshot {
             btc_price: 0,
             currency,
             coin: "btc",
+            ap_mode: false,
+            fast_fee_sat: 0,
+            net_diff: 0.0,
+            blocks_found: 0,
+            block_alert: false,
+            ota_slot: "factory",
+            night_dimming: false,
+            flip_display: false,
+            invert_colors: false,
         }
+    }
+}
+
+/// Verified ISO/IEC 18004 Version 3-M (29x29) QR matrix for `WIFI:S:cyd-miner-setup;T:nopass;;`.
+const AP_QR_29: [u32; 29] = [
+    0x1fd3737f, 0x105ef441, 0x1746425d, 0x1756055d, 0x1740135d, 0x10490341,
+    0x1fd5557f, 0x0013b300, 0x13ee3bd1, 0x03c367b8, 0x122118c1, 0x09524027,
+    0x082af86d, 0x03c61b8d, 0x1414fed0, 0x13333034, 0x143ba5c8, 0x0746eda9,
+    0x16d48154, 0x004f5714, 0x09fbeed7, 0x0b109900, 0x155af37f, 0x131b2c41,
+    0x03fb375d, 0x1635d05d, 0x1e1ac85d, 0x1a770c41, 0x085b017f,
+];
+
+fn format_solo_odds(total_khs: f32, net_diff: f64, out: &mut String<16>) {
+    out.clear();
+    if total_khs <= 0.0 || net_diff <= 0.0 {
+        return;
+    }
+    let h_per_day = (total_khs as f64) * 1000.0 * 86_400.0;
+    let days = (net_diff * 4_294_967_296.0) / h_per_day;
+    let yrs = days / 365.25;
+    if yrs >= 1_000_000_000.0 {
+        let _ = write!(out, "1/{:.1}By", yrs / 1_000_000_000.0);
+    } else if yrs >= 1_000_000.0 {
+        let _ = write!(out, "1/{:.1}My", yrs / 1_000_000.0);
+    } else if yrs >= 1_000.0 {
+        let _ = write!(out, "1/{:.1}Ky", yrs / 1_000.0);
+    } else if yrs >= 2.0 {
+        let _ = write!(out, "1/{:.0}y", yrs);
+    } else {
+        let _ = write!(out, "1/{:.0}d", days.max(1.0));
     }
 }
 
@@ -125,6 +173,7 @@ pub fn draw_full<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot)
     disp.clear(BG)?;
     draw_header(disp, snap)?;
     match snap.tab {
+        ScreenTab::Dash if snap.ap_mode => draw_ap_setup(disp, snap)?,
         ScreenTab::Dash => draw_dash(disp, snap)?,
         ScreenTab::Bench => draw_bench(disp, snap)?,
         ScreenTab::Info => draw_info(disp, snap)?,
@@ -138,7 +187,9 @@ fn draw_header_status<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnap
         .into_styled(PrimitiveStyle::with_fill(CARD_TOP))
         .draw(disp)?;
 
-    let (status_txt, status_col) = if snap.pool_connected {
+    let (status_txt, status_col) = if snap.ap_mode {
+        ("SETUP", AMBER)
+    } else if snap.pool_connected {
         if snap.using_backup {
             ("BKUP", AMBER)
         } else {
@@ -190,7 +241,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
     prev: Option<&UiSnapshot>,
 ) -> Result<(), D::Error> {
     let hdr_dirty = prev.map_or(true, |p| {
-        p.pool_connected != snap.pool_connected
+        p.ap_mode != snap.ap_mode
+            || p.pool_connected != snap.pool_connected
             || p.using_backup != snap.using_backup
             || p.wifi_connected != snap.wifi_connected
             || p.clock_hhmm != snap.clock_hhmm
@@ -201,6 +253,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
     }
 
     match snap.tab {
+        ScreenTab::Dash if snap.ap_mode => {}
         ScreenTab::Dash => {
             let price_dirty = prev.map_or(true, |p| {
                 p.btc_price != snap.btc_price
@@ -247,34 +300,72 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || (p.hw_khs - snap.hw_khs).abs() >= 0.05
                     || (p.sw_khs - snap.sw_khs).abs() >= 0.05
                     || p.accent != snap.accent
+                    || p.fast_fee_sat != snap.fast_fee_sat
+                    || (p.net_diff - snap.net_diff).abs() >= 1.0
+                    || p.block_alert != snap.block_alert
+                    || p.blocks_found != snap.blocks_found
             });
             if hero_dirty {
-                Rectangle::new(Point::new(14, 56), Size::new(172, 52))
+                Rectangle::new(Point::new(14, 54), Size::new(172, 62))
                     .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                     .draw(disp)?;
 
                 let mut hr_str: String<18> = String::new();
-                if snap.total_khs >= 1000.0 {
-                    let _ = write!(hr_str, "{:.2} MH/s", snap.total_khs / 1000.0);
+                if snap.block_alert {
+                    let _ = write!(hr_str, "BLOCK FOUND!");
+                    Text::with_baseline(
+                        hr_str.as_str(),
+                        Point::new(16, 56),
+                        MonoTextStyle::new(&FONT_10X20, GOLD),
+                        Baseline::Top,
+                    )
+                    .draw(disp)?;
                 } else {
-                    let _ = write!(hr_str, "{:.1} KH/s", snap.total_khs);
+                    if snap.total_khs >= 1000.0 {
+                        let _ = write!(hr_str, "{:.2} MH/s", snap.total_khs / 1000.0);
+                    } else {
+                        let _ = write!(hr_str, "{:.1} KH/s", snap.total_khs);
+                    }
+                    Text::with_baseline(
+                        hr_str.as_str(),
+                        Point::new(16, 56),
+                        MonoTextStyle::new(&FONT_10X20, snap.accent),
+                        Baseline::Top,
+                    )
+                    .draw(disp)?;
                 }
-                Text::with_baseline(
-                    hr_str.as_str(),
-                    Point::new(16, 58),
-                    MonoTextStyle::new(&FONT_10X20, snap.accent),
-                    Baseline::Top,
-                )
-                .draw(disp)?;
 
                 let mut split_str: String<32> = String::new();
                 let _ = write!(split_str, "HW {:.1} | SW {:.1}", snap.hw_khs, snap.sw_khs);
                 Text::new(
                     split_str.as_str(),
-                    Point::new(16, 98),
+                    Point::new(16, 92),
                     MonoTextStyle::new(&FONT_6X10, BLUE),
                 )
                 .draw(disp)?;
+
+                let mut sub2: String<28> = String::new();
+                let mut odds_str: String<16> = String::new();
+                format_solo_odds(snap.total_khs, snap.net_diff, &mut odds_str);
+                if snap.blocks_found > 0 {
+                    let _ = write!(sub2, "BLK:{} ", snap.blocks_found);
+                }
+                if snap.fast_fee_sat > 0 && !odds_str.is_empty() {
+                    let _ = write!(sub2, "{}sat | {}", snap.fast_fee_sat, odds_str);
+                } else if snap.fast_fee_sat > 0 {
+                    let _ = write!(sub2, "fee {} sat/vB", snap.fast_fee_sat);
+                } else if !odds_str.is_empty() {
+                    let _ = write!(sub2, "odds {}", odds_str);
+                }
+                if !sub2.is_empty() {
+                    let s2_len = sub2.len().min(28);
+                    Text::new(
+                        &sub2.as_str()[..s2_len],
+                        Point::new(16, 108),
+                        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+                    )
+                    .draw(disp)?;
+                }
             }
 
             let spark_dirty = prev.map_or(true, |p| {
@@ -513,20 +604,79 @@ fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnaps
     Ok(())
 }
 
+fn draw_ap_setup<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+    draw_card(disp, 6, 34, 308, 162)?;
+    // White quiet zone for 29x29 QR at 4px/module (116x116 + 8px padding = 132x132)
+    Rectangle::new(Point::new(14, 42), Size::new(132, 132))
+        .into_styled(PrimitiveStyle::with_fill(Rgb565::WHITE))
+        .draw(disp)?;
+    for (r, &row_bits) in AP_QR_29.iter().enumerate() {
+        for c in 0..29usize {
+            if (row_bits >> c) & 1 != 0 {
+                Rectangle::new(
+                    Point::new(22 + (c as i32) * 4, 50 + (r as i32) * 4),
+                    Size::new(4, 4),
+                )
+                .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
+                .draw(disp)?;
+            }
+        }
+    }
+    Text::new(
+        "Open AP (no pass)",
+        Point::new(26, 188),
+        MonoTextStyle::new(&FONT_6X10, GOLD),
+    )
+    .draw(disp)?;
+
+    let hdr = MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent);
+    let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
+    let mut_s = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
+    Text::new("WIFI SETUP", Point::new(158, 56), hdr).draw(disp)?;
+    Text::new("1. Scan QR or join:", Point::new(158, 80), mut_s).draw(disp)?;
+    Text::new("cyd-miner-setup", Point::new(158, 98), txt).draw(disp)?;
+    Text::new("2. Open in browser:", Point::new(158, 122), mut_s).draw(disp)?;
+    Text::new("192.168.4.1", Point::new(158, 140), MonoTextStyle::new(&FONT_7X13_BOLD, EMERALD)).draw(disp)?;
+    Text::new("Captive portal active", Point::new(158, 166), mut_s).draw(disp)?;
+    Text::new("Hold BOOT for menu", Point::new(158, 184), mut_s).draw(disp)?;
+    Ok(())
+}
+
 fn draw_info<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     draw_card(disp, 6, 34, 308, 162)?;
     let hdr = MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent);
     let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
-    Text::new("CYD-MINER-RS DEVICE INFO", Point::new(16, 56), hdr).draw(disp)?;
-    Text::new("Board : ESP32-2432S028R (CYD)", Point::new(16, 84), txt).draw(disp)?;
-    Text::new("Panel : ILI9341 320x240 SPI", Point::new(16, 106), txt).draw(disp)?;
-    Text::new("Touch : XPT2046 (GPIO33/36)", Point::new(16, 128), txt).draw(disp)?;
+    let mut_s = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
+    Text::new("CYD-MINER-RS v0.7.0", Point::new(16, 54), hdr).draw(disp)?;
 
-    let mut p: String<48> = String::new();
-    let ph_len = snap.pool_host.len().min(28);
-    let _ = write!(p, "Pool  : {}:{}", &snap.pool_host.as_str()[..ph_len], snap.pool_port);
-    Text::new(p.as_str(), Point::new(16, 150), txt).draw(disp)?;
-    Text::new("Serial: 115200 baud CLI", Point::new(16, 172), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED)).draw(disp)?;
+    let mut line: String<48> = String::new();
+    let _ = write!(
+        line,
+        "Slot: {} | Blocks: {}",
+        snap.ota_slot, snap.blocks_found
+    );
+    Text::new(line.as_str(), Point::new(16, 78), txt).draw(disp)?;
+
+    line.clear();
+    let _ = write!(
+        line,
+        "Disp: {}{} | Night: {}",
+        if snap.flip_display { "180" } else { "0" },
+        if snap.invert_colors { " Inv" } else { "" },
+        if snap.night_dimming { "DIM" } else { "DAY" }
+    );
+    Text::new(line.as_str(), Point::new(16, 100), txt).draw(disp)?;
+
+    line.clear();
+    let ph_len = snap.pool_host.len().min(26);
+    let _ = write!(line, "Pool: {}:{}", &snap.pool_host.as_str()[..ph_len], snap.pool_port);
+    Text::new(line.as_str(), Point::new(16, 122), txt).draw(disp)?;
+
+    line.clear();
+    let _ = write!(line, "IP  : {}", snap.ip_str);
+    Text::new(line.as_str(), Point::new(16, 144), txt).draw(disp)?;
+
+    Text::new("2xTap: Tab | 2xTop: ID | Hold: Sleep", Point::new(16, 174), mut_s).draw(disp)?;
     Ok(())
 }
 

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_FLASH_OFFSET: u32 = 0x3F_0000;
 const MAGIC: [u8; 4] = *b"CYDR";
 const SCHEMA_VERSION: u16 = 1;
-const SECTOR_SIZE: usize = 1536;
+const SECTOR_SIZE: usize = 2560;
 
 fn default_brightness() -> u8 {
     25
@@ -53,6 +53,28 @@ fn default_coin() -> String<8> {
     let mut s = String::new();
     let _ = s.push_str("auto");
     s
+}
+
+fn default_timezone() -> String<48> {
+    let mut s = String::new();
+    let _ = s.push_str("UTC0");
+    s
+}
+
+fn default_night_brightness() -> u8 {
+    8
+}
+
+fn default_night_fade_mins() -> u8 {
+    30
+}
+
+fn default_latitude() -> f32 {
+    51.5074
+}
+
+fn default_longitude() -> f32 {
+    -0.1278
 }
 
 #[derive(Clone)]
@@ -115,6 +137,24 @@ pub struct MinerConfig {
     pub backup_extranonce_sub: bool,
     #[serde(default = "default_coin")]
     pub coin: String<8>,
+    #[serde(default)]
+    pub flip_display: bool,
+    #[serde(default)]
+    pub invert_colors: bool,
+    #[serde(default = "default_timezone")]
+    pub timezone: String<48>,
+    #[serde(default)]
+    pub night_dim: bool,
+    #[serde(default = "default_night_brightness")]
+    pub night_brightness: u8,
+    #[serde(default = "default_night_fade_mins")]
+    pub night_fade_mins: u8,
+    #[serde(default = "default_latitude")]
+    pub latitude: f32,
+    #[serde(default = "default_longitude")]
+    pub longitude: f32,
+    #[serde(default)]
+    pub blocks_found: u32,
 }
 
 impl Default for MinerConfig {
@@ -159,6 +199,15 @@ impl Default for MinerConfig {
             backup_suggest_diff: 0,
             backup_extranonce_sub: false,
             coin: default_coin(),
+            flip_display: false,
+            invert_colors: false,
+            timezone: default_timezone(),
+            night_dim: false,
+            night_brightness: default_night_brightness(),
+            night_fade_mins: default_night_fade_mins(),
+            latitude: default_latitude(),
+            longitude: default_longitude(),
+            blocks_found: 0,
         }
     }
 }

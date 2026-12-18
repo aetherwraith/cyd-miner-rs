@@ -10,6 +10,7 @@
 
 use crate::config::MinerConfig;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{IpAddress, Stack};
@@ -48,6 +49,11 @@ pub struct WebTelemetry {
     pub accent_rgb: u32,
     pub currency: String<8>,
     pub coin: &'static str,
+    pub net_diff: f64,
+    pub blocks_found: u32,
+    pub night_dimming: bool,
+    pub flip_display: bool,
+    pub invert_colors: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -104,6 +110,24 @@ pub struct ConfigPatch<'a> {
     pub auto_brightness: Option<bool>,
     pub brightness: Option<u8>,
     pub coin: Option<&'a str>,
+    pub flip_display: Option<bool>,
+    #[serde(rename = "flipDisplay")]
+    pub flip_display_camel: Option<bool>,
+    pub invert_colors: Option<bool>,
+    #[serde(rename = "invertColors")]
+    pub invert_colors_camel: Option<bool>,
+    pub timezone: Option<&'a str>,
+    pub night_dim: Option<bool>,
+    #[serde(rename = "nightDim")]
+    pub night_dim_camel: Option<bool>,
+    pub night_brightness: Option<u8>,
+    #[serde(rename = "nightBrightness")]
+    pub night_brightness_camel: Option<u8>,
+    pub night_fade_mins: Option<u8>,
+    #[serde(rename = "nightFade")]
+    pub night_fade_camel: Option<u8>,
+    pub latitude: Option<f32>,
+    pub longitude: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -112,13 +136,29 @@ struct PoolTestReq<'a> {
     port: u16,
 }
 
+#[derive(Deserialize)]
+struct ScreenReq {
+    on: Option<bool>,
+}
+
 pub enum WebAction {
     UpdateConfig {
-        patch_json: String<1024>,
+        patch_json: String<1536>,
     },
+    SetScreen(bool),
     Identify,
     Reboot,
     FactoryReset,
+}
+
+static SSE_ACTIVE: AtomicU32 = AtomicU32::new(0);
+const MAX_SSE_CLIENTS: u32 = 2;
+
+struct SseGuard;
+impl Drop for SseGuard {
+    fn drop(&mut self) {
+        SSE_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
@@ -139,9 +179,9 @@ fn set_str<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
     true
 }
 
-pub fn format_probe_json(t: &WebTelemetry, out: &mut String<1024>) {
+pub fn format_probe_json(t: &WebTelemetry, out: &mut String<1536>) {
     out.clear();
-    let _ = out.push_str("{\"version\":\"0.6.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
+    let _ = out.push_str("{\"version\":\"0.7.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
     write_json_str(out, &t.worker);
     let _ = out.push_str(",\"ip\":");
     write_json_str(out, &t.ip_str);
@@ -158,15 +198,15 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut String<1024>) {
     );
 }
 
-pub fn format_status_json(t: &WebTelemetry, out: &mut String<1024>) {
+pub fn format_status_json(t: &WebTelemetry, out: &mut String<1536>) {
     out.clear();
-    let _ = out.push_str("{\"version\":\"0.6.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
+    let _ = out.push_str("{\"version\":\"0.7.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
     write_json_str(out, &t.worker);
     let _ = out.push_str(",\"ip\":");
     write_json_str(out, &t.ip_str);
     let _ = write!(
         out,
-        ",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"pool_ping_ms\":{},\"jobs\":{},\"pool_host\":",
+        ",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"net_diff\":{:.0},\"blocks_found\":{},\"pool_ping_ms\":{},\"jobs\":{},\"pool_host\":",
         t.uptime_secs,
         t.total_khs,
         t.hw_khs,
@@ -176,19 +216,30 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<1024>) {
         t.session_best,
         t.best_diff,
         t.pool_diff,
+        t.net_diff,
+        t.blocks_found,
         t.pool_ping_ms,
         t.jobs_recv
     );
     write_json_str(out, &t.pool_host);
     let _ = write!(
         out,
-        ",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{},\"currency\":",
+        ",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"night_dimming\":{},\"flip_display\":{},\"invert_colors\":{},\"hasDualOta\":{},\"ota_slot\":",
         t.pool_port,
         t.using_backup,
         t.wifi_connected,
         t.pool_connected,
         t.brightness,
         t.screen_on,
+        t.night_dimming,
+        t.flip_display,
+        t.invert_colors,
+        t.has_dual_ota
+    );
+    write_json_str(out, t.ota_slot);
+    let _ = write!(
+        out,
+        ",\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{},\"currency\":",
         t.block_height,
         t.fast_fee_sat,
         t.btc_price
@@ -199,7 +250,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<1024>) {
     let _ = write!(out, ",\"accent\":\"#{:06x}\"}}", t.accent_rgb & 0x00FF_FFFF);
 }
 
-pub fn format_config_json(cfg: &MinerConfig, out: &mut String<1024>) {
+pub fn format_config_json(cfg: &MinerConfig, out: &mut String<1536>) {
     out.clear();
     let _ = out.push_str("{\"ssid\":");
     write_json_str(out, &cfg.ssid);
@@ -238,7 +289,22 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut String<1024>) {
     write_json_str(out, &cfg.currency);
     let _ = out.push_str(",\"coin\":");
     write_json_str(out, &cfg.coin);
-    let _ = out.push('}');
+    let _ = write!(
+        out,
+        ",\"flip_display\":{},\"invert_colors\":{},\"timezone\":",
+        cfg.flip_display, cfg.invert_colors
+    );
+    write_json_str(out, &cfg.timezone);
+    let _ = write!(
+        out,
+        ",\"night_dim\":{},\"night_brightness\":{},\"night_fade_mins\":{},\"latitude\":{:.4},\"longitude\":{:.4},\"blocks_found\":{}}}",
+        cfg.night_dim,
+        cfg.night_brightness,
+        cfg.night_fade_mins,
+        cfg.latitude,
+        cfg.longitude,
+        cfg.blocks_found
+    );
 }
 
 fn apply_user_split(wallet: &mut String<96>, worker: &mut String<24>, full_user: &str) -> bool {
@@ -377,10 +443,34 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bo
         cfg.auto_brightness = v;
     }
     if let Some(v) = patch.brightness {
-        cfg.brightness = v.min(100);
+        cfg.brightness = v.clamp(1, 100);
     }
     if let Some(v) = patch.coin {
         set_str(&mut cfg.coin, v);
+    }
+    if let Some(v) = patch.flip_display.or(patch.flip_display_camel) {
+        cfg.flip_display = v;
+    }
+    if let Some(v) = patch.invert_colors.or(patch.invert_colors_camel) {
+        cfg.invert_colors = v;
+    }
+    if let Some(v) = patch.timezone {
+        set_str(&mut cfg.timezone, v);
+    }
+    if let Some(v) = patch.night_dim.or(patch.night_dim_camel) {
+        cfg.night_dim = v;
+    }
+    if let Some(v) = patch.night_brightness.or(patch.night_brightness_camel) {
+        cfg.night_brightness = v.clamp(1, 100);
+    }
+    if let Some(v) = patch.night_fade_mins.or(patch.night_fade_camel) {
+        cfg.night_fade_mins = v.min(120);
+    }
+    if let Some(v) = patch.latitude {
+        cfg.latitude = v.clamp(-90.0, 90.0);
+    }
+    if let Some(v) = patch.longitude {
+        cfg.longitude = v.clamp(-180.0, 180.0);
     }
 
     Ok((wifi_changed, pool_changed))
@@ -433,7 +523,7 @@ where
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 1024];
     let mut req_buf = [0u8; 2048];
-    let mut json_buf: String<1024> = String::new();
+    let mut json_buf: String<1536> = String::new();
 
     loop {
         if !stack.is_link_up() {
@@ -537,7 +627,7 @@ where
                 ("POST", "/api/config") => {
                     if let Some(hdr_end) = crate::find_http_header_end(&req_buf[..total]) {
                         let body = core::str::from_utf8(&req_buf[hdr_end..total]).unwrap_or("");
-                        let mut p: String<1024> = String::new();
+                        let mut p: String<1536> = String::new();
                         if serde_json_core::from_str::<ConfigPatch>(body).is_ok()
                             && p.push_str(body).is_ok()
                         {
@@ -583,7 +673,7 @@ where
                     json_buf.clear();
                     let _ = write!(
                         json_buf,
-                        "{{\"boardModel\":\"ESP32-2432S028R\",\"hasDualOta\":{},\"version\":\"0.6.0-rs\",\"slot\":\"{}\"}}",
+                        "{{\"boardModel\":\"ESP32-2432S028R\",\"hasDualOta\":{},\"version\":\"0.7.0-rs\",\"slot\":\"{}\"}}",
                         tel.has_dual_ota, tel.ota_slot
                     );
                     write_http_response(
@@ -714,6 +804,104 @@ where
                         b"{\"ok\":true,\"identifying\":true}",
                     )
                     .await;
+                }
+                ("POST", "/api/screen") => {
+                    let body = crate::find_http_header_end(&req_buf[..total])
+                        .and_then(|h| core::str::from_utf8(&req_buf[h..total]).ok())
+                        .unwrap_or("");
+                    let (tel, _) = get_state();
+                    let next = serde_json_core::from_str::<ScreenReq>(body)
+                        .ok()
+                        .and_then(|(r, _)| r.on)
+                        .unwrap_or(!tel.screen_on);
+                    on_action(WebAction::SetScreen(next));
+                    json_buf.clear();
+                    let _ = write!(json_buf, "{{\"ok\":true,\"screen_on\":{}}}", next);
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        json_buf.as_bytes(),
+                    )
+                    .await;
+                }
+                ("GET", "/events") => {
+                    let cur_sse = SSE_ACTIVE.load(Ordering::Acquire);
+                    if cur_sse >= MAX_SSE_CLIENTS
+                        || SSE_ACTIVE
+                            .compare_exchange(cur_sse, cur_sse + 1, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                    {
+                        write_http_response(
+                            &mut sock,
+                            "503 Service Unavailable",
+                            "text/plain",
+                            b"too many sse clients",
+                        )
+                        .await;
+                    } else {
+                        let _guard = SseGuard;
+                        sock.set_timeout(Some(Duration::from_secs(15)));
+                        if sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+                            .await
+                            .is_ok()
+                        {
+                            let (init_tel, _) = get_state();
+                            let mut prev_ok = init_tel.shares_ok;
+                            let mut prev_blk = init_tel.blocks_found;
+                            let mut sse_rx = [0u8; 64];
+                            loop {
+                                let (tel, _) = get_state();
+                                if tel.shares_ok > prev_ok {
+                                    prev_ok = tel.shares_ok;
+                                    json_buf.clear();
+                                    let _ = write!(
+                                        json_buf,
+                                        "event: share\ndata: {{\"shares_ok\":{},\"session_best\":{:.3}}}\n\n",
+                                        tel.shares_ok, tel.session_best
+                                    );
+                                    if sock.write_all(json_buf.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                if tel.blocks_found > prev_blk {
+                                    prev_blk = tel.blocks_found;
+                                    json_buf.clear();
+                                    let _ = write!(
+                                        json_buf,
+                                        "event: block\ndata: {{\"blocks_found\":{}}}\n\n",
+                                        tel.blocks_found
+                                    );
+                                    if sock.write_all(json_buf.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                json_buf.clear();
+                                format_status_json(&tel, &mut json_buf);
+                                if sock.write_all(b"event: state\ndata: ").await.is_err()
+                                    || sock.write_all(json_buf.as_bytes()).await.is_err()
+                                    || sock.write_all(b"\n\n").await.is_err()
+                                    || sock.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                                match embassy_futures::select::select(
+                                    Timer::after(Duration::from_secs(2)),
+                                    sock.read(&mut sse_rx),
+                                )
+                                .await
+                                {
+                                    embassy_futures::select::Either::Second(Ok(0))
+                                    | embassy_futures::select::Either::Second(Err(_)) => break,
+                                    _ => {}
+                                }
+                                if !stack.is_link_up() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 ("POST", "/api/reboot") => {
                     write_http_response(

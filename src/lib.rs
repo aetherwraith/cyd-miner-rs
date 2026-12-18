@@ -9,6 +9,7 @@ pub mod mqtt;
 pub mod ota;
 pub mod sha256_miner;
 pub mod stratum;
+pub mod time;
 pub mod ui;
 pub mod web;
 
