@@ -43,6 +43,53 @@ const IANA_ZONES: &[(&str, &str)] = &[
     ("Pacific/Auckland", "NZST-12NZDT,M9.5.0,M4.1.0/3"),
 ];
 
+/// Preset locations `(name, latitude, longitude, iana_timezone)` for solar night dimming.
+pub const CITIES: &[(&str, f32, f32, &str)] = &[
+    ("Belfast", 54.5973, -5.9301, "Europe/London"),
+    ("London", 51.5074, -0.1278, "Europe/London"),
+    ("Dublin", 53.3498, -6.2603, "Europe/London"),
+    ("Edinburgh", 55.9533, -3.1883, "Europe/London"),
+    ("Manchester", 53.4808, -2.2426, "Europe/London"),
+    ("Cardiff", 51.4816, -3.1791, "Europe/London"),
+    ("Paris", 48.8566, 2.3522, "Europe/Paris"),
+    ("Berlin", 52.5200, 13.4050, "Europe/Berlin"),
+    ("Amsterdam", 52.3676, 4.9041, "Europe/Paris"),
+    ("Madrid", 40.4168, -3.7038, "Europe/Madrid"),
+    ("Rome", 41.9028, 12.4964, "Europe/Rome"),
+    ("Zurich", 47.3769, 8.5417, "Europe/Zurich"),
+    ("Stockholm", 59.3293, 18.0686, "Europe/Stockholm"),
+    ("Athens", 37.9838, 23.7275, "Europe/Athens"),
+    ("New York", 40.7128, -74.0060, "America/New_York"),
+    ("Chicago", 41.8781, -87.6298, "America/Chicago"),
+    ("Denver", 39.7392, -104.9903, "America/Denver"),
+    ("Los Angeles", 34.0522, -118.2437, "America/Los_Angeles"),
+    ("Toronto", 43.6532, -79.3832, "America/New_York"),
+    ("Sao Paulo", -23.5505, -46.6333, "America/Sao_Paulo"),
+    ("Tokyo", 35.6762, 139.6503, "Asia/Tokyo"),
+    ("Singapore", 1.3521, 103.8198, "Asia/Singapore"),
+    ("Dubai", 25.2048, 55.2708, "Asia/Dubai"),
+    ("Sydney", -33.8688, 151.2093, "Australia/Sydney"),
+    ("Auckland", -36.8485, 174.7633, "Pacific/Auckland"),
+];
+
+pub fn lookup_city(name: &str) -> Option<(&'static str, f32, f32, &'static str)> {
+    let q = name.trim();
+    if q.is_empty() {
+        return None;
+    }
+    for &(city, lat, lon, tz) in CITIES {
+        if city.len() == q.len()
+            && city.bytes().zip(q.bytes()).all(|(a, b)| {
+                let nb = if b == b'_' { b' ' } else { b };
+                a.eq_ignore_ascii_case(&nb)
+            })
+        {
+            return Some((city, lat, lon, tz));
+        }
+    }
+    None
+}
+
 pub fn resolve_posix_tz<'a>(tz: &'a str) -> Option<&'a str> {
     let t = tz.trim();
     if t.is_empty() {
@@ -392,5 +439,17 @@ mod tests {
         assert_eq!(sun_night_fraction(1_784_116_800, 51.5074, -0.1278, 30), 0.0);
         // 2026-07-15 00:30:00 UTC (midnight in London -> nighttime 1.0)
         assert_eq!(sun_night_fraction(1_784_075_400, 51.5074, -0.1278, 30), 1.0);
+    }
+
+    #[test]
+    fn test_lookup_city() {
+        let (name, lat, lon, tz) = lookup_city("belfast").expect("Belfast preset");
+        assert_eq!(name, "Belfast");
+        assert!((lat - 54.5973).abs() < 0.001);
+        assert!((lon - (-5.9301)).abs() < 0.001);
+        assert_eq!(tz, "Europe/London");
+        assert!(resolve_posix_tz(tz).is_some());
+        assert_eq!(lookup_city("new_york").map(|c| c.0), Some("New York"));
+        assert!(lookup_city("atlantis").is_none());
     }
 }

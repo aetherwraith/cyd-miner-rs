@@ -1,7 +1,4 @@
-//! Minimal zero-alloc `no_std` MQTT 3.1.1 client for `cyd-miner-rs`.
-//!
-//! Publishes JSON telemetry to `<topic>/state` every 30s and subscribes to
-//! `<topic>/cmd` (`identify`, `screen_on`, `screen_off`, `reboot`).
+//! Zero-alloc `no_std` MQTT 3.1.1 client with auth, LWT, stream reassembly, and HA discovery.
 
 use crate::config::MinerConfig;
 use crate::web::WebTelemetry;
@@ -35,23 +32,64 @@ fn encode_rem_len(mut len: usize, out: &mut [u8], pos: &mut usize) {
     }
 }
 
-fn build_connect(client_id: &str, out: &mut [u8]) -> Option<usize> {
-    let cid = client_id.as_bytes();
-    let rem_len = 10 + 2 + cid.len();
+fn push_mqtt_str(s: &str, out: &mut [u8], pos: &mut usize) -> bool {
+    let b = s.as_bytes();
+    if *pos + 2 + b.len() > out.len() {
+        return false;
+    }
+    out[*pos..*pos + 2].copy_from_slice(&(b.len() as u16).to_be_bytes());
+    *pos += 2;
+    out[*pos..*pos + b.len()].copy_from_slice(b);
+    *pos += b.len();
+    true
+}
+
+fn build_connect(
+    client_id: &str,
+    will_topic: &str,
+    will_msg: &str,
+    user: &str,
+    pass: &str,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut flags = 0x02u8 | 0x04 | 0x20; // CleanSession | Will | WillRetain
+    if !user.is_empty() {
+        flags |= 0x80;
+    }
+    if !pass.is_empty() {
+        flags |= 0x40;
+    }
+    let mut rem_len = 10 + 2 + client_id.len() + 2 + will_topic.len() + 2 + will_msg.len();
+    if !user.is_empty() {
+        rem_len += 2 + user.len();
+    }
+    if !pass.is_empty() {
+        rem_len += 2 + pass.len();
+    }
     if 5 + rem_len > out.len() {
         return None;
     }
+
     let mut pos = 0;
     out[pos] = 0x10; // CONNECT
     pos += 1;
     encode_rem_len(rem_len, out, &mut pos);
-    // Protocol Name "MQTT", Level 4 (3.1.1), Flags=0x02 (CleanSession), KeepAlive=60s
-    out[pos..pos + 10].copy_from_slice(&[0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x02, 0x00, 60]);
+    out[pos..pos + 10].copy_from_slice(&[0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, flags, 0x00, 60]);
     pos += 10;
-    out[pos..pos + 2].copy_from_slice(&(cid.len() as u16).to_be_bytes());
-    pos += 2;
-    out[pos..pos + cid.len()].copy_from_slice(cid);
-    Some(pos + cid.len())
+
+    if !push_mqtt_str(client_id, out, &mut pos)
+        || !push_mqtt_str(will_topic, out, &mut pos)
+        || !push_mqtt_str(will_msg, out, &mut pos)
+    {
+        return None;
+    }
+    if !user.is_empty() && !push_mqtt_str(user, out, &mut pos) {
+        return None;
+    }
+    if !pass.is_empty() && !push_mqtt_str(pass, out, &mut pos) {
+        return None;
+    }
+    Some(pos)
 }
 
 fn build_subscribe(pkt_id: u16, topic: &str, out: &mut [u8]) -> Option<usize> {
@@ -66,11 +104,10 @@ fn build_subscribe(pkt_id: u16, topic: &str, out: &mut [u8]) -> Option<usize> {
     encode_rem_len(rem_len, out, &mut pos);
     out[pos..pos + 2].copy_from_slice(&pkt_id.to_be_bytes());
     pos += 2;
-    out[pos..pos + 2].copy_from_slice(&(tb.len() as u16).to_be_bytes());
-    pos += 2;
-    out[pos..pos + tb.len()].copy_from_slice(tb);
-    pos += tb.len();
-    out[pos] = 0x00; // QoS 0
+    if !push_mqtt_str(topic, out, &mut pos) {
+        return None;
+    }
+    out[pos] = 0x00;
     Some(pos + 1)
 }
 
@@ -84,12 +121,60 @@ fn build_publish(topic: &str, payload: &[u8], retain: bool, out: &mut [u8]) -> O
     out[pos] = if retain { 0x31 } else { 0x30 };
     pos += 1;
     encode_rem_len(rem_len, out, &mut pos);
-    out[pos..pos + 2].copy_from_slice(&(tb.len() as u16).to_be_bytes());
-    pos += 2;
-    out[pos..pos + tb.len()].copy_from_slice(tb);
-    pos += tb.len();
+    if !push_mqtt_str(topic, out, &mut pos) {
+        return None;
+    }
     out[pos..pos + payload.len()].copy_from_slice(payload);
     Some(pos + payload.len())
+}
+
+const HA_SENSORS: &[(&str, &str, &str, &str, &str, &str)] = &[
+    ("hashrate", "Hashrate", "{{ value_json.rate_khs }}", "kH/s", "", "measurement"),
+    ("shares_ok", "Accepted Shares", "{{ value_json.shares_ok }}", "", "", "total_increasing"),
+    ("shares_stale", "Stale Shares", "{{ value_json.shares_stale }}", "", "", "total_increasing"),
+    ("best_diff", "Best Difficulty", "{{ value_json.best_diff }}", "", "", "measurement"),
+    ("blocks_found", "Blocks Found", "{{ value_json.blocks_found }}", "", "", "total_increasing"),
+    ("temp_c", "Chip Temperature", "{{ value_json.temp_c }}", "°C", "temperature", "measurement"),
+    ("uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration", "total_increasing"),
+];
+
+async fn publish_ha_discovery(
+    sock: &mut TcpSocket<'_>,
+    node_id: &str,
+    base_topic: &str,
+    pkt_buf: &mut [u8],
+    topic_buf: &mut String<80>,
+    payload_buf: &mut String<512>,
+) -> bool {
+    for &(key, label, tmpl, unit, dev_cls, st_cls) in HA_SENSORS {
+        topic_buf.clear();
+        let _ = write!(topic_buf, "homeassistant/sensor/{}/{}/config", node_id, key);
+        payload_buf.clear();
+        let _ = write!(
+            payload_buf,
+            "{{\"name\":\"{}\",\"uniq_id\":\"{}_{}\",\"stat_t\":\"{}/state\",\"avty_t\":\"{}/status\",\"val_tpl\":\"{}\",\"stat_cla\":\"{}\"",
+            label, node_id, key, base_topic, base_topic, tmpl, st_cls
+        );
+        if !unit.is_empty() {
+            let _ = write!(payload_buf, ",\"unit_of_meas\":\"{}\"", unit);
+        }
+        if !dev_cls.is_empty() {
+            let _ = write!(payload_buf, ",\"dev_cla\":\"{}\"", dev_cls);
+        }
+        let _ = write!(
+            payload_buf,
+            ",\"dev\":{{\"ids\":[\"{}\"],\"name\":\"{}\",\"mdl\":\"ESP32-2432S028R\",\"sw\":\"{}-rs\"}}}}",
+            node_id,
+            node_id,
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Some(len) = build_publish(topic_buf, payload_buf.as_bytes(), true, pkt_buf) {
+            if sock.write_all(&pkt_buf[..len]).await.is_err() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub async fn run_mqtt_client<F, G>(stack: Stack<'static>, get_state: F, mut on_cmd: G) -> !
@@ -100,9 +185,9 @@ where
     let mut rx_buf = [0u8; 1024];
     let mut tx_buf = [0u8; 1024];
     let mut pkt_buf = [0u8; 640];
-    let mut read_buf = [0u8; 256];
-    let mut topic_buf: String<64> = String::new();
-    let mut payload_buf: String<480> = String::new();
+    let mut rx_stream = [0u8; 512];
+    let mut topic_buf: String<80> = String::new();
+    let mut payload_buf: String<512> = String::new();
 
     loop {
         if !stack.is_link_up() {
@@ -112,7 +197,7 @@ where
         stack.wait_config_up().await;
 
         let (_, cfg) = get_state();
-        if cfg.mqtt_host.is_empty() {
+        if !cfg.mqtt_enabled || cfg.mqtt_host.is_empty() {
             Timer::after(Duration::from_secs(5)).await;
             continue;
         }
@@ -129,13 +214,31 @@ where
             continue;
         }
 
+        let host_name = cfg.resolved_hostname();
+        let base_topic = if cfg.mqtt_topic.is_empty() {
+            host_name
+        } else {
+            cfg.mqtt_topic.as_str()
+        };
+
         let mut cid_buf: String<40> = String::new();
         let ip_tail = stack
             .config_v4()
             .map(|c| c.address.address().octets()[3])
             .unwrap_or(0);
-        let _ = write!(cid_buf, "{}-{}", cfg.worker, ip_tail);
-        let Some(n_conn) = build_connect(&cid_buf, &mut pkt_buf) else {
+        let _ = write!(cid_buf, "{}-{}", host_name, ip_tail);
+
+        topic_buf.clear();
+        let _ = write!(topic_buf, "{}/status", base_topic);
+
+        let Some(n_conn) = build_connect(
+            &cid_buf,
+            &topic_buf,
+            "offline",
+            &cfg.mqtt_user,
+            &cfg.mqtt_pass,
+            &mut pkt_buf,
+        ) else {
             Timer::after(Duration::from_secs(10)).await;
             continue;
         };
@@ -143,22 +246,49 @@ where
             Timer::after(Duration::from_secs(5)).await;
             continue;
         }
-        // Wait briefly for CONNACK
-        match embassy_time::with_timeout(Duration::from_secs(3), sock.read(&mut read_buf)).await {
-            Ok(Ok(n)) if n >= 4 && read_buf[0] == 0x20 && read_buf[3] == 0x00 => {}
-            _ => {
-                warn!("MQTT CONNACK failed");
-                Timer::after(Duration::from_secs(10)).await;
-                continue;
+
+        // Accumulate CONNACK cleanly across fragmented TCP reads
+        let mut rx_len = 0usize;
+        let conn_deadline = Instant::now() + Duration::from_secs(4);
+        let mut connack_ok = false;
+        while rx_len < 4 {
+            let rem = conn_deadline.saturating_duration_since(Instant::now());
+            if rem.as_ticks() == 0 {
+                break;
             }
+            match embassy_time::with_timeout(rem, sock.read(&mut rx_stream[rx_len..4])).await {
+                Ok(Ok(n)) if n > 0 => rx_len += n,
+                _ => break,
+            }
+        }
+        if rx_len >= 4 && rx_stream[0] == 0x20 && rx_stream[3] == 0x00 {
+            connack_ok = true;
+            rx_stream.copy_within(4..rx_len, 0);
+            rx_len -= 4;
+        }
+        if !connack_ok {
+            warn!("MQTT CONNACK failed");
+            Timer::after(Duration::from_secs(10)).await;
+            continue;
         }
         info!("MQTT connected to {}:{}", cfg.mqtt_host, cfg.mqtt_port);
 
-        let base_topic = if cfg.mqtt_topic.is_empty() {
-            cfg.worker.as_str()
-        } else {
-            cfg.mqtt_topic.as_str()
-        };
+        if let Some(n_on) = build_publish(&topic_buf, b"online", true, &mut pkt_buf) {
+            let _ = sock.write_all(&pkt_buf[..n_on]).await;
+        }
+        if !publish_ha_discovery(
+            &mut sock,
+            host_name,
+            base_topic,
+            &mut pkt_buf,
+            &mut topic_buf,
+            &mut payload_buf,
+        )
+        .await
+        {
+            Timer::after(Duration::from_secs(5)).await;
+            continue;
+        }
 
         topic_buf.clear();
         let _ = write!(topic_buf, "{}/cmd", base_topic);
@@ -168,16 +298,20 @@ where
 
         let mut last_pub = Instant::now() - Duration::from_secs(30);
         let mut last_ping = Instant::now();
+        let mut last_rx = Instant::now();
 
         loop {
-            if !stack.is_link_up() {
+            if !stack.is_link_up() || last_rx.elapsed() >= Duration::from_secs(75) {
                 break;
             }
             let (tel, cur_cfg) = get_state();
-            if cur_cfg.mqtt_host != cfg.mqtt_host
+            if !cur_cfg.mqtt_enabled
+                || cur_cfg.mqtt_host != cfg.mqtt_host
                 || cur_cfg.mqtt_port != cfg.mqtt_port
                 || cur_cfg.mqtt_topic != cfg.mqtt_topic
-                || cur_cfg.worker != cfg.worker
+                || cur_cfg.mqtt_user != cfg.mqtt_user
+                || cur_cfg.mqtt_pass != cfg.mqtt_pass
+                || cur_cfg.resolved_hostname() != host_name
             {
                 break;
             }
@@ -189,11 +323,18 @@ where
                 payload_buf.clear();
                 let _ = write!(
                     payload_buf,
-                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"best_diff\":{:.3},\"jobs\":{},\"pool\":{}}}",
-                    tel.total_khs, tel.shares_ok, tel.best_diff, tel.jobs_recv, tel.pool_connected
+                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"temp_c\":{:.1},\"uptime_s\":{},\"jobs\":{},\"pool\":{}}}",
+                    tel.total_khs,
+                    tel.shares_ok,
+                    tel.shares_stale,
+                    tel.best_diff,
+                    tel.blocks_found,
+                    tel.temp_c,
+                    tel.uptime_secs,
+                    tel.jobs_recv,
+                    tel.pool_connected
                 );
-                if let Some(len) = build_publish(&topic_buf, payload_buf.as_bytes(), false, &mut pkt_buf)
-                {
+                if let Some(len) = build_publish(&topic_buf, payload_buf.as_bytes(), false, &mut pkt_buf) {
                     if sock.write_all(&pkt_buf[..len]).await.is_err() {
                         break;
                     }
@@ -207,19 +348,20 @@ where
                 }
             }
 
-            match embassy_time::with_timeout(Duration::from_millis(250), sock.read(&mut read_buf)).await
-            {
+            match embassy_time::with_timeout(Duration::from_millis(250), sock.read(&mut rx_stream[rx_len..])).await {
                 Ok(Ok(0)) | Ok(Err(_)) => break,
                 Ok(Ok(n)) => {
+                    rx_len += n;
+                    last_rx = Instant::now();
                     let mut off = 0usize;
-                    while off + 2 <= n {
-                        let hdr = read_buf[off];
+                    while off + 2 <= rx_len {
+                        let hdr = rx_stream[off];
                         let mut mul = 1usize;
                         let mut rem_len = 0usize;
                         let mut hdr_bytes = 1usize;
                         let mut ok_len = false;
-                        while off + hdr_bytes < n && hdr_bytes <= 4 {
-                            let b = read_buf[off + hdr_bytes];
+                        while off + hdr_bytes < rx_len && hdr_bytes <= 4 {
+                            let b = rx_stream[off + hdr_bytes];
                             rem_len += ((b & 0x7F) as usize) * mul;
                             hdr_bytes += 1;
                             if (b & 0x80) == 0 {
@@ -228,10 +370,18 @@ where
                             }
                             mul *= 128;
                         }
-                        if !ok_len || off + hdr_bytes + rem_len > n {
+                        if !ok_len {
                             break;
                         }
-                        let body = &read_buf[off + hdr_bytes..off + hdr_bytes + rem_len];
+                        if hdr_bytes + rem_len > rx_stream.len() {
+                            // Oversized incoming packet: discard buffer cleanly
+                            off = rx_len;
+                            break;
+                        }
+                        if off + hdr_bytes + rem_len > rx_len {
+                            break; // Wait for remainder in next TCP segment
+                        }
+                        let body = &rx_stream[off + hdr_bytes..off + hdr_bytes + rem_len];
                         if (hdr & 0xF0) == 0x30 && body.len() >= 2 {
                             let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
                             let qos = (hdr >> 1) & 0x03;
@@ -253,6 +403,10 @@ where
                             }
                         }
                         off += hdr_bytes + rem_len;
+                    }
+                    if off > 0 {
+                        rx_stream.copy_within(off..rx_len, 0);
+                        rx_len -= off;
                     }
                 }
                 Err(_) => {}

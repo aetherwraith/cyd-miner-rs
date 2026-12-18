@@ -98,6 +98,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <span id="btc" class="meta" style="color:var(--gold)">BTC --</span>
     <span id="st" class="pill"><span class="dot"></span><span id="st_t">...</span></span>
     <span id="ota" class="slot-b">slot: --</span>
+    <span id="tmp" class="slot-b">--&deg;C</span>
     <span id="up" class="meta">0s</span>
     <a class="nav-btn" href="/update">OTA Update</a>
   </div>
@@ -133,7 +134,8 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_bsd">Fallback Suggest Diff</label><input id="f_bsd" type="number" min="0"></div>
     <div class="chk"><input id="f_bes" type="checkbox"><label for="f_bes" style="margin:0">Fallback Extranonce Sub</label></div>
 
-    <div class="sec-h"><span>WiFi, Coin &amp; Time</span></div>
+    <div class="sec-h"><span>WiFi, Identity &amp; Time</span></div>
+    <div><label for="f_hn">Device Hostname (mDNS)</label><input id="f_hn" placeholder="blank = worker"></div>
     <div><label for="f_ssid">WiFi SSID</label><div style="display:flex;gap:6px"><input id="f_ssid"><select id="f_scan" style="width:110px;padding:6px;font-size:12px"><option value="">Scan...</option></select></div></div>
     <div><label for="f_wpw">WiFi Password</label><input id="f_wpw" type="password" placeholder="leave blank to keep"></div>
     <div><label for="f_tzs">Timezone (IANA / POSIX) <a href="#" onclick="useLoc();return false" style="color:var(--cyan);text-decoration:none;float:right">Auto TZ/Loc</a></label><input id="f_tzs" list="tzl" placeholder="Europe/London or UTC0"><datalist id="tzl"><option value="UTC0"><option value="Europe/London"><option value="Europe/Paris"><option value="Europe/Berlin"><option value="Europe/Rome"><option value="Europe/Madrid"><option value="Europe/Athens"><option value="America/New_York"><option value="America/Chicago"><option value="America/Denver"><option value="America/Los_Angeles"><option value="America/Sao_Paulo"><option value="Asia/Tokyo"><option value="Asia/Shanghai"><option value="Asia/Singapore"><option value="Asia/Kolkata"><option value="Asia/Dubai"><option value="Australia/Sydney"><option value="Australia/Perth"><option value="Pacific/Auckland"></datalist></div>
@@ -141,16 +143,30 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_cur">Fiat Currency</label><select id="f_cur"><option value="gbp">GBP (&pound;)</option><option value="usd">USD ($)</option><option value="eur">EUR (&euro;)</option></select></div>
     <div><label for="f_coin">Coin Feed</label><select id="f_coin"><option value="auto">Auto (Pool / Addr)</option><option value="btc">BTC (Bitcoin)</option><option value="bch">BCH (Bitcoin Cash)</option></select></div>
 
-    <div class="sec-h"><span>Display &amp; Solar Night Dimming</span></div>
-    <div><label for="f_ac">Accent / LED Colour</label><input id="f_ac" type="color" value="#00f2fe"></div>
+    <div class="sec-h"><span>MQTT (Home Assistant)</span></div>
+    <div class="chk"><input id="f_mqe" type="checkbox"><label for="f_mqe" style="margin:0">MQTT Enabled</label></div>
+    <div><label for="f_mqh">Broker Host</label><input id="f_mqh" placeholder="optional"></div>
+    <div><label for="f_mqp">Port</label><input id="f_mqp" type="number" value="1883"></div>
+    <div><label for="f_mqt">Base Topic</label><input id="f_mqt" placeholder="blank = hostname"></div>
+    <div><label for="f_mqu">Username</label><input id="f_mqu" placeholder="optional"></div>
+    <div><label for="f_mqpw">Password</label><input id="f_mqpw" type="password" placeholder="leave blank to keep"></div>
+
+    <div class="sec-h"><span>Display, RGB LED &amp; Thermal Guard</span></div>
+    <div><label for="f_ac">UI Accent Colour</label><input id="f_ac" type="color" value="#00f2fe" oninput="prv({accent_rgb:parseInt(this.value.slice(1),16)})"></div>
+    <div><label for="f_lm">RGB LED Mode</label><select id="f_lm" onchange="prv({led_mode:this.value})"><option value="status">Status (Breathing)</option><option value="steady">Steady</option><option value="off">Off</option></select></div>
+    <div><label for="f_lc">RGB LED Colour</label><input id="f_lc" type="color" value="#00f2fe" oninput="prv({led_color:parseInt(this.value.slice(1),16)})"></div>
+    <div><label for="f_lb">LED Brightness <span id="f_lb_v">40%</span></label><input id="f_lb" type="range" min="1" max="100" value="40" oninput="$('f_lb_v').textContent=this.value+'%';prv({led_brightness:+this.value})"></div>
+    <div class="chk"><input id="f_lso" type="checkbox"><label for="f_lso" style="margin:0">Keep LED On When Screen Off</label></div>
     <div><label for="f_to">Screen Timeout (mins)</label><input id="f_to" type="number" min="0"></div>
-    <div><label for="f_br">Brightness <span id="f_br_v">25%</span></label><input id="f_br" type="range" min="1" max="100" value="25" oninput="$('f_br_v').textContent=this.value+'%'"></div>
+    <div><label for="f_br">Brightness <span id="f_br_v">25%</span></label><input id="f_br" type="range" min="1" max="100" value="25" oninput="$('f_br_v').textContent=this.value+'%';prv({brightness:+this.value})"></div>
+    <div><label for="f_tl">Thermal Limit (&deg;C, 0=off)</label><input id="f_tl" type="number" min="0" max="95" value="85"></div>
     <div class="chk"><input id="f_ab" type="checkbox"><label for="f_ab" style="margin:0">Auto Backlight (LDR)</label></div>
     <div class="chk"><input id="f_fl" type="checkbox"><label for="f_fl" style="margin:0">Flip Display 180&deg;</label></div>
     <div class="chk"><input id="f_inv" type="checkbox"><label for="f_inv" style="margin:0">Invert Colors</label></div>
     <div class="chk"><input id="f_nd" type="checkbox"><label for="f_nd" style="margin:0">Solar Night Dimming</label></div>
     <div><label for="f_nbr">Night Brightness (%)</label><input id="f_nbr" type="number" min="1" max="100" value="8"></div>
     <div><label for="f_nf">Night Fade (mins)</label><input id="f_nf" type="number" min="0" max="120" value="30"></div>
+    <div><label for="f_city">Location Preset (sets coords &amp; TZ)</label><select id="f_city" onchange="pickCity()"><option value="">Custom coordinates...</option></select></div>
     <div><label for="f_lat">Latitude</label><input id="f_lat" type="number" step="0.0001"></div>
     <div><label for="f_lon">Longitude</label><input id="f_lon" type="number" step="0.0001"></div>
 
@@ -201,12 +217,13 @@ function applyTel(d){
   const pill=$('st');pill.className='pill'+(d.pool_connected?(d.using_backup?' bk':''):' off');
   $('st_t').textContent=d.pool_connected?(d.using_backup?'BACKUP':'POOL'):'OFFLINE';
   $('ota').textContent='slot: '+(d.ota_slot||'factory')+(d.night_dimming?' \u2022 NIGHT':'');
+  $('tmp').textContent=(d.temp_c?d.temp_c.toFixed(0)+'C':'--C')+(d.thermal_throttle?' HOT!':'');
   $('up').textContent=d.uptime_s+'s';
   $('scrBtn').textContent=d.screen_on?'Screen: ON':'Screen: OFF';
   $('hr').textContent=d.rate_khs>=1000?(d.rate_khs/1000).toFixed(2)+' MH/s':d.rate_khs.toFixed(1)+' KH/s';
   $('sp').textContent='HW '+d.hw_khs.toFixed(1)+' / SW '+d.sw_khs.toFixed(1)+' KH/s';
   hist.push(d.rate_khs);if(hist.length>24)hist.shift();drawSpark();
-  $('sh').textContent=d.shares_ok+'/'+d.shares_rej;
+  $('sh').textContent=d.shares_ok+'/'+d.shares_rej+(d.shares_stale?'/'+d.shares_stale:'');
   $('pd').textContent='diff '+Math.round(d.pool_diff)+(d.pool_ping_ms?' ('+d.pool_ping_ms+'ms)':'');
   $('sb').textContent=d.session_best.toFixed(2);
   $('ab').textContent='all '+d.best_diff.toFixed(2)+(d.blocks_found?' \u2022 BLK:'+d.blocks_found:'');
@@ -233,9 +250,11 @@ function startLive(){
     if(!pollTimer){poll();pollTimer=setInterval(poll,2000);}
   };
 }
+let prvT=null;
+function prv(p){clearTimeout(prvT);prvT=setTimeout(()=>{fetch('/api/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)}).catch(()=>{});},120);}
 function numOr(v,d){const n=parseFloat(v);return Number.isFinite(n)?n:d;}
 function fillForm(c){
-  $('f_ssid').value=c.ssid||'';$('f_wpw').value='';
+  $('f_hn').value=c.hostname||'';$('f_ssid').value=c.ssid||'';$('f_wpw').value='';
   $('f_ph').value=c.pool_host||c.stratumURL||'';$('f_pp').value=c.pool_port||c.stratumPort||3351;
   $('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';$('f_pw').value='';
   $('f_sd').value=c.pool_suggest_diff??0;$('f_es').checked=!!c.pool_extranonce_sub;
@@ -248,12 +267,57 @@ function fillForm(c){
   if(c.accent){$('f_ac').value=c.accent;document.documentElement.style.setProperty('--cyan',c.accent);}
   if(c.currency)$('f_cur').value=c.currency.toLowerCase();
   if(c.coin)$('f_coin').value=c.coin.toLowerCase();
+  $('f_mqe').checked=c.mqtt_enabled!==false;$('f_mqh').value=c.mqtt_host||'';$('f_mqp').value=c.mqtt_port||1883;
+  $('f_mqt').value=c.mqtt_topic||'';$('f_mqu').value=c.mqtt_user||'';$('f_mqpw').value='';
+  $('f_lm').value=(c.led_mode||'status').toLowerCase();
+  $('f_lc').value=c.led_color||c.accent||'#00f2fe';
+  const lb=c.led_brightness??40;$('f_lb').value=lb;$('f_lb_v').textContent=lb+'%';
+  $('f_lso').checked=!!c.led_screen_off;$('f_tl').value=c.temp_limit??85;
   $('f_ab').checked=c.auto_brightness!==false;
   $('f_fl').checked=!!(c.flip_display??c.flipDisplay);$('f_inv').checked=!!(c.invert_colors??c.invertColors);
   $('f_nd').checked=!!(c.night_dim??c.nightDim);$('f_nbr').value=c.night_brightness??c.nightBrightness??8;
   $('f_nf').value=c.night_fade_mins??c.nightFade??30;
   $('f_lat').value=c.latitude??51.5074;
   $('f_lon').value=c.longitude??-0.1278;
+  syncCitySelect();
+}
+const CITIES=[
+  ['Belfast',54.5973,-5.9301,'Europe/London'],
+  ['London',51.5074,-0.1278,'Europe/London'],
+  ['Dublin',53.3498,-6.2603,'Europe/London'],
+  ['Edinburgh',55.9533,-3.1883,'Europe/London'],
+  ['Manchester',53.4808,-2.2426,'Europe/London'],
+  ['Cardiff',51.4816,-3.1791,'Europe/London'],
+  ['Paris',48.8566,2.3522,'Europe/Paris'],
+  ['Berlin',52.5200,13.4050,'Europe/Berlin'],
+  ['Amsterdam',52.3676,4.9041,'Europe/Paris'],
+  ['Madrid',40.4168,-3.7038,'Europe/Madrid'],
+  ['Rome',41.9028,12.4964,'Europe/Rome'],
+  ['Zurich',47.3769,8.5417,'Europe/Zurich'],
+  ['Stockholm',59.3293,18.0686,'Europe/Stockholm'],
+  ['Athens',37.9838,23.7275,'Europe/Athens'],
+  ['New York',40.7128,-74.0060,'America/New_York'],
+  ['Chicago',41.8781,-87.6298,'America/Chicago'],
+  ['Denver',39.7392,-104.9903,'America/Denver'],
+  ['Los Angeles',34.0522,-118.2437,'America/Los_Angeles'],
+  ['Toronto',43.6532,-79.3832,'America/New_York'],
+  ['Sao Paulo',-23.5505,-46.6333,'America/Sao_Paulo'],
+  ['Tokyo',35.6762,139.6503,'Asia/Tokyo'],
+  ['Singapore',1.3521,103.8198,'Asia/Singapore'],
+  ['Dubai',25.2048,55.2708,'Asia/Dubai'],
+  ['Sydney',-33.8688,151.2093,'Australia/Sydney'],
+  ['Auckland',-36.8485,174.7633,'Pacific/Auckland']
+];
+(()=>{const sel=$('f_city');CITIES.forEach(c=>{const o=document.createElement('option');o.value=c[0];o.textContent=c[0]+' ('+c[3]+')';sel.appendChild(o);});})();
+function pickCity(){
+  const c=CITIES.find(x=>x[0]===$('f_city').value);
+  if(!c)return;
+  $('f_lat').value=c[1];$('f_lon').value=c[2];$('f_tzs').value=c[3];$('f_tz').value=0;
+}
+function syncCitySelect(){
+  const lat=parseFloat($('f_lat').value),lon=parseFloat($('f_lon').value);
+  const hit=CITIES.find(c=>Math.abs(c[1]-lat)<0.02&&Math.abs(c[2]-lon)<0.02);
+  $('f_city').value=hit?hit[0]:'';
 }
 async function loadCfg(){
   try{const r=await fetch('/api/config');if(r.ok)fillForm(await r.json());}catch(e){$('msg').textContent='Config load failed';}
@@ -285,8 +349,9 @@ $('cfg').onsubmit=async e=>{
   e.preventDefault();
   const acHex=$('f_ac').value.replace('#','');
   const acNum=parseInt(acHex,16);
+  const lcNum=parseInt($('f_lc').value.replace('#',''),16);
   const body={
-    ssid:$('f_ssid').value,
+    hostname:$('f_hn').value.trim(),ssid:$('f_ssid').value,
     pool_host:$('f_ph').value,pool_port:Math.max(1,numOr($('f_pp').value,3351)|0),
     wallet:$('f_wl').value,worker:$('f_wk').value,
     pool_suggest_diff:Math.max(0,numOr($('f_sd').value,0)|0),pool_extranonce_sub:$('f_es').checked,
@@ -294,6 +359,11 @@ $('cfg').onsubmit=async e=>{
     backup_wallet:$('f_bw').value,backup_worker:$('f_bk').value,
     backup_suggest_diff:Math.max(0,numOr($('f_bsd').value,0)|0),backup_extranonce_sub:$('f_bes').checked,
     timezone:$('f_tzs').value.trim()||'UTC0',tz_offset_mins:numOr($('f_tz').value,0)|0,
+    mqtt_enabled:$('f_mqe').checked,mqtt_host:$('f_mqh').value.trim(),mqtt_port:Math.max(1,numOr($('f_mqp').value,1883)|0),
+    mqtt_topic:$('f_mqt').value.trim(),mqtt_user:$('f_mqu').value.trim(),
+    led_mode:$('f_lm').value,led_color:Number.isFinite(lcNum)?lcNum:0xf2fe,
+    led_brightness:Math.max(1,numOr($('f_lb').value,40)|0),led_screen_off:$('f_lso').checked,
+    temp_limit:Math.max(0,Math.min(95,numOr($('f_tl').value,85)|0)),
     screen_timeout_mins:Math.max(0,numOr($('f_to').value,0)|0),brightness:Math.max(1,numOr($('f_br').value,25)|0),
     accent_rgb:Number.isFinite(acNum)?acNum:0xf2fe,currency:$('f_cur').value,coin:$('f_coin').value,
     auto_brightness:$('f_ab').checked,flip_display:$('f_fl').checked,invert_colors:$('f_inv').checked,
@@ -303,6 +373,7 @@ $('cfg').onsubmit=async e=>{
   if($('f_wpw').value)body.wifi_pw=$('f_wpw').value;
   if($('f_pw').value)body.pool_pw=$('f_pw').value;
   if($('f_bpw').value)body.backup_pool_pw=$('f_bpw').value;
+  if($('f_mqpw').value)body.mqtt_pass=$('f_mqpw').value;
   document.documentElement.style.setProperty('--cyan',$('f_ac').value);
   try{
     const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});

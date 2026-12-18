@@ -3,15 +3,21 @@
 //! Stores a CRC32-verified JSON blob in a dedicated flash sector at `0x3F0000`
 //! (near the end of the 4 MB flash), avoiding SPIFFS overhead.
 
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use esp_hal::Blocking;
 use esp_hal::flash::Flash;
 use heapless::String;
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_FLASH_OFFSET: u32 = 0x3F_0000;
-const MAGIC: [u8; 4] = *b"CYDR";
+pub const CONFIG_FLASH_OFFSET_B: u32 = 0x3F_1000;
+const MAGIC_V1: [u8; 4] = *b"CYDR";
+const MAGIC_V2: [u8; 4] = *b"CYD2";
 const SCHEMA_VERSION: u16 = 1;
-const SECTOR_SIZE: usize = 2560;
+const SECTOR_SIZE: usize = 3072;
+
+static ACTIVE_SLOT: AtomicU8 = AtomicU8::new(0);
+static NEXT_SEQ: AtomicU32 = AtomicU32::new(1);
 
 fn default_brightness() -> u8 {
     25
@@ -75,6 +81,20 @@ fn default_latitude() -> f32 {
 
 fn default_longitude() -> f32 {
     -0.1278
+}
+
+fn default_led_mode() -> String<12> {
+    let mut s = String::new();
+    let _ = s.push_str("status");
+    s
+}
+
+fn default_led_brightness() -> u8 {
+    40
+}
+
+fn default_temp_limit() -> u8 {
+    85
 }
 
 #[derive(Clone)]
@@ -157,6 +177,30 @@ pub struct MinerConfig {
     pub blocks_found: u32,
     #[serde(default)]
     pub best_diff: f64,
+    #[serde(default)]
+    pub hostname: String<24>,
+    #[serde(default = "default_led_enabled")]
+    pub mqtt_enabled: bool,
+    #[serde(default)]
+    pub mqtt_user: String<32>,
+    #[serde(default)]
+    pub mqtt_pass: String<64>,
+    #[serde(default = "default_led_mode")]
+    pub led_mode: String<12>,
+    #[serde(default = "default_accent_rgb")]
+    pub led_color: u32,
+    #[serde(default = "default_led_brightness")]
+    pub led_brightness: u8,
+    #[serde(default)]
+    pub led_screen_off: bool,
+    #[serde(default = "default_temp_limit")]
+    pub temp_limit: u8,
+    #[serde(default)]
+    pub shares_ok_total: u32,
+    #[serde(default)]
+    pub shares_rej_total: u32,
+    #[serde(default)]
+    pub shares_stale_total: u32,
 }
 
 impl Default for MinerConfig {
@@ -211,6 +255,18 @@ impl Default for MinerConfig {
             longitude: default_longitude(),
             blocks_found: 0,
             best_diff: 0.0,
+            hostname: String::new(),
+            mqtt_enabled: true,
+            mqtt_user: String::new(),
+            mqtt_pass: String::new(),
+            led_mode: default_led_mode(),
+            led_color: default_accent_rgb(),
+            led_brightness: default_led_brightness(),
+            led_screen_off: false,
+            temp_limit: default_temp_limit(),
+            shares_ok_total: 0,
+            shares_rej_total: 0,
+            shares_stale_total: 0,
         }
     }
 }
@@ -228,6 +284,19 @@ fn format_stratum_user(wallet: &str, worker: &str) -> String<128> {
 }
 
 impl MinerConfig {
+    /// Device hostname used for mDNS, HTTP status, and MQTT (falls back to `worker`).
+    pub fn resolved_hostname(&self) -> &str {
+        if self.hostname.is_empty() {
+            if self.worker.is_empty() {
+                "cyd-rs"
+            } else {
+                self.worker.as_str()
+            }
+        } else {
+            self.hostname.as_str()
+        }
+    }
+
     /// Detect `"btc"` vs `"bch"` from explicit `coin` setting or active pool host / CashAddr wallet.
     pub fn resolved_coin(&self, use_backup: bool) -> &'static str {
         if self.coin.as_str().eq_ignore_ascii_case("btc") {
@@ -302,6 +371,11 @@ impl MinerConfig {
         cfg.ssid.clear();
         cfg.wifi_pw.clear();
         cfg.best_diff_milli = 0;
+        cfg.best_diff = 0.0;
+        cfg.blocks_found = 0;
+        cfg.shares_ok_total = 0;
+        cfg.shares_rej_total = 0;
+        cfg.shares_stale_total = 0;
         cfg
     }
 }
@@ -318,56 +392,103 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
+fn read_config_slot(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32, MinerConfig)> {
     let mut words = [0u32; SECTOR_SIZE / 4];
-    if flash.read(CONFIG_FLASH_OFFSET, &mut words).is_err() {
-        return MinerConfig::default();
+    if flash.read(offset, &mut words).is_err() {
+        return None;
     }
     let buf = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, SECTOR_SIZE) };
-    if buf[0..4] != MAGIC {
-        return MinerConfig::default();
-    }
+    let (seq, hdr_len) = if buf[0..4] == MAGIC_V2 {
+        (u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]), 12usize)
+    } else if buf[0..4] == MAGIC_V1 {
+        (1u32, 8usize)
+    } else {
+        return None;
+    };
     let ver = u16::from_le_bytes([buf[4], buf[5]]);
     let len = u16::from_le_bytes([buf[6], buf[7]]) as usize;
-    if ver != SCHEMA_VERSION || len == 0 || 8 + len + 4 > SECTOR_SIZE {
-        return MinerConfig::default();
+    if ver != SCHEMA_VERSION || len == 0 || hdr_len + len + 4 > SECTOR_SIZE {
+        return None;
     }
-    let payload = &buf[8..8 + len];
+    let payload = &buf[hdr_len..hdr_len + len];
     let stored_crc = u32::from_le_bytes([
-        buf[8 + len],
-        buf[9 + len],
-        buf[10 + len],
-        buf[11 + len],
+        buf[hdr_len + len],
+        buf[hdr_len + len + 1],
+        buf[hdr_len + len + 2],
+        buf[hdr_len + len + 3],
     ]);
     if crc32(payload) != stored_crc {
-        return MinerConfig::default();
+        return None;
     }
     let mut unesc = [0u8; 160];
     let mut cfg = serde_json_core::from_slice_escaped::<MinerConfig>(payload, &mut unesc)
         .map(|(cfg, _)| cfg)
-        .unwrap_or_default();
+        .ok()?;
     if cfg.best_diff == 0.0 && cfg.best_diff_milli > 0 {
         cfg.best_diff = (cfg.best_diff_milli as f64) / 1000.0;
     }
-    cfg
+    Some((seq, cfg))
+}
+
+pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
+    let slot_a = read_config_slot(flash, CONFIG_FLASH_OFFSET);
+    let slot_b = read_config_slot(flash, CONFIG_FLASH_OFFSET_B);
+    match (slot_a, slot_b) {
+        (Some((sa, ca)), Some((sb, cb))) => {
+            if sb >= sa {
+                ACTIVE_SLOT.store(1, Ordering::Relaxed);
+                NEXT_SEQ.store(sb.saturating_add(1), Ordering::Relaxed);
+                cb
+            } else {
+                ACTIVE_SLOT.store(0, Ordering::Relaxed);
+                NEXT_SEQ.store(sa.saturating_add(1), Ordering::Relaxed);
+                ca
+            }
+        }
+        (Some((sa, ca)), None) => {
+            ACTIVE_SLOT.store(0, Ordering::Relaxed);
+            NEXT_SEQ.store(sa.saturating_add(1), Ordering::Relaxed);
+            ca
+        }
+        (None, Some((sb, cb))) => {
+            ACTIVE_SLOT.store(1, Ordering::Relaxed);
+            NEXT_SEQ.store(sb.saturating_add(1), Ordering::Relaxed);
+            cb
+        }
+        (None, None) => {
+            ACTIVE_SLOT.store(0, Ordering::Relaxed);
+            NEXT_SEQ.store(1, Ordering::Relaxed);
+            MinerConfig::default()
+        }
+    }
 }
 
 pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
+    let next_slot = 1 - ACTIVE_SLOT.load(Ordering::Relaxed);
+    let offset = if next_slot == 0 {
+        CONFIG_FLASH_OFFSET
+    } else {
+        CONFIG_FLASH_OFFSET_B
+    };
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::AcqRel);
     let mut words = [0xFFFF_FFFFu32; SECTOR_SIZE / 4];
     let write_bytes;
     {
         let buf = unsafe {
             core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, SECTOR_SIZE)
         };
-        buf[0..4].copy_from_slice(&MAGIC);
+        buf[0..4].copy_from_slice(&MAGIC_V2);
         buf[4..6].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
+        buf[8..12].copy_from_slice(&seq.to_le_bytes());
 
-        let len = serde_json_core::to_slice(cfg, &mut buf[8..SECTOR_SIZE - 4]).map_err(|_| ())?;
+        let len = serde_json_core::to_slice(cfg, &mut buf[12..SECTOR_SIZE - 4]).map_err(|_| ())?;
         buf[6..8].copy_from_slice(&(len as u16).to_le_bytes());
-        let sum = crc32(&buf[8..8 + len]);
-        buf[8 + len..12 + len].copy_from_slice(&sum.to_le_bytes());
-        write_bytes = (12 + len).next_multiple_of(4);
+        let sum = crc32(&buf[12..12 + len]);
+        buf[12 + len..16 + len].copy_from_slice(&sum.to_le_bytes());
+        write_bytes = (16 + len).next_multiple_of(4);
     }
-    unsafe { flash.erase(CONFIG_FLASH_OFFSET, CONFIG_FLASH_OFFSET + 4096) }.map_err(|_| ())?;
-    unsafe { flash.write(CONFIG_FLASH_OFFSET, &words[..write_bytes / 4]) }.map_err(|_| ())
+    unsafe { flash.erase(offset, offset + 4096) }.map_err(|_| ())?;
+    unsafe { flash.write(offset, &words[..write_bytes / 4]) }.map_err(|_| ())?;
+    ACTIVE_SLOT.store(next_slot, Ordering::Relaxed);
+    Ok(())
 }

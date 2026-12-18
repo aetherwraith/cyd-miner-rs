@@ -21,6 +21,7 @@ use serde::Deserialize;
 
 #[derive(Clone, Default)]
 pub struct WebTelemetry {
+    pub hostname: String<24>,
     pub worker: String<24>,
     pub ip_str: String<16>,
     pub pool_host: String<64>,
@@ -33,6 +34,7 @@ pub struct WebTelemetry {
     pub sw_khs: f32,
     pub shares_ok: u32,
     pub shares_rej: u32,
+    pub shares_stale: u32,
     pub session_best: f64,
     pub best_diff: f64,
     pub pool_diff: f64,
@@ -54,6 +56,9 @@ pub struct WebTelemetry {
     pub night_dimming: bool,
     pub flip_display: bool,
     pub invert_colors: bool,
+    pub temp_c: f32,
+    pub thermal_throttle: bool,
+    pub heap_free: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -112,6 +117,36 @@ pub struct ConfigPatch {
     pub night_fade_mins: Option<u8>,
     pub latitude: Option<f32>,
     pub longitude: Option<f32>,
+    pub city: Option<String<24>>,
+    pub hostname: Option<String<24>>,
+    #[serde(alias = "mqttEnabled")]
+    pub mqtt_enabled: Option<bool>,
+    #[serde(alias = "mqttUser")]
+    pub mqtt_user: Option<String<32>>,
+    #[serde(alias = "mqttPass")]
+    pub mqtt_pass: Option<String<64>>,
+    #[serde(alias = "ledMode")]
+    pub led_mode: Option<String<12>>,
+    #[serde(alias = "ledColor")]
+    pub led_color: Option<u32>,
+    #[serde(alias = "ledBrightness")]
+    pub led_brightness: Option<u8>,
+    #[serde(alias = "ledScreenOff")]
+    pub led_screen_off: Option<bool>,
+    #[serde(alias = "tempLimit")]
+    pub temp_limit: Option<u8>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct PreviewPatch {
+    pub brightness: Option<u8>,
+    pub accent_rgb: Option<u32>,
+    #[serde(alias = "ledColor")]
+    pub led_color: Option<u32>,
+    #[serde(alias = "ledBrightness")]
+    pub led_brightness: Option<u8>,
+    #[serde(alias = "ledMode")]
+    pub led_mode: Option<String<12>>,
 }
 
 #[derive(Deserialize)]
@@ -127,8 +162,9 @@ struct ScreenReq {
 
 pub enum WebAction {
     UpdateConfig {
-        patch_json: String<1536>,
+        patch_json: String<2048>,
     },
+    Preview(PreviewPatch),
     SetScreen(bool),
     Identify,
     Reboot,
@@ -157,14 +193,14 @@ fn set_str<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
     true
 }
 
-pub fn format_probe_json(t: &WebTelemetry, out: &mut String<1536>) {
+pub fn format_probe_json(t: &WebTelemetry, out: &mut String<2048>) {
     out.clear();
     let _ = out.push_str(concat!(
         "{\"version\":\"",
         env!("CARGO_PKG_VERSION"),
         "-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":"
     ));
-    write_json_str(out, &t.worker);
+    write_json_str(out, &t.hostname);
     let _ = out.push_str(",\"ip\":");
     write_json_str(out, &t.ip_str);
     let _ = write!(
@@ -180,32 +216,38 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut String<1536>) {
     );
 }
 
-pub fn format_status_json(t: &WebTelemetry, out: &mut String<1536>) {
+pub fn format_status_json(t: &WebTelemetry, out: &mut String<2048>) {
     out.clear();
     let _ = out.push_str(concat!(
         "{\"version\":\"",
         env!("CARGO_PKG_VERSION"),
         "-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":"
     ));
+    write_json_str(out, &t.hostname);
+    let _ = out.push_str(",\"worker\":");
     write_json_str(out, &t.worker);
     let _ = out.push_str(",\"ip\":");
     write_json_str(out, &t.ip_str);
     let _ = write!(
         out,
-        ",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"net_diff\":{:.0},\"blocks_found\":{},\"pool_ping_ms\":{},\"jobs\":{},\"pool_host\":",
+        ",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"net_diff\":{:.0},\"blocks_found\":{},\"pool_ping_ms\":{},\"jobs\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"heap_free\":{},\"pool_host\":",
         t.uptime_secs,
         t.total_khs,
         t.hw_khs,
         t.sw_khs,
         t.shares_ok,
         t.shares_rej,
+        t.shares_stale,
         t.session_best,
         t.best_diff,
         t.pool_diff,
         t.net_diff,
         t.blocks_found,
         t.pool_ping_ms,
-        t.jobs_recv
+        t.jobs_recv,
+        t.temp_c,
+        t.thermal_throttle,
+        t.heap_free
     );
     write_json_str(out, &t.pool_host);
     let _ = write!(
@@ -236,7 +278,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<1536>) {
     let _ = write!(out, ",\"accent\":\"#{:06x}\"}}", t.accent_rgb & 0x00FF_FFFF);
 }
 
-pub fn format_config_json(cfg: &MinerConfig, out: &mut String<1536>) {
+pub fn format_config_json(cfg: &MinerConfig, out: &mut String<2048>) {
     out.clear();
     let _ = out.push_str("{\"ssid\":");
     write_json_str(out, &cfg.ssid);
@@ -283,13 +325,26 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut String<1536>) {
     write_json_str(out, &cfg.timezone);
     let _ = write!(
         out,
-        ",\"night_dim\":{},\"night_brightness\":{},\"night_fade_mins\":{},\"latitude\":{:.4},\"longitude\":{:.4},\"blocks_found\":{}}}",
+        ",\"night_dim\":{},\"night_brightness\":{},\"night_fade_mins\":{},\"latitude\":{:.4},\"longitude\":{:.4},\"blocks_found\":{},\"hostname\":",
         cfg.night_dim,
         cfg.night_brightness,
         cfg.night_fade_mins,
         cfg.latitude,
         cfg.longitude,
         cfg.blocks_found
+    );
+    write_json_str(out, &cfg.hostname);
+    let _ = write!(out, ",\"mqtt_enabled\":{},\"mqtt_user\":", cfg.mqtt_enabled);
+    write_json_str(out, &cfg.mqtt_user);
+    let _ = out.push_str(",\"mqtt_pass\":\"********\",\"led_mode\":");
+    write_json_str(out, &cfg.led_mode);
+    let _ = write!(
+        out,
+        ",\"led_color\":\"#{:06x}\",\"led_brightness\":{},\"led_screen_off\":{},\"temp_limit\":{}}}",
+        cfg.led_color & 0x00FF_FFFF,
+        cfg.led_brightness,
+        cfg.led_screen_off,
+        cfg.temp_limit
     );
 }
 
@@ -453,6 +508,16 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bo
     if let Some(v) = patch.invert_colors {
         cfg.invert_colors = v;
     }
+    if let Some(ref c) = patch.city {
+        if let Some((_, lat, lon, tz)) = crate::time::lookup_city(c) {
+            cfg.latitude = lat;
+            cfg.longitude = lon;
+            set_str(&mut cfg.timezone, tz);
+            if patch.tz_offset_mins.is_none() {
+                cfg.tz_offset_mins = 0;
+            }
+        }
+    }
     if let Some(ref v) = patch.timezone {
         set_str(&mut cfg.timezone, v);
         if (v.eq_ignore_ascii_case("UTC") || v.eq_ignore_ascii_case("UTC0"))
@@ -479,6 +544,44 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, json: &str) -> Result<(bool, bo
         if v.is_finite() {
             cfg.longitude = v.clamp(-180.0, 180.0);
         }
+    }
+    if let Some(ref v) = patch.hostname {
+        set_str(&mut cfg.hostname, v);
+    }
+    if let Some(v) = patch.mqtt_enabled {
+        cfg.mqtt_enabled = v;
+    }
+    if let Some(ref v) = patch.mqtt_user {
+        set_str(&mut cfg.mqtt_user, v);
+    }
+    if let Some(ref v) = patch.mqtt_pass {
+        if v.as_str() != "********" {
+            set_str(&mut cfg.mqtt_pass, v);
+        }
+    }
+    if let Some(ref v) = patch.led_mode {
+        if v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("status")
+            || v.eq_ignore_ascii_case("steady")
+        {
+            cfg.led_mode.clear();
+            for ch in v.chars() {
+                let _ = cfg.led_mode.push(ch.to_ascii_lowercase());
+            }
+            cfg.led_enabled = !v.eq_ignore_ascii_case("off");
+        }
+    }
+    if let Some(v) = patch.led_color {
+        cfg.led_color = v & 0x00FF_FFFF;
+    }
+    if let Some(v) = patch.led_brightness {
+        cfg.led_brightness = v.clamp(1, 100);
+    }
+    if let Some(v) = patch.led_screen_off {
+        cfg.led_screen_off = v;
+    }
+    if let Some(v) = patch.temp_limit {
+        cfg.temp_limit = v.min(95);
     }
 
     Ok((wifi_changed, pool_changed))
@@ -533,7 +636,7 @@ where
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 1024];
     let mut req_buf = [0u8; 2048];
-    let mut json_buf: String<1536> = String::new();
+    let mut json_buf: String<2048> = String::new();
 
     loop {
         if !stack.is_link_up() {
@@ -828,6 +931,21 @@ where
                         b"{\"ok\":true,\"identifying\":true}",
                     )
                     .await;
+                }
+                ("POST", "/api/preview") => {
+                    let body = crate::find_http_header_end(&req_buf[..total])
+                        .and_then(|h| {
+                            let end = if cl_hdr > 0 { h.saturating_add(cl_hdr).min(total) } else { total };
+                            core::str::from_utf8(&req_buf[h..end]).ok()
+                        })
+                        .unwrap_or("");
+                    let mut unesc = [0u8; 64];
+                    if let Ok((p, _)) = serde_json_core::from_str_escaped::<PreviewPatch>(body, &mut unesc) {
+                        on_action(WebAction::Preview(p));
+                        write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}").await;
+                    } else {
+                        write_http_response(&mut sock, "400 Bad Request", "application/json", b"{\"ok\":false}").await;
+                    }
                 }
                 ("POST", "/api/screen") => {
                     let body = crate::find_http_header_end(&req_buf[..total])

@@ -36,7 +36,7 @@ pub fn validate_ota_on_boot(flash: &mut Flash<'_, Blocking>) -> (bool, &'static 
 /// Stream a `POST /update` firmware upload (either `multipart/form-data` or raw `.bin`)
 /// directly into the inactive OTA partition in 4096-byte sectors, parking Core 1 only
 /// during each brief flash erase/write or partition activation.
-pub async fn stream_ota_upload<E, X>(
+pub async fn stream_ota_upload<E, X, P>(
     sock: &mut TcpSocket<'_>,
     flash: &mut Flash<'_, Blocking>,
     initial_body: &[u8],
@@ -44,11 +44,14 @@ pub async fn stream_ota_upload<E, X>(
     boundary: Option<&str>,
     mut enter_flash: E,
     mut exit_flash: X,
+    mut on_progress: P,
 ) -> Result<usize, &'static str>
 where
     E: AsyncFnMut(),
     X: AsyncFnMut(),
+    P: FnMut(u8),
 {
+    on_progress(0);
     if content_length < 1024 {
         return Err("image too small");
     }
@@ -134,6 +137,7 @@ where
     let mut flash_off = 0u32;
     let mut sector_buf = vec![0xFFu8; 4096];
     let mut sector_fill = 0usize;
+    let mut last_pct = 0u8;
 
     // Hold a small tail window so we can strip `\r\n--<boundary>--` at EOF cleanly
     let mut tail_marker: heapless::String<96> = heapless::String::new();
@@ -180,6 +184,11 @@ where
                     wr.map_err(|_| "flash sector write failed")?;
                     flash_off += 4096;
                     sector_fill = 0;
+                    let pct = ((flash_off as u64 * 100) / (content_length as u64).max(1)).min(99) as u8;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        on_progress(pct);
+                    }
                     if flash_off % 131_072 == 0 {
                         info!("OTA: written {} KB", flash_off / 1024);
                     }
@@ -252,6 +261,7 @@ where
     }
     exit_flash().await;
     act.map_err(|_| "failed to activate OTA partition")?;
+    on_progress(100);
     info!("OTA upload complete ({} bytes written), rebooting...", flash_off);
     Ok(flash_off as usize)
 }

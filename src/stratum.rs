@@ -1,6 +1,6 @@
 //! Zero-allocation `no_std` Stratum V1 parser & Bitcoin block header builder.
 
-use crate::sha256_miner::sha256d;
+use crate::sha256_miner::{Sha256State, sha256, sha256d};
 use core::fmt::Write;
 use heapless::{String, Vec};
 
@@ -10,8 +10,8 @@ pub const MAX_MERKLE_BRANCHES: usize = 24;
 pub struct StratumJob {
     pub job_id: String<64>,
     pub prevhash: [u8; 32],
-    pub coinb1: Vec<u8, 384>,
-    pub coinb2: Vec<u8, 384>,
+    pub coinb1_state: Sha256State,
+    pub coinb2: Vec<u8, 1024>,
     pub merkle_branches: Vec<[u8; 32], MAX_MERKLE_BRANCHES>,
     pub version: [u8; 4],
     pub nbits: [u8; 4],
@@ -25,7 +25,7 @@ impl Default for StratumJob {
         Self {
             job_id: String::new(),
             prevhash: [0u8; 32],
-            coinb1: Vec::new(),
+            coinb1_state: Sha256State::new(),
             coinb2: Vec::new(),
             merkle_branches: Vec::new(),
             version: [0u8; 4],
@@ -45,6 +45,7 @@ pub struct PreparedWork {
     pub header: [u8; 80],
     pub nbits: [u8; 4],
     pub pool_diff: f64,
+    pub version_bits: Option<u32>,
 }
 
 /// Check if a 32-byte little-endian `sha256d` hash meets the block's compact `nbits` network target.
@@ -102,10 +103,14 @@ pub struct SubscribeInfo {
 }
 
 pub enum StratumEvent {
+    ConfigureOk { version_mask: u32 },
     SubscribeOk(SubscribeInfo),
-    ShareReply { id: u32, accepted: bool },
+    SetExtranonce(SubscribeInfo),
+    ShareReply { id: u32, accepted: bool, stale: bool },
     SetDifficulty(f64),
     Notify(StratumJob),
+    Ping { id: Option<u32> },
+    Reconnect { host: Option<String<64>>, port: Option<u16>, wait_s: u32 },
     Unknown,
 }
 
@@ -131,15 +136,21 @@ fn hex_nibble(b: u8) -> Result<u8, ()> {
     }
 }
 
-pub fn build_header(job: &StratumJob, en1: &[u8], en2: &[u8]) -> [u8; 80] {
-    // 1. Coinbase = coinb1 + extranonce1 + extranonce2 + coinbase2
-    let mut cb: Vec<u8, 800> = Vec::new();
-    let _ = cb.extend_from_slice(&job.coinb1);
-    let _ = cb.extend_from_slice(en1);
-    let _ = cb.extend_from_slice(en2);
-    let _ = cb.extend_from_slice(&job.coinb2);
+pub fn build_header(
+    job: &StratumJob,
+    en1: &[u8],
+    en2: &[u8],
+    version_mask: u32,
+    roll_val: u32,
+) -> ([u8; 80], Option<u32>) {
+    // 1. Streaming double-SHA-256 of coinbase (supports arbitrary coinb1 length)
+    let mut cb_hash = job.coinb1_state;
+    cb_hash.update(en1);
+    cb_hash.update(en2);
+    cb_hash.update(&job.coinb2);
+    let first = cb_hash.finalize();
+    let mut merkle_root = sha256(&first);
 
-    let mut merkle_root = sha256d(&cb);
     let mut pair = [0u8; 64];
     for branch in &job.merkle_branches {
         pair[0..32].copy_from_slice(&merkle_root);
@@ -147,13 +158,17 @@ pub fn build_header(job: &StratumJob, en1: &[u8], en2: &[u8]) -> [u8; 80] {
         merkle_root = sha256d(&pair);
     }
 
-    // 2. Assemble 80-byte Bitcoin block header
+    // 2. Assemble 80-byte Bitcoin block header (with optional BIP-310 version rolling)
     let mut hdr = [0u8; 80];
-    // version (4 bytes, LE)
-    hdr[0] = job.version[3];
-    hdr[1] = job.version[2];
-    hdr[2] = job.version[1];
-    hdr[3] = job.version[0];
+    let orig_ver = u32::from_be_bytes(job.version);
+    let (rolled_ver, version_bits) = if version_mask != 0 {
+        let bits = (roll_val.wrapping_mul(0x2000)) & version_mask;
+        let v = (orig_ver & !version_mask) | bits;
+        (v, Some(v & version_mask))
+    } else {
+        (orig_ver, None)
+    };
+    hdr[0..4].copy_from_slice(&rolled_ver.to_le_bytes());
 
     // prevhash (8x 32-bit words, each word byte-reversed)
     for (i, chunk) in job.prevhash.chunks_exact(4).enumerate() {
@@ -179,7 +194,25 @@ pub fn build_header(job: &StratumJob, en1: &[u8], en2: &[u8]) -> [u8; 80] {
     hdr[74] = job.nbits[1];
     hdr[75] = job.nbits[0];
 
-    hdr
+    (hdr, version_bits)
+}
+
+pub fn format_configure(id: u32, out: &mut String<384>) {
+    out.clear();
+    let _ = write!(
+        out,
+        "{{\"id\":{},\"method\":\"mining.configure\",\"params\":[[\"version-rolling\"],{{\"version-rolling.mask\":\"1fffe000\",\"version-rolling.min-bit-count\":2}}]}}\n",
+        id
+    );
+}
+
+pub fn format_pong(id: Option<u32>, out: &mut String<384>) {
+    out.clear();
+    if let Some(i) = id {
+        let _ = write!(out, "{{\"id\":{},\"result\":\"pong\",\"error\":null}}\n", i);
+    } else {
+        let _ = out.push_str("{\"id\":null,\"result\":\"pong\",\"error\":null}\n");
+    }
 }
 
 pub fn format_subscribe(id: u32, out: &mut String<384>) {
@@ -226,6 +259,7 @@ pub fn format_submit(
     en2_hex: &str,
     ntime_hex: &str,
     nonce: u32,
+    version_bits: Option<u32>,
     out: &mut String<384>,
 ) {
     out.clear();
@@ -233,11 +267,15 @@ pub fn format_submit(
     crate::write_json_str(out, user);
     let _ = out.push(',');
     crate::write_json_str(out, job_id);
-    let _ = write!(out, ",\"{}\",\"{}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce);
+    if let Some(vb) = version_bits {
+        let _ = write!(out, ",\"{}\",\"{}\",\"{:08x}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce, vb);
+    } else {
+        let _ = write!(out, ",\"{}\",\"{}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce);
+    }
 }
 
 /// Parse a single JSON-RPC line from a Stratum V1 server without heap allocation.
-pub fn parse_line(line: &str) -> StratumEvent {
+pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
     let trimmed = line.trim();
     if trimmed.is_empty() || !trimmed.starts_with('{') {
         return StratumEvent::Unknown;
@@ -264,6 +302,42 @@ pub fn parse_line(line: &str) -> StratumEvent {
                     }
                 }
             }
+            "mining.ping" => {
+                return StratumEvent::Ping {
+                    id: find_json_u32(trimmed, "\"id\""),
+                };
+            }
+            "mining.set_extranonce" => {
+                if let Some(params) = find_array_after(trimmed, "\"params\"") {
+                    if let Some(info) = parse_extranonce_pair(params) {
+                        return StratumEvent::SetExtranonce(info);
+                    }
+                }
+            }
+            "client.reconnect" => {
+                let mut host: Option<String<64>> = None;
+                let mut port: Option<u16> = None;
+                let mut wait_s = 0u32;
+                if let Some(params) = find_array_after(trimmed, "\"params\"") {
+                    let mut cur = params.strip_prefix('[').unwrap_or("");
+                    if let Some(h) = next_quoted_str(&mut cur) {
+                        if !h.is_empty() {
+                            let mut hs = String::new();
+                            if hs.push_str(h).is_ok() {
+                                host = Some(hs);
+                            }
+                        }
+                        let mut nums = cur.trim_start_matches([',', ' ']).split([',', ']', ' ']);
+                        if let Some(p_s) = nums.next() {
+                            port = p_s.trim_matches('"').parse::<u16>().ok();
+                        }
+                        if let Some(w_s) = nums.next() {
+                            wait_s = w_s.trim_matches('"').parse::<u32>().unwrap_or(0);
+                        }
+                    }
+                }
+                return StratumEvent::Reconnect { host, port, wait_s };
+            }
             _ => {}
         }
         return StratumEvent::Unknown;
@@ -271,8 +345,17 @@ pub fn parse_line(line: &str) -> StratumEvent {
 
     // Response with "id"
     if let Some(id_val) = find_json_u32(trimmed, "\"id\"") {
-        if id_val == 1 {
-            // Subscribe reply: {"id":1,"result":[[...],"extranonce1",4],"error":null}
+        if conf_id > 0 && id_val == conf_id {
+            let mut mask = 0u32;
+            if find_json_bool(trimmed, "\"version-rolling\"") == Some(true) {
+                if let Some(m_hex) = find_json_str(trimmed, "\"version-rolling.mask\"") {
+                    mask = u32::from_str_radix(m_hex.trim_start_matches("0x"), 16).unwrap_or(0);
+                }
+            }
+            return StratumEvent::ConfigureOk { version_mask: mask };
+        }
+        if id_val == sub_id {
+            // Subscribe reply: {"id":...,"result":[[...],"extranonce1",4],"error":null}
             if let Some(res) = find_array_after(trimmed, "\"result\"") {
                 if let Some(info) = parse_subscribe_result(res) {
                     return StratumEvent::SubscribeOk(info);
@@ -282,13 +365,22 @@ pub fn parse_line(line: &str) -> StratumEvent {
         }
         let accepted = find_json_bool(trimmed, "\"result\"") == Some(true)
             && !has_non_null_error(trimmed);
+        let stale = !accepted && has_stale_error(trimmed);
         return StratumEvent::ShareReply {
             id: id_val,
             accepted,
+            stale,
         };
     }
 
     StratumEvent::Unknown
+}
+
+fn has_stale_error(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.windows(5).any(|w| w.eq_ignore_ascii_case(b"stale"))
+        || b.windows(13).any(|w| w.eq_ignore_ascii_case(b"job not found"))
+        || b.windows(7).any(|w| w.eq_ignore_ascii_case(b"expired"))
 }
 
 fn has_non_null_error(s: &str) -> bool {
@@ -386,6 +478,27 @@ fn next_quoted_str<'a>(s: &mut &'a str) -> Option<&'a str> {
     None
 }
 
+fn parse_extranonce_pair(arr: &str) -> Option<SubscribeInfo> {
+    let mut cur = arr.strip_prefix('[')?.trim_start();
+    let en1_hex = next_quoted_str(&mut cur)?;
+    let mut en1: Vec<u8, 16> = Vec::new();
+    let mut tmp = [0u8; 16];
+    let len = hex_to_bytes(en1_hex, &mut tmp).ok()?;
+    let _ = en1.extend_from_slice(&tmp[..len]);
+
+    let num_str = cur
+        .trim_start_matches([',', ' '])
+        .split([',', ']', ' '])
+        .next()
+        .unwrap_or("4");
+    let en2_size = num_str.parse::<usize>().unwrap_or(4).clamp(1, 8);
+
+    Some(SubscribeInfo {
+        extranonce1: en1,
+        extranonce2_size: en2_size,
+    })
+}
+
 fn parse_subscribe_result(arr: &str) -> Option<SubscribeInfo> {
     // Skip nested subscription array `[[...],`
     let inner = arr.strip_prefix('[')?.trim_start();
@@ -429,13 +542,27 @@ fn parse_notify_params(arr: &str) -> Option<StratumJob> {
         return None;
     }
 
-    let mut tmp = [0u8; 384];
+    // Stream coinb1 hex directly into Sha256State (arbitrary coinbase size)
     let cb1 = next_quoted_str(&mut cur)?;
-    let l1 = hex_to_bytes(cb1, &mut tmp).ok()?;
-    if job.coinb1.extend_from_slice(&tmp[..l1]).is_err() {
+    let cb1_b = cb1.as_bytes();
+    if cb1_b.len() % 2 != 0 {
         return None;
     }
+    let mut chunk = [0u8; 64];
+    let mut ci = 0usize;
+    for pair in cb1_b.chunks_exact(2) {
+        chunk[ci] = (hex_nibble(pair[0]).ok()? << 4) | hex_nibble(pair[1]).ok()?;
+        ci += 1;
+        if ci == chunk.len() {
+            job.coinb1_state.update(&chunk);
+            ci = 0;
+        }
+    }
+    if ci > 0 {
+        job.coinb1_state.update(&chunk[..ci]);
+    }
 
+    let mut tmp = [0u8; 1024];
     let cb2 = next_quoted_str(&mut cur)?;
     let l2 = hex_to_bytes(cb2, &mut tmp).ok()?;
     if job.coinb2.extend_from_slice(&tmp[..l2]).is_err() {

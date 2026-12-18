@@ -128,38 +128,69 @@ fn compress_block_bytes(state: &mut [u32; 8], block: &[u8]) {
     sha256_compress(state, &w);
 }
 
-/// Compute single SHA-256 of an arbitrary byte slice.
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state = IV;
-    let mut buf = [0u8; 64];
-    let mut buf_len = 0usize;
+/// Streaming SHA-256 hasher (`no_std`, zero-alloc) for arbitrary-length coinbases.
+#[derive(Clone, Copy)]
+pub struct Sha256State {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
 
-    for &byte in data {
-        buf[buf_len] = byte;
-        buf_len += 1;
-        if buf_len == 64 {
-            compress_block_bytes(&mut state, &buf);
-            buf_len = 0;
+impl Default for Sha256State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256State {
+    pub const fn new() -> Self {
+        Self {
+            state: IV,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
         }
     }
 
-    buf[buf_len] = 0x80;
-    buf_len += 1;
-    if buf_len > 56 {
-        buf[buf_len..64].fill(0);
-        compress_block_bytes(&mut state, &buf);
-        buf_len = 0;
+    pub fn update(&mut self, data: &[u8]) {
+        for &byte in data {
+            self.buf[self.buf_len] = byte;
+            self.buf_len += 1;
+            if self.buf_len == 64 {
+                compress_block_bytes(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        self.total_len += data.len() as u64;
     }
-    buf[buf_len..56].fill(0);
-    let bit_len = (data.len() as u64) * 8;
-    buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-    compress_block_bytes(&mut state, &buf);
 
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    pub fn finalize(mut self) -> [u8; 32] {
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            compress_block_bytes(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        let bit_len = self.total_len * 8;
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress_block_bytes(&mut self.state, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
     }
-    out
+}
+
+/// Compute single SHA-256 of an arbitrary byte slice.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256State::new();
+    h.update(data);
+    h.finalize()
 }
 
 /// Compute double-SHA-256 of an arbitrary byte slice.

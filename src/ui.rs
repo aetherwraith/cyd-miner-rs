@@ -85,6 +85,10 @@ pub struct UiSnapshot {
     pub night_dimming: bool,
     pub flip_display: bool,
     pub invert_colors: bool,
+    pub shares_stale: u32,
+    pub temp_c: f32,
+    pub thermal_throttle: bool,
+    pub hostname: String<24>,
 }
 
 impl Default for UiSnapshot {
@@ -134,6 +138,10 @@ impl Default for UiSnapshot {
             night_dimming: false,
             flip_display: false,
             invert_colors: false,
+            shares_stale: 0,
+            temp_c: 0.0,
+            thermal_throttle: false,
+            hostname: String::new(),
         }
     }
 }
@@ -183,6 +191,57 @@ fn format_diff_compact(diff: f64, out: &mut String<14>) {
     }
 }
 
+/// Draw centered OTA firmware update progress overlay.
+pub fn draw_ota_progress<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    pct: u8,
+    accent: Rgb565,
+    full_bg: bool,
+) -> Result<(), D::Error> {
+    if full_bg {
+        disp.clear(BG)?;
+        draw_card(disp, 18, 56, 284, 128)?;
+        Text::with_alignment(
+            "OTA FIRMWARE UPDATE",
+            Point::new(160, 86),
+            MonoTextStyle::new(&FONT_9X15_BOLD, accent),
+            Alignment::Center,
+        )
+        .draw(disp)?;
+        RoundedRectangle::with_equal_corners(
+            Rectangle::new(Point::new(40, 126), Size::new(240, 18)),
+            Size::new(4, 4),
+        )
+        .into_styled(
+            embedded_graphics::primitives::PrimitiveStyleBuilder::new()
+                .fill_color(CARD_TOP)
+                .stroke_color(CARD_BORDER)
+                .stroke_width(1)
+                .build(),
+        )
+        .draw(disp)?;
+    }
+    Rectangle::new(Point::new(70, 96), Size::new(180, 22))
+        .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+        .draw(disp)?;
+    let mut lbl: String<24> = String::new();
+    let _ = write!(lbl, "Flashing {}%", pct.min(100));
+    Text::with_alignment(
+        lbl.as_str(),
+        Point::new(160, 112),
+        MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+    let fill_w = ((pct.min(100) as u32) * 236) / 100;
+    if fill_w > 0 {
+        Rectangle::new(Point::new(42, 128), Size::new(fill_w, 14))
+            .into_styled(PrimitiveStyle::with_fill(accent))
+            .draw(disp)?;
+    }
+    Ok(())
+}
+
 /// Draw the full 320x240 frame (used on boot and tab switch).
 pub fn draw_full<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     disp.clear(BG)?;
@@ -204,6 +263,8 @@ fn draw_header_status<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnap
 
     let (status_txt, status_col) = if snap.ap_mode {
         ("SETUP", AMBER)
+    } else if snap.thermal_throttle {
+        ("HOT!", AMBER)
     } else if snap.pool_connected {
         if snap.using_backup {
             ("BKUP", AMBER)
@@ -261,6 +322,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
     } else {
         let hdr_dirty = prev.map_or(true, |p| {
             p.ap_mode != snap.ap_mode
+                || p.thermal_throttle != snap.thermal_throttle
                 || p.pool_connected != snap.pool_connected
                 || p.using_backup != snap.using_backup
                 || p.wifi_connected != snap.wifi_connected
@@ -419,6 +481,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
             let shares_dirty = prev.map_or(true, |p| {
                 p.shares_ok != snap.shares_ok
                     || p.shares_rej != snap.shares_rej
+                    || p.shares_stale != snap.shares_stale
                     || (p.pool_diff - snap.pool_diff).abs() >= 0.5
                     || p.pool_ping_ms != snap.pool_ping_ms
             });
@@ -426,8 +489,12 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 Rectangle::new(Point::new(12, 150), Size::new(86, 40))
                     .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                     .draw(disp)?;
-                let mut sh: String<14> = String::new();
-                let _ = write!(sh, "{}/{}", snap.shares_ok, snap.shares_rej);
+                let mut sh: String<16> = String::new();
+                if snap.shares_stale > 0 {
+                    let _ = write!(sh, "{}/{}/{}", snap.shares_ok, snap.shares_rej, snap.shares_stale);
+                } else {
+                    let _ = write!(sh, "{}/{}", snap.shares_ok, snap.shares_rej);
+                }
                 Text::new(sh.as_str(), Point::new(14, 165), val_style).draw(disp)?;
                 let mut pd: String<18> = String::new();
                 if snap.pool_ping_ms > 0 {
@@ -674,18 +741,21 @@ fn draw_info<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     let mut line: String<48> = String::new();
     let _ = write!(
         line,
-        "Slot: {} | Blocks: {}",
-        snap.ota_slot, snap.blocks_found
+        "Host: {} | Slot: {} | Blk: {}",
+        crate::prefix_chars(&snap.hostname, 10),
+        snap.ota_slot,
+        snap.blocks_found
     );
     Text::new(line.as_str(), Point::new(16, 78), txt).draw(disp)?;
 
     line.clear();
     let _ = write!(
         line,
-        "Disp: {}{} | Night: {}",
+        "Temp: {:.0}C | Disp: {}{} | {}",
+        snap.temp_c,
         if snap.flip_display { "180" } else { "0" },
         if snap.invert_colors { " Inv" } else { "" },
-        if snap.night_dimming { "DIM" } else { "DAY" }
+        if snap.night_dimming { "NIGHT" } else { "DAY" }
     );
     Text::new(line.as_str(), Point::new(16, 100), txt).draw(disp)?;
 
