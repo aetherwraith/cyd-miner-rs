@@ -14,6 +14,7 @@ use cyd_miner_rs::chain::{ChainStats, run_chain_task};
 use cyd_miner_rs::config::{MinerConfig, load_config, save_config};
 use cyd_miner_rs::mdns::run_mdns_responder;
 use cyd_miner_rs::mqtt::{MqttCmd, run_mqtt_client};
+use cyd_miner_rs::ota::validate_ota_on_boot;
 use cyd_miner_rs::sha256_miner::{
     PreparedHeader, hash_to_difficulty, mine_chunk_hw, mine_chunk_sw, sha256d,
 };
@@ -22,7 +23,7 @@ use cyd_miner_rs::stratum::{
     format_subscribe, parse_line,
 };
 use cyd_miner_rs::ui::{ScreenTab, UiSnapshot, draw_full, draw_update};
-use cyd_miner_rs::web::{WebAction, WebTelemetry, apply_config_patch, run_http_server};
+use cyd_miner_rs::web::{WebAction, WebTelemetry, apply_config_patch, run_http_server, run_ota_with_flash};
 use embassy_executor::Spawner;
 use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::TcpSocket;
@@ -34,9 +35,11 @@ use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_io_async::Write as AsyncWrite;
 use esp_backtrace as _;
+use esp_hal::Blocking;
 use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
+use esp_hal::flash::{Config as FlashConfig, Flash, MultiCoreStrategy};
 use esp_hal::gpio::{DriveMode, Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::ledc::channel::{self, ChannelIFace};
 use esp_hal::ledc::timer::{self, TimerIFace};
@@ -49,9 +52,9 @@ use esp_hal::system::{CpuControl, Stack as CoreStack, software_reset};
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, Uart};
+use esp_radio::wifi::ap::AccessPointConfig;
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{AuthenticationMethodConfig, Config as WifiModeConfig, Interface, WifiController};
-use esp_storage::FlashStorage;
 use heapless::{String, Vec};
 use log::{info, warn};
 use mipidsi::Builder;
@@ -130,6 +133,10 @@ static BLOCK_HEIGHT: AtomicU32 = AtomicU32::new(0);
 static FAST_FEE_SAT: AtomicU32 = AtomicU32::new(0);
 static BTC_PRICE: AtomicU32 = AtomicU32::new(0);
 static SCREEN_CMD: AtomicU32 = AtomicU32::new(0); // 1=on, 2=off
+static HAS_DUAL_OTA: AtomicBool = AtomicBool::new(false);
+static OTA_SLOT: Mutex<CriticalSectionRawMutex, &'static str> = Mutex::new("factory");
+static SHARED_FLASH: Mutex<CriticalSectionRawMutex, Option<Flash<'static, Blocking>>> =
+    Mutex::new(None);
 
 #[esp_hal::ram]
 fn park_core1_in_iram() {
@@ -260,7 +267,15 @@ async fn wifi_task(mut controller: WifiController<'static>) {
 
         if ssid.is_empty() || pw.is_empty() {
             WIFI_CONNECTED.store(false, Ordering::Relaxed);
-            Timer::after(Duration::from_secs(2)).await;
+            let ap_cfg = AccessPointConfig::default()
+                .with_ssid("cyd-miner-setup".try_into().unwrap_or_default());
+            if controller.set_config(&WifiModeConfig::AccessPoint(ap_cfg)).is_ok() {
+                info!("WiFi unconfigured: Soft-AP 'cyd-miner-setup' active (use Serial CLI)");
+            }
+            while !WIFI_RECONNECT.load(Ordering::Relaxed) {
+                Timer::after(Duration::from_secs(2)).await;
+            }
+            WIFI_RECONNECT.store(false, Ordering::Relaxed);
             continue;
         }
 
@@ -452,6 +467,22 @@ async fn http_task(stack: Stack<'static>) {
             WebAction::Identify => {
                 IDENTIFY_REQ.store(true, Ordering::Relaxed);
             }
+            WebAction::Reboot => {
+                software_reset();
+            }
+        },
+        async |sock, init_body, cl, boundary| {
+            let mut fguard = SHARED_FLASH.lock().await;
+            let Some(ref mut flash) = *fguard else {
+                return Err("flash busy");
+            };
+            FLASH_PAUSE.store(true, Ordering::Release);
+            while !CORE1_PAUSED.load(Ordering::Acquire) {
+                Timer::after(Duration::from_millis(1)).await;
+            }
+            let res = run_ota_with_flash(sock, flash, init_body, cl, boundary).await;
+            FLASH_PAUSE.store(false, Ordering::Release);
+            res
         },
     )
     .await
@@ -936,8 +967,23 @@ async fn main(spawner: Spawner) -> ! {
 
     info!("cyd-miner-rs booting on ESP32-2432S028R...");
 
-    let mut flash = unsafe { FlashStorage::new(peripherals.FLASH).multicore_ignore() };
+    let mut flash = Flash::new(
+        peripherals.FLASH,
+        FlashConfig::default().with_multi_core_strategy(unsafe { MultiCoreStrategy::ignore() }),
+    )
+    .expect("Flash init");
+    let (dual_ota, ota_slot) = validate_ota_on_boot(&mut flash);
+    HAS_DUAL_OTA.store(dual_ota, Ordering::Relaxed);
+    {
+        let mut sguard = OTA_SLOT.lock().await;
+        *sguard = ota_slot;
+    }
+    info!("OTA partition check: has_dual_ota={} slot={}", dual_ota, ota_slot);
     let mut cfg = load_config(&mut flash);
+    {
+        let mut fguard = SHARED_FLASH.lock().await;
+        *fguard = Some(flash);
+    }
     BEST_DIFF_MILLI.store(cfg.best_diff_milli, Ordering::Relaxed);
     BRIGHTNESS_PCT.store(cfg.brightness.min(100) as u32, Ordering::Relaxed);
     {
@@ -1197,16 +1243,22 @@ async fn main(spawner: Spawner) -> ! {
                 let mut guard = SHARED_CFG.lock().await;
                 *guard = Some(cfg.clone());
             }
-            FLASH_PAUSE.store(true, Ordering::Release);
-            while !CORE1_PAUSED.load(Ordering::Acquire) {
-                Timer::after(Duration::from_millis(1)).await;
-            }
-            let save_res = save_config(&mut flash, &cfg);
-            FLASH_PAUSE.store(false, Ordering::Release);
-            if save_res.is_ok() {
-                info!("Saved config to flash (0x{:06X})", cyd_miner_rs::config::CONFIG_FLASH_OFFSET);
-            } else {
-                warn!("Failed to save config to flash!");
+            let mut fguard = SHARED_FLASH.lock().await;
+            if let Some(ref mut flash) = *fguard {
+                FLASH_PAUSE.store(true, Ordering::Release);
+                while !CORE1_PAUSED.load(Ordering::Acquire) {
+                    Timer::after(Duration::from_millis(1)).await;
+                }
+                let save_res = save_config(flash, &cfg);
+                FLASH_PAUSE.store(false, Ordering::Release);
+                if save_res.is_ok() {
+                    info!(
+                        "Saved config to flash (0x{:06X})",
+                        cyd_miner_rs::config::CONFIG_FLASH_OFFSET
+                    );
+                } else {
+                    warn!("Failed to save config to flash!");
+                }
             }
             snap.worker = cfg.worker.clone();
             snap.pool_host.clear();
@@ -1419,6 +1471,8 @@ async fn main(spawner: Spawner) -> ! {
                     block_height: BLOCK_HEIGHT.load(Ordering::Relaxed),
                     fast_fee_sat: FAST_FEE_SAT.load(Ordering::Relaxed) as u16,
                     btc_price: BTC_PRICE.load(Ordering::Relaxed),
+                    has_dual_ota: HAS_DUAL_OTA.load(Ordering::Relaxed),
+                    ota_slot: OTA_SLOT.try_lock().map(|g| *g).unwrap_or("factory"),
                 });
             }
 

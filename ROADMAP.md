@@ -46,6 +46,6 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 - [x] **Two-Way MQTT & LAN Celebration (`mqtt.rs`, UDP `33339`):** Zero-alloc MQTT 3.1.1 client publishing `<topic>/state` + listening on `<topic>/cmd` (`identify`, `screen_on`, `screen_off`, `reboot`), plus UDP `33339` LAN share celebration pulses.
 
 ### `v0.5.0` — Dual-Partition OTA & Captive Portal
-- [ ] **Dual-OTA Partition Layout:** `ota_0` / `ota_1` / `otadata` via `esp-bootloader-esp-idf` with boot validation & automatic rollback.
-- [ ] **`POST /update` Rolling OTA:** Compatible with `NerdMiner-Modded/tools/flash_provision_fleet.py --ota --rolling` for 1-by-1 fleet upgrades.
-- [ ] **AP Captive Portal Fallback:** Spin up a soft-AP (`cyd-miner-setup`) with DNS redirect + WiFi setup page when no WiFi credentials are saved.
+- [x] **Dual-OTA Partition Layout:** `ota_0` / `ota_1` / `otadata` via `esp-bootloader-esp-idf` with boot validation & automatic rollback.
+- [x] **`POST /update` Rolling OTA:** Compatible with `NerdMiner-Modded/tools/flash_provision_fleet.py --ota --rolling` for 1-by-1 fleet upgrades.
+- [x] **AP Captive Portal Fallback:** Spin up a soft-AP (`cyd-miner-setup`) with DNS redirect + WiFi setup page when no WiFi credentials are saved.

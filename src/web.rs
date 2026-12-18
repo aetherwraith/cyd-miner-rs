@@ -9,11 +9,14 @@
 //! - `POST /api/identify` 10s RGB LED strobe + screen wake
 
 use crate::config::MinerConfig;
+use crate::ota::stream_ota_upload;
 use core::fmt::Write;
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Timer};
 use embedded_io_async::Write as AsyncWrite;
+use esp_hal::Blocking;
+use esp_hal::flash::Flash;
 use heapless::String;
 use serde::Deserialize;
 
@@ -42,6 +45,8 @@ pub struct WebTelemetry {
     pub block_height: u32,
     pub fast_fee_sat: u16,
     pub btc_price: u32,
+    pub has_dual_ota: bool,
+    pub ota_slot: &'static str,
 }
 
 #[derive(Deserialize, Default)]
@@ -68,6 +73,7 @@ pub enum WebAction {
         patch_json: String<512>,
     },
     Identify,
+    Reboot,
 }
 
 const INDEX_HTML: &str = r#"<!doctype html>
@@ -167,11 +173,51 @@ loadCfg();poll();setInterval(poll,2000);
 </body>
 </html>"#;
 
+const UPDATE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>cyd-miner-rs OTA</title>
+<style>
+body{background:#05070c;color:#e2e8f0;font-family:ui-monospace,monospace;padding:24px;max-width:520px;margin:0 auto}
+.card{background:#0c111b;border:1px solid #1b2434;border-radius:10px;padding:18px}
+h2{color:#f74c00;margin-bottom:12px}
+input{margin:12px 0;width:100%;color:#e2e8f0}
+button{background:#f74c00;color:#000;border:none;padding:10px 16px;border-radius:6px;font-weight:700;cursor:pointer}
+#st{margin-top:12px;font-size:13px;color:#38bdf8}
+</style>
+</head>
+<body>
+<div class="card">
+  <h2>CYD-MINER-RS OTA UPDATE</h2>
+  <form id="f">
+    <input type="file" id="bin" accept=".bin" required>
+    <button type="submit">Upload &amp; Flash</button>
+  </form>
+  <div id="st">Select firmware.bin (ESP32)</div>
+  <div style="margin-top:12px"><a href="/" style="color:#64748b">&larr; Back to Dashboard</a></div>
+</div>
+<script>
+document.getElementById('f').onsubmit=async e=>{
+  e.preventDefault();
+  const file=document.getElementById('bin').files[0];if(!file)return;
+  const st=document.getElementById('st');st.textContent='Uploading '+file.size+' bytes...';
+  const fd=new FormData();fd.append('update',file,file.name);
+  try{
+    const r=await fetch('/update',{method:'POST',body:fd});
+    const t=await r.text();
+    st.textContent=r.ok?'Success! Rebooting...':'Failed: '+t;
+  }catch(err){st.textContent='Error: '+err;}
+};
+</script>
+</body>
+</html>"#;
+
 pub fn format_probe_json(t: &WebTelemetry, out: &mut String<768>) {
     out.clear();
     let _ = write!(
         out,
-        "{{\"version\":\"0.3.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":\"{}\",\"ip\":\"{}\",\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"best_diff\":{:.3},\"pool_connected\":{},\"uptime_s\":{},\"hasDualOta\":false}}",
+        "{{\"version\":\"0.5.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":\"{}\",\"ip\":\"{}\",\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"best_diff\":{:.3},\"pool_connected\":{},\"uptime_s\":{},\"hasDualOta\":{}}}",
         t.worker,
         t.ip_str,
         t.total_khs,
@@ -179,7 +225,8 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut String<768>) {
         t.shares_rej,
         t.best_diff,
         t.pool_connected,
-        t.uptime_secs
+        t.uptime_secs,
+        t.has_dual_ota
     );
 }
 
@@ -187,7 +234,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
     out.clear();
     let _ = write!(
         out,
-        "{{\"version\":\"0.4.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":\"{}\",\"ip\":\"{}\",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"pool_ping_ms\":{},\"jobs\":{},\"pool_host\":\"{}\",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{}}}",
+        "{{\"version\":\"0.5.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":\"{}\",\"ip\":\"{}\",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"pool_ping_ms\":{},\"jobs\":{},\"pool_host\":\"{}\",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{}}}",
         t.worker,
         t.ip_str,
         t.uptime_secs,
@@ -322,12 +369,18 @@ async fn write_http_response(
     let _ = sock.flush().await;
 }
 
-pub async fn run_http_server<F, G>(stack: Stack<'static>, get_state: F, mut on_action: G) -> !
+pub async fn run_http_server<F, G, H>(
+    stack: Stack<'static>,
+    get_state: F,
+    mut on_action: G,
+    mut on_ota: H,
+) -> !
 where
     F: Fn() -> (WebTelemetry, MinerConfig),
     G: FnMut(WebAction),
+    H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>) -> Result<usize, &'static str>,
 {
-    let mut rx_buf = [0u8; 1536];
+    let mut rx_buf = [0u8; 4096];
     let mut tx_buf = [0u8; 2048];
     let mut req_buf = [0u8; 1536];
     let mut json_buf: String<768> = String::new();
@@ -359,6 +412,10 @@ where
                 Ok(Ok(n)) => {
                     total += n;
                     if let Some(hdr_end) = find_header_end(&req_buf[..total]) {
+                        let first = core::str::from_utf8(&req_buf[..hdr_end]).unwrap_or("");
+                        if first.starts_with("POST /update") {
+                            break;
+                        }
                         let cl = parse_content_length(&req_buf[..hdr_end]);
                         if total >= hdr_end + cl {
                             break;
@@ -370,7 +427,8 @@ where
         }
 
         if total > 0 {
-            let req_str = core::str::from_utf8(&req_buf[..total]).unwrap_or("");
+            let hdr_end_pos = find_header_end(&req_buf[..total]).unwrap_or(total);
+            let req_str = core::str::from_utf8(&req_buf[..hdr_end_pos]).unwrap_or("");
             let first_line = req_str.lines().next().unwrap_or("");
             let mut parts = first_line.split_whitespace();
             let method = parts.next().unwrap_or("");
@@ -451,6 +509,76 @@ where
                         .await;
                     }
                 }
+                ("GET", "/update") => {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        UPDATE_HTML.as_bytes(),
+                    )
+                    .await;
+                }
+                ("GET", "/api/system/update") => {
+                    let (tel, _) = get_state();
+                    json_buf.clear();
+                    let _ = write!(
+                        json_buf,
+                        "{{\"boardModel\":\"ESP32-2432S028R\",\"hasDualOta\":{},\"version\":\"0.5.0-rs\",\"slot\":\"{}\"}}",
+                        tel.has_dual_ota, tel.ota_slot
+                    );
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        json_buf.as_bytes(),
+                    )
+                    .await;
+                }
+                ("POST", "/update") => {
+                    if let Some(hdr_end) = find_header_end(&req_buf[..total]) {
+                        let cl = parse_content_length(&req_buf[..hdr_end]);
+                        let mut b_buf: String<80> = String::new();
+                        if let Some(b) = parse_boundary(&req_buf[..hdr_end]) {
+                            let _ = b_buf.push_str(b);
+                        }
+                        let b_opt = if b_buf.is_empty() { None } else { Some(b_buf.as_str()) };
+                        match on_ota(&mut sock, &req_buf[hdr_end..total], cl, b_opt).await {
+                            Ok(written) => {
+                                json_buf.clear();
+                                let _ = write!(json_buf, "{{\"ok\":true,\"written\":{}}}", written);
+                                write_http_response(
+                                    &mut sock,
+                                    "200 OK",
+                                    "application/json",
+                                    json_buf.as_bytes(),
+                                )
+                                .await;
+                                sock.close();
+                                Timer::after(Duration::from_millis(300)).await;
+                                on_action(WebAction::Reboot);
+                            }
+                            Err(msg) => {
+                                json_buf.clear();
+                                let _ = write!(json_buf, "{{\"ok\":false,\"error\":\"{}\"}}", msg);
+                                write_http_response(
+                                    &mut sock,
+                                    "500 Internal Server Error",
+                                    "application/json",
+                                    json_buf.as_bytes(),
+                                )
+                                .await;
+                            }
+                        }
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "400 Bad Request",
+                            "application/json",
+                            b"{\"error\":\"missing headers\"}",
+                        )
+                        .await;
+                    }
+                }
                 ("POST", "/api/identify") => {
                     on_action(WebAction::Identify);
                     write_http_response(
@@ -497,4 +625,30 @@ fn parse_content_length(hdr_bytes: &[u8]) -> usize {
         }
     }
     0
+}
+
+fn parse_boundary(hdr_bytes: &[u8]) -> Option<&str> {
+    let s = core::str::from_utf8(hdr_bytes).ok()?;
+    for line in s.lines() {
+        if line.len() > 13 && line[..13].eq_ignore_ascii_case("content-type:") {
+            if let Some(idx) = line.find("boundary=") {
+                let b = line[idx + 9..].trim().trim_matches('"');
+                if !b.is_empty() {
+                    return Some(b);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Helper used by `main.rs` to run `stream_ota_upload` with `Flash`.
+pub async fn run_ota_with_flash(
+    sock: &mut TcpSocket<'_>,
+    flash: &mut Flash<'_, Blocking>,
+    initial_body: &[u8],
+    content_length: usize,
+    boundary: Option<&str>,
+) -> Result<usize, &'static str> {
+    stream_ota_upload(sock, flash, initial_body, content_length, boundary).await
 }
