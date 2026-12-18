@@ -137,10 +137,7 @@ pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
     if flash.read(CONFIG_FLASH_OFFSET, &mut words).is_err() {
         return MinerConfig::default();
     }
-    let mut buf = [0u8; SECTOR_SIZE];
-    for (i, w) in words.iter().enumerate() {
-        buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-    }
+    let buf = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, SECTOR_SIZE) };
     if buf[0..4] != MAGIC {
         return MinerConfig::default();
     }
@@ -165,18 +162,18 @@ pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
 }
 
 pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
-    let mut buf = [0xFFu8; SECTOR_SIZE];
-    buf[0..4].copy_from_slice(&MAGIC);
-    buf[4..6].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
-
-    let len = serde_json_core::to_slice(cfg, &mut buf[8..SECTOR_SIZE - 4]).map_err(|_| ())?;
-    buf[6..8].copy_from_slice(&(len as u16).to_le_bytes());
-    let sum = crc32(&buf[8..8 + len]);
-    buf[8 + len..12 + len].copy_from_slice(&sum.to_le_bytes());
-
     let mut words = [0xFFFF_FFFFu32; SECTOR_SIZE / 4];
-    for (i, chunk) in buf.chunks_exact(4).enumerate() {
-        words[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    {
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, SECTOR_SIZE)
+        };
+        buf[0..4].copy_from_slice(&MAGIC);
+        buf[4..6].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
+
+        let len = serde_json_core::to_slice(cfg, &mut buf[8..SECTOR_SIZE - 4]).map_err(|_| ())?;
+        buf[6..8].copy_from_slice(&(len as u16).to_le_bytes());
+        let sum = crc32(&buf[8..8 + len]);
+        buf[8 + len..12 + len].copy_from_slice(&sum.to_le_bytes());
     }
     unsafe { flash.erase(CONFIG_FLASH_OFFSET, CONFIG_FLASH_OFFSET + 4096) }.map_err(|_| ())?;
     unsafe { flash.write(CONFIG_FLASH_OFFSET, &words) }.map_err(|_| ())

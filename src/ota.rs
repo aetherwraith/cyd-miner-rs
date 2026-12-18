@@ -55,7 +55,7 @@ pub async fn stream_ota_upload(
     }
     info!("OTA upload starting -> slot {:?}", next_slot);
 
-    let mut stream_buf = vec![0u8; 4096];
+    let mut stream_buf = vec![0u8; 1536];
     let mut buf_len = 0usize;
     let mut total_rx = 0usize;
 
@@ -66,7 +66,7 @@ pub async fn stream_ota_upload(
 
     // If multipart, strip the initial multipart headers up to `\r\n\r\n`
     if boundary.is_some() {
-        while find_hdr_end(&stream_buf[..buf_len]).is_none() {
+        while crate::find_http_header_end(&stream_buf[..buf_len]).is_none() {
             if buf_len >= stream_buf.len() || total_rx >= content_length {
                 return Err("malformed multipart header");
             }
@@ -83,7 +83,7 @@ pub async fn stream_ota_upload(
                 }
             }
         }
-        let hdr_end = find_hdr_end(&stream_buf[..buf_len]).unwrap();
+        let hdr_end = crate::find_http_header_end(&stream_buf[..buf_len]).unwrap();
         let rem = buf_len - hdr_end;
         stream_buf.copy_within(hdr_end..buf_len, 0);
         buf_len = rem;
@@ -207,12 +207,6 @@ pub async fn stream_ota_upload(
     let _ = ota.set_current_ota_state(OtaImageState::New);
     info!("OTA upload complete ({} bytes written), rebooting...", flash_off);
     Ok(flash_off as usize)
-}
-
-fn find_hdr_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

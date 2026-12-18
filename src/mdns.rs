@@ -50,6 +50,50 @@ fn build_a_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
     pos
 }
 
+fn append_ptr_and_srv(
+    svc: &[u8],
+    hostname: &[u8],
+    out: &mut [u8],
+    pos: &mut usize,
+) -> bool {
+    if !encode_dns_name(&[svc, b"_tcp", b"local"], out, pos) || *pos + 10 > out.len() {
+        return false;
+    }
+    let rd_pos = *pos + 8;
+    out[*pos..*pos + 8].copy_from_slice(&[0x00, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78]);
+    *pos += 10;
+    let start = *pos;
+    if !encode_dns_name(&[hostname, svc, b"_tcp", b"local"], out, pos) {
+        return false;
+    }
+    let len = (*pos - start) as u16;
+    out[rd_pos..rd_pos + 2].copy_from_slice(&len.to_be_bytes());
+    true
+}
+
+fn append_srv(
+    svc: &[u8],
+    hostname: &[u8],
+    out: &mut [u8],
+    pos: &mut usize,
+) -> bool {
+    if !encode_dns_name(&[hostname, svc, b"_tcp", b"local"], out, pos) || *pos + 16 > out.len() {
+        return false;
+    }
+    let rd_pos = *pos + 8;
+    out[*pos..*pos + 8].copy_from_slice(&[0x00, 0x21, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78]);
+    *pos += 10;
+    let start = *pos;
+    out[*pos..*pos + 6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x50]);
+    *pos += 6;
+    if !encode_dns_name(&[hostname, b"local"], out, pos) {
+        return false;
+    }
+    let len = (*pos - start) as u16;
+    out[rd_pos..rd_pos + 2].copy_from_slice(&len.to_be_bytes());
+    true
+}
+
 fn build_ptr_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
     if out.len() < 64 {
         return 0;
@@ -60,79 +104,22 @@ fn build_ptr_response(hostname: &[u8], ip: [u8; 4], out: &mut [u8]) -> usize {
     ]);
     let mut pos = 12;
 
-    // 1. PTR _nerdminer._tcp.local -> <host>._nerdminer._tcp.local
-    if !encode_dns_name(&[b"_nerdminer", b"_tcp", b"local"], out, &mut pos) || pos + 10 > out.len() {
-        return 0;
-    }
-    let rd_pos = pos + 8;
-    out[pos..pos + 8].copy_from_slice(&[0x00, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78]);
-    pos += 10;
-    let start1 = pos;
-    if !encode_dns_name(&[hostname, b"_nerdminer", b"_tcp", b"local"], out, &mut pos) {
-        return 0;
-    }
-    let len1 = (pos - start1) as u16;
-    out[rd_pos..rd_pos + 2].copy_from_slice(&len1.to_be_bytes());
-
-    // 2. PTR _http._tcp.local -> <host>._http._tcp.local
-    if !encode_dns_name(&[b"_http", b"_tcp", b"local"], out, &mut pos) || pos + 10 > out.len() {
-        return 0;
-    }
-    let rd_pos2 = pos + 8;
-    out[pos..pos + 8].copy_from_slice(&[0x00, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78]);
-    pos += 10;
-    let start2 = pos;
-    if !encode_dns_name(&[hostname, b"_http", b"_tcp", b"local"], out, &mut pos) {
-        return 0;
-    }
-    let len2 = (pos - start2) as u16;
-    out[rd_pos2..rd_pos2 + 2].copy_from_slice(&len2.to_be_bytes());
-
-    // 3. SRV <host>._nerdminer._tcp.local -> port 80, target <host>.local
-    if !encode_dns_name(&[hostname, b"_nerdminer", b"_tcp", b"local"], out, &mut pos)
-        || pos + 16 > out.len()
+    if !append_ptr_and_srv(b"_nerdminer", hostname, out, &mut pos)
+        || !append_ptr_and_srv(b"_http", hostname, out, &mut pos)
+        || !append_srv(b"_nerdminer", hostname, out, &mut pos)
+        || !append_srv(b"_http", hostname, out, &mut pos)
     {
         return 0;
     }
-    let rd_pos3 = pos + 8;
-    out[pos..pos + 8].copy_from_slice(&[0x00, 0x21, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78]);
-    pos += 10;
-    let start3 = pos;
-    out[pos..pos + 6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x50]);
-    pos += 6;
-    if !encode_dns_name(&[hostname, b"local"], out, &mut pos) {
-        return 0;
-    }
-    let len3 = (pos - start3) as u16;
-    out[rd_pos3..rd_pos3 + 2].copy_from_slice(&len3.to_be_bytes());
 
-    // 4. SRV <host>._http._tcp.local -> port 80, target <host>.local
-    if !encode_dns_name(&[hostname, b"_http", b"_tcp", b"local"], out, &mut pos)
-        || pos + 16 > out.len()
-    {
-        return 0;
-    }
-    let rd_pos4 = pos + 8;
-    out[pos..pos + 8].copy_from_slice(&[0x00, 0x21, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78]);
-    pos += 10;
-    let start4 = pos;
-    out[pos..pos + 6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x50]);
-    pos += 6;
-    if !encode_dns_name(&[hostname, b"local"], out, &mut pos) {
-        return 0;
-    }
-    let len4 = (pos - start4) as u16;
-    out[rd_pos4..rd_pos4 + 2].copy_from_slice(&len4.to_be_bytes());
-
-    // 5. A <host>.local -> ip
+    // A <host>.local -> ip
     if !encode_dns_name(&[hostname, b"local"], out, &mut pos) || pos + 14 > out.len() {
         return 0;
     }
     out[pos..pos + 10].copy_from_slice(&[0x00, 0x01, 0x80, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04]);
     pos += 10;
     out[pos..pos + 4].copy_from_slice(&ip);
-    pos += 4;
-    pos
+    pos + 4
 }
 
 /// Check if an incoming DNS query packet mentions `<hostname>.local` or `_nerdminer`/`_http`.

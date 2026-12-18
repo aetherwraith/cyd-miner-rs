@@ -26,7 +26,6 @@ pub const BAR_DIM: Rgb565 = Rgb565::new(3, 18, 16); // #1A4880 muted sparkline b
 pub const EMERALD: Rgb565 = Rgb565::new(0, 57, 14); // #00E676 live/verified green
 pub const GOLD: Rgb565 = Rgb565::new(30, 43, 3); // #F5AF19 best-diff gold
 pub const AMBER: Rgb565 = Rgb565::new(31, 38, 0); // #FF9900 backup/bench amber
-pub const RUST_ORANGE: Rgb565 = CYAN; // alias for legacy callers if any
 pub const TEXT_PRIMARY: Rgb565 = Rgb565::new(30, 61, 31); // #F0F4F8 crisp white
 pub const TEXT_MUTED: Rgb565 = Rgb565::new(17, 38, 21); // #8A99AD slate muted
 
@@ -176,118 +175,175 @@ fn draw_header_status<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnap
     Ok(())
 }
 
-/// Refresh only the dynamic values without redrawing static card frames/borders/footer.
-pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    draw_header_status(disp, snap)?;
+/// Refresh only the dynamic values that changed since `prev` (or all dynamic values if `prev` is `None`).
+pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+    prev: Option<&UiSnapshot>,
+) -> Result<(), D::Error> {
+    let hdr_dirty = prev.map_or(true, |p| {
+        p.pool_connected != snap.pool_connected
+            || p.using_backup != snap.using_backup
+            || p.wifi_connected != snap.wifi_connected
+            || p.clock_hhmm != snap.clock_hhmm
+            || (snap.clock_hhmm.is_none() && p.uptime_secs != snap.uptime_secs)
+    });
+    if hdr_dirty {
+        draw_header_status(disp, snap)?;
+    }
 
     match snap.tab {
         ScreenTab::Dash => {
-            // Hero numbers area (x=14..186, y=56..106)
-            Rectangle::new(Point::new(14, 56), Size::new(172, 52))
-                .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                .draw(disp)?;
-
-            let mut hr_str: String<18> = String::new();
-            if snap.total_khs >= 1000.0 {
-                let _ = write!(hr_str, "{:.2} MH/s", snap.total_khs / 1000.0);
-            } else {
-                let _ = write!(hr_str, "{:.1} KH/s", snap.total_khs);
-            }
-            Text::with_baseline(
-                hr_str.as_str(),
-                Point::new(16, 58),
-                MonoTextStyle::new(&FONT_10X20, snap.accent),
-                Baseline::Top,
-            )
-            .draw(disp)?;
-
-            let mut split_str: String<32> = String::new();
-            let _ = write!(split_str, "HW {:.1} | SW {:.1}", snap.hw_khs, snap.sw_khs);
-            Text::new(
-                split_str.as_str(),
-                Point::new(16, 98),
-                MonoTextStyle::new(&FONT_6X10, BLUE),
-            )
-            .draw(disp)?;
-
-            // Sparkline box (x=188..310, y=46..106)
-            Rectangle::new(Point::new(188, 46), Size::new(122, 60))
-                .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                .draw(disp)?;
-            Rectangle::new(Point::new(190, 105), Size::new(118, 1))
-                .into_styled(PrimitiveStyle::with_fill(CARD_BORDER))
-                .draw(disp)?;
-            let max_val = snap.history_khs.iter().copied().max().unwrap_or(1).max(1);
-            for (idx, &val) in snap.history_khs.iter().enumerate() {
-                let bar_h = ((val as u32 * 52) / max_val as u32).max(2) as u32;
-                let bx = 190 + (idx as i32) * 5;
-                let by = 104 - (bar_h as i32);
-                let col = if idx == 23 { snap.accent } else { snap.accent_dim };
-                Rectangle::new(Point::new(bx, by), Size::new(3, bar_h))
-                    .into_styled(PrimitiveStyle::with_fill(col))
+            let hero_dirty = prev.map_or(true, |p| {
+                (p.total_khs - snap.total_khs).abs() >= 0.05
+                    || (p.hw_khs - snap.hw_khs).abs() >= 0.05
+                    || (p.sw_khs - snap.sw_khs).abs() >= 0.05
+                    || p.accent != snap.accent
+            });
+            if hero_dirty {
+                Rectangle::new(Point::new(14, 56), Size::new(172, 52))
+                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                     .draw(disp)?;
+
+                let mut hr_str: String<18> = String::new();
+                if snap.total_khs >= 1000.0 {
+                    let _ = write!(hr_str, "{:.2} MH/s", snap.total_khs / 1000.0);
+                } else {
+                    let _ = write!(hr_str, "{:.1} KH/s", snap.total_khs);
+                }
+                Text::with_baseline(
+                    hr_str.as_str(),
+                    Point::new(16, 58),
+                    MonoTextStyle::new(&FONT_10X20, snap.accent),
+                    Baseline::Top,
+                )
+                .draw(disp)?;
+
+                let mut split_str: String<32> = String::new();
+                let _ = write!(split_str, "HW {:.1} | SW {:.1}", snap.hw_khs, snap.sw_khs);
+                Text::new(
+                    split_str.as_str(),
+                    Point::new(16, 98),
+                    MonoTextStyle::new(&FONT_6X10, BLUE),
+                )
+                .draw(disp)?;
             }
 
-            // Card 1, 2, 3 dynamic values (Shares, Best Diff, Jobs / IP)
+            let spark_dirty = prev.map_or(true, |p| {
+                p.history_khs != snap.history_khs || p.accent != snap.accent
+            });
+            if spark_dirty {
+                Rectangle::new(Point::new(188, 46), Size::new(122, 60))
+                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+                    .draw(disp)?;
+                Rectangle::new(Point::new(190, 105), Size::new(118, 1))
+                    .into_styled(PrimitiveStyle::with_fill(CARD_BORDER))
+                    .draw(disp)?;
+                let max_val = snap.history_khs.iter().copied().max().unwrap_or(1).max(1);
+                for (idx, &val) in snap.history_khs.iter().enumerate() {
+                    let bar_h = ((val as u32 * 52) / max_val as u32).max(2) as u32;
+                    let bx = 190 + (idx as i32) * 5;
+                    let by = 104 - (bar_h as i32);
+                    let col = if idx == 23 { snap.accent } else { snap.accent_dim };
+                    Rectangle::new(Point::new(bx, by), Size::new(3, bar_h))
+                        .into_styled(PrimitiveStyle::with_fill(col))
+                        .draw(disp)?;
+                }
+            }
+
             let lbl_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
             let val_style = MonoTextStyle::new(&FONT_9X15_BOLD, TEXT_PRIMARY);
 
-            Rectangle::new(Point::new(12, 150), Size::new(86, 40))
-                .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                .draw(disp)?;
-            let mut sh: String<14> = String::new();
-            let _ = write!(sh, "{}/{}", snap.shares_ok, snap.shares_rej);
-            Text::new(sh.as_str(), Point::new(14, 165), val_style).draw(disp)?;
-            let mut pd: String<18> = String::new();
-            if snap.pool_ping_ms > 0 {
-                let _ = write!(pd, "d{:.0} {}ms", snap.pool_diff, snap.pool_ping_ms);
-            } else {
-                let _ = write!(pd, "diff {:.0}", snap.pool_diff);
+            let shares_dirty = prev.map_or(true, |p| {
+                p.shares_ok != snap.shares_ok
+                    || p.shares_rej != snap.shares_rej
+                    || (p.pool_diff - snap.pool_diff).abs() >= 0.5
+                    || p.pool_ping_ms != snap.pool_ping_ms
+            });
+            if shares_dirty {
+                Rectangle::new(Point::new(12, 150), Size::new(86, 40))
+                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+                    .draw(disp)?;
+                let mut sh: String<14> = String::new();
+                let _ = write!(sh, "{}/{}", snap.shares_ok, snap.shares_rej);
+                Text::new(sh.as_str(), Point::new(14, 165), val_style).draw(disp)?;
+                let mut pd: String<18> = String::new();
+                if snap.pool_ping_ms > 0 {
+                    let _ = write!(pd, "d{:.0} {}ms", snap.pool_diff, snap.pool_ping_ms);
+                } else {
+                    let _ = write!(pd, "diff {:.0}", snap.pool_diff);
+                }
+                let pd_len = pd.len().min(14);
+                Text::new(&pd.as_str()[..pd_len], Point::new(14, 185), lbl_style).draw(disp)?;
             }
-            let pd_len = pd.len().min(14);
-            Text::new(&pd.as_str()[..pd_len], Point::new(14, 185), lbl_style).draw(disp)?;
 
-            Rectangle::new(Point::new(117, 150), Size::new(88, 40))
-                .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+            let best_dirty = prev.map_or(true, |p| {
+                (p.session_best - snap.session_best).abs() >= 0.005
+                    || (p.best_diff - snap.best_diff).abs() >= 0.005
+            });
+            if best_dirty {
+                Rectangle::new(Point::new(117, 150), Size::new(88, 40))
+                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+                    .draw(disp)?;
+                let mut bd: String<14> = String::new();
+                let show_best = if snap.session_best > 0.0 {
+                    snap.session_best
+                } else {
+                    snap.best_diff
+                };
+                if show_best >= 1000.0 {
+                    let _ = write!(bd, "{:.2}K", show_best / 1000.0);
+                } else {
+                    let _ = write!(bd, "{:.2}", show_best);
+                }
+                Text::new(
+                    bd.as_str(),
+                    Point::new(119, 165),
+                    MonoTextStyle::new(&FONT_9X15_BOLD, GOLD),
+                )
                 .draw(disp)?;
-            let mut bd: String<14> = String::new();
-            let show_best = if snap.session_best > 0.0 {
-                snap.session_best
-            } else {
-                snap.best_diff
-            };
-            if show_best >= 1000.0 {
-                let _ = write!(bd, "{:.2}K", show_best / 1000.0);
-            } else {
-                let _ = write!(bd, "{:.2}", show_best);
+                let mut ab: String<16> = String::new();
+                if snap.best_diff >= 1000.0 {
+                    let _ = write!(ab, "all {:.1}K", snap.best_diff / 1000.0);
+                } else {
+                    let _ = write!(ab, "all {:.2}", snap.best_diff);
+                }
+                Text::new(ab.as_str(), Point::new(119, 185), lbl_style).draw(disp)?;
             }
-            Text::new(
-                bd.as_str(),
-                Point::new(119, 165),
-                MonoTextStyle::new(&FONT_9X15_BOLD, GOLD),
-            )
-            .draw(disp)?;
-            let mut ab: String<16> = String::new();
-            if snap.best_diff >= 1000.0 {
-                let _ = write!(ab, "all {:.1}K", snap.best_diff / 1000.0);
-            } else {
-                let _ = write!(ab, "all {:.2}", snap.best_diff);
-            }
-            Text::new(ab.as_str(), Point::new(119, 185), lbl_style).draw(disp)?;
 
-            Rectangle::new(Point::new(222, 150), Size::new(86, 40))
-                .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-                .draw(disp)?;
-            let mut jb: String<14> = String::new();
-            let _ = write!(jb, "#{}", snap.jobs_recv);
-            Text::new(jb.as_str(), Point::new(224, 165), val_style).draw(disp)?;
-            let ip_len = snap.ip_str.len().min(14);
-            Text::new(&snap.ip_str.as_str()[..ip_len], Point::new(224, 185), lbl_style).draw(disp)?;
+            let jobs_dirty = prev.map_or(true, |p| {
+                p.jobs_recv != snap.jobs_recv || p.ip_str != snap.ip_str
+            });
+            if jobs_dirty {
+                Rectangle::new(Point::new(222, 150), Size::new(86, 40))
+                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+                    .draw(disp)?;
+                let mut jb: String<14> = String::new();
+                let _ = write!(jb, "#{}", snap.jobs_recv);
+                Text::new(jb.as_str(), Point::new(224, 165), val_style).draw(disp)?;
+                let ip_len = snap.ip_str.len().min(14);
+                Text::new(&snap.ip_str.as_str()[..ip_len], Point::new(224, 185), lbl_style)
+                    .draw(disp)?;
+            }
         }
-        ScreenTab::Bench => draw_bench_values(disp, snap)?,
+        ScreenTab::Bench => {
+            let bench_dirty = prev.map_or(true, |p| {
+                (p.total_khs - snap.total_khs).abs() >= 0.05
+                    || (p.hw_khs - snap.hw_khs).abs() >= 0.05
+                    || (p.sw_khs - snap.sw_khs).abs() >= 0.05
+            });
+            if bench_dirty {
+                draw_bench_values(disp, snap)?;
+            }
+        }
         ScreenTab::Info => {}
     }
     Ok(())
+}
+
+/// Refresh all dynamic values without redrawing static card frames/borders/footer.
+pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+    draw_update_diff(disp, snap, None)
 }
 
 fn draw_header<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
@@ -350,35 +406,6 @@ fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     let lbl_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
     Text::new("HASHRATE", Point::new(16, 48), lbl_style).draw(disp)?;
 
-    let mut hr_str: String<18> = String::new();
-    if snap.total_khs >= 1000.0 {
-        let _ = write!(hr_str, "{:.2} MH/s", snap.total_khs / 1000.0);
-    } else {
-        let _ = write!(hr_str, "{:.1} KH/s", snap.total_khs);
-    }
-    let hero_style = MonoTextStyle::new(&FONT_10X20, snap.accent);
-    Text::with_baseline(hr_str.as_str(), Point::new(16, 58), hero_style, Baseline::Top).draw(disp)?;
-
-    let mut split_str: String<32> = String::new();
-    let _ = write!(split_str, "HW {:.1} | SW {:.1}", snap.hw_khs, snap.sw_khs);
-    let sub_style = MonoTextStyle::new(&FONT_6X10, BLUE);
-    Text::new(split_str.as_str(), Point::new(16, 98), sub_style).draw(disp)?;
-
-    // Mini 24-bar sparkline on right side of hero card (x: 190..308, y: 48..106)
-    Rectangle::new(Point::new(190, 105), Size::new(118, 1))
-        .into_styled(PrimitiveStyle::with_fill(CARD_BORDER))
-        .draw(disp)?;
-    let max_val = snap.history_khs.iter().copied().max().unwrap_or(1).max(1);
-    for (idx, &val) in snap.history_khs.iter().enumerate() {
-        let bar_h = ((val as u32 * 52) / max_val as u32).max(2) as u32;
-        let bx = 190 + (idx as i32) * 5;
-        let by = 104 - (bar_h as i32);
-        let col = if idx == 23 { snap.accent } else { snap.accent_dim };
-        Rectangle::new(Point::new(bx, by), Size::new(3, bar_h))
-            .into_styled(PrimitiveStyle::with_fill(col))
-            .draw(disp)?;
-    }
-
     // 3 Telemetry Cards (y: 126..196) with colored top accent strips
     draw_card(disp, 6, 126, 98, 70)?;
     Rectangle::new(Point::new(14, 127), Size::new(82, 2))
@@ -393,56 +420,11 @@ fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
         .into_styled(PrimitiveStyle::with_fill(BLUE))
         .draw(disp)?;
 
-    let val_style = MonoTextStyle::new(&FONT_9X15_BOLD, TEXT_PRIMARY);
-
-    // Card 1: Shares
     Text::new("SHARES", Point::new(14, 141), lbl_style).draw(disp)?;
-    let mut sh: String<14> = String::new();
-    let _ = write!(sh, "{}/{}", snap.shares_ok, snap.shares_rej);
-    Text::new(sh.as_str(), Point::new(14, 165), val_style).draw(disp)?;
-    let mut pd: String<18> = String::new();
-    if snap.pool_ping_ms > 0 {
-        let _ = write!(pd, "d{:.0} {}ms", snap.pool_diff, snap.pool_ping_ms);
-    } else {
-        let _ = write!(pd, "diff {:.0}", snap.pool_diff);
-    }
-    Text::new(pd.as_str(), Point::new(14, 185), lbl_style).draw(disp)?;
-
-    // Card 2: Best Diff
     Text::new("BEST DIFF", Point::new(119, 141), lbl_style).draw(disp)?;
-    let mut bd: String<14> = String::new();
-    let show_best = if snap.session_best > 0.0 {
-        snap.session_best
-    } else {
-        snap.best_diff
-    };
-    if show_best >= 1000.0 {
-        let _ = write!(bd, "{:.2}K", show_best / 1000.0);
-    } else {
-        let _ = write!(bd, "{:.2}", show_best);
-    }
-    Text::new(
-        bd.as_str(),
-        Point::new(119, 165),
-        MonoTextStyle::new(&FONT_9X15_BOLD, GOLD),
-    )
-    .draw(disp)?;
-    let mut ab: String<16> = String::new();
-    if snap.best_diff >= 1000.0 {
-        let _ = write!(ab, "all {:.1}K", snap.best_diff / 1000.0);
-    } else {
-        let _ = write!(ab, "all {:.2}", snap.best_diff);
-    }
-    Text::new(ab.as_str(), Point::new(119, 185), lbl_style).draw(disp)?;
-
-    // Card 3: Stratum Jobs / IP
     Text::new("JOBS / IP", Point::new(224, 141), lbl_style).draw(disp)?;
-    let mut jb: String<14> = String::new();
-    let _ = write!(jb, "#{}", snap.jobs_recv);
-    Text::new(jb.as_str(), Point::new(224, 165), val_style).draw(disp)?;
-    Text::new(snap.ip_str.as_str(), Point::new(224, 185), lbl_style).draw(disp)?;
 
-    Ok(())
+    draw_update_diff(disp, snap, None)
 }
 
 fn draw_bench<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {

@@ -142,31 +142,14 @@ pub fn format_subscribe(id: u32, out: &mut String<256>) {
     );
 }
 
-fn push_json_escaped(out: &mut String<256>, s: &str) {
-    for c in s.chars() {
-        match c {
-            '"' => {
-                let _ = out.push_str("\\\"");
-            }
-            '\\' => {
-                let _ = out.push_str("\\\\");
-            }
-            c if (c as u32) < 0x20 => {}
-            c => {
-                let _ = out.push(c);
-            }
-        }
-    }
-}
-
 pub fn format_authorize(id: u32, wallet: &str, worker: &str, pw: &str, out: &mut String<256>) {
     out.clear();
     let _ = write!(out, "{{\"id\":{},\"method\":\"mining.authorize\",\"params\":[\"", id);
-    push_json_escaped(out, wallet);
+    crate::write_json_escaped(out, wallet);
     let _ = out.push('.');
-    push_json_escaped(out, worker);
+    crate::write_json_escaped(out, worker);
     let _ = out.push_str("\",\"");
-    push_json_escaped(out, pw);
+    crate::write_json_escaped(out, pw);
     let _ = out.push_str("\"]}\n");
 }
 
@@ -182,11 +165,11 @@ pub fn format_submit(
 ) {
     out.clear();
     let _ = write!(out, "{{\"id\":{},\"method\":\"mining.submit\",\"params\":[\"", id);
-    push_json_escaped(out, wallet);
+    crate::write_json_escaped(out, wallet);
     let _ = out.push('.');
-    push_json_escaped(out, worker);
+    crate::write_json_escaped(out, worker);
     let _ = out.push_str("\",\"");
-    push_json_escaped(out, job_id);
+    crate::write_json_escaped(out, job_id);
     let _ = write!(out, "\",\"{}\",\"{}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce);
 }
 
@@ -377,15 +360,14 @@ fn parse_notify_params(arr: &str) -> Option<StratumJob> {
         return None;
     }
 
+    let mut tmp = [0u8; 256];
     let cb1 = next_quoted_str(&mut cur)?;
-    let mut tmp1 = [0u8; 256];
-    let l1 = hex_to_bytes(cb1, &mut tmp1).ok()?;
-    let _ = job.coinb1.extend_from_slice(&tmp1[..l1]);
+    let l1 = hex_to_bytes(cb1, &mut tmp).ok()?;
+    let _ = job.coinb1.extend_from_slice(&tmp[..l1]);
 
     let cb2 = next_quoted_str(&mut cur)?;
-    let mut tmp2 = [0u8; 256];
-    let l2 = hex_to_bytes(cb2, &mut tmp2).ok()?;
-    let _ = job.coinb2.extend_from_slice(&tmp2[..l2]);
+    let l2 = hex_to_bytes(cb2, &mut tmp).ok()?;
+    let _ = job.coinb2.extend_from_slice(&tmp[..l2]);
 
     // Merkle branch array `[...]`
     let br_start = cur.find('[')?;

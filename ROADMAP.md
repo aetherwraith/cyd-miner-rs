@@ -68,3 +68,8 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 - [ ] **Pool, Hostname & MQTT Settings (`config.rs`, `mqtt.rs`, `mdns.rs`):** Separate `hostname` (decoupled from `worker`), `backupPoolPassword`, and `mqttEnabled` / `mqttUser` / `mqttPass`.
 - [ ] **RGB LED Modes (`config.rs`, `main.rs`):** Full `ledMode` (`off` / `status` / `steady`), `ledColor` (`0xRRGGBB`), `ledBrightness`, and `ledScreenOff` behaviour.
 - [ ] **Thermal Guard, Watchdog & Power-Safe Persistence:** `tempLimit` thermal auto-dim/throttle threshold, `esp_hal` hardware `Wdt` watchdog, ping-pong dual-sector config flash (`0x3F0000`/`0x3F1000`) for power-loss safety, `saveStatsToNVS` periodic persistence, and separate `shares_stale` counter.
+
+### `v0.9.0` — Fleet Observability, Watchdog & Diagnostics
+- [ ] **Stratum Inactivity Watchdog:** Track `last_rx` in `stratum_task` and trigger reconnect/backup failover after 120–180s of silence on half-open TCP drops.
+- [ ] **Share Rejection Reason & Live `[INFO]` Tab:** Parse `"error"` text on rejected shares (`last_share_err` in `/api/status`) and show live `ota_slot`, `pool_ping_ms`, WiFi RSSI, and version on the CYD `[INFO]` tab.
+- [ ] **Prometheus `/metrics` & `/api/logs`:** Lightweight Prometheus scrape endpoint for fleet monitoring plus an in-memory log ring buffer for headless debugging.

@@ -1,8 +1,22 @@
 fn main() {
+    gzip_asset("src/assets/index.html", "index.html.gz");
+    gzip_asset("src/assets/update.html", "update.html.gz");
     linker_be_nice();
     check_xtensa_linker_available();
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
+}
+
+fn gzip_asset(src: &str, out_name: &str) {
+    println!("cargo:rerun-if-changed={src}");
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let dst = std::path::Path::new(&out_dir).join(out_name);
+    let out = std::process::Command::new("gzip")
+        .args(["-9", "-n", "-c", src])
+        .output()
+        .expect("gzip web asset");
+    assert!(out.status.success(), "gzip failed for {src}");
+    std::fs::write(dst, out.stdout).expect("write gzipped asset");
 }
 
 #[cfg(unix)]

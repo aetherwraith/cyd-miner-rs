@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>cyd-miner-rs OTA</title>
+<style>
+:root{--bg:#090c10;--card:rgba(18,24,38,.78);--bd:rgba(255,255,255,.08);--cyan:#00f2fe;--blue:#4facfe;--txt:#f0f4f8;--mut:#8a99ad}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  background:radial-gradient(700px 360px at 20% 0%,rgba(0,242,254,.10),transparent 60%),var(--bg);
+  color:var(--txt);font-family:system-ui,-apple-system,sans-serif;padding:24px;max-width:540px;margin:0 auto;
+}
+.card{background:var(--card);backdrop-filter:blur(14px);border:1px solid var(--bd);border-radius:14px;padding:20px;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+h2{font-size:18px;background:linear-gradient(90deg,var(--cyan),var(--blue));-webkit-background-clip:text;background-clip:text;color:transparent;margin-bottom:6px}
+.sub{font-size:12px;color:var(--mut);margin-bottom:14px}
+input[type=file]{width:100%;padding:12px;border:1px dashed rgba(0,242,254,.30);border-radius:10px;background:rgba(6,9,16,.7);color:var(--txt);margin-bottom:12px}
+button{background:linear-gradient(135deg,var(--cyan),var(--blue));color:#041018;border:none;padding:10px 18px;border-radius:8px;font-weight:700;cursor:pointer}
+.bar{height:6px;border-radius:999px;background:rgba(255,255,255,.07);overflow:hidden;margin-top:14px}
+.fill{height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--blue));transition:width .15s}
+#st{margin-top:10px;font-family:ui-monospace,monospace;font-size:12px;color:var(--cyan)}
+a{display:inline-block;margin-top:14px;color:var(--mut);font-size:12px;text-decoration:none}
+a:hover{color:var(--txt)}
+</style>
+</head>
+<body>
+<div class="card">
+  <h2>CYD-MINER-RS OTA UPDATE</h2>
+  <div class="sub" id="slot">Checking OTA slot...</div>
+  <form id="f">
+    <input type="file" id="bin" accept=".bin" required>
+    <button type="submit">Upload &amp; Flash</button>
+  </form>
+  <div class="bar"><div class="fill" id="pg"></div></div>
+  <div id="st">Select firmware.bin (ESP32)</div>
+  <a href="/">&larr; Back to Dashboard</a>
+</div>
+<script>
+fetch('/api/system/update').then(r=>r.json()).then(d=>{
+  document.getElementById('slot').textContent='Active slot: '+d.slot+' | Version: '+d.version;
+}).catch(()=>{});
+document.getElementById('f').onsubmit=e=>{
+  e.preventDefault();
+  const file=document.getElementById('bin').files[0];if(!file)return;
+  const st=document.getElementById('st'),pg=document.getElementById('pg');
+  st.textContent='Uploading '+file.size+' bytes...';
+  const fd=new FormData();fd.append('update',file,file.name);
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/update',true);
+  xhr.upload.onprogress=ev=>{if(ev.lengthComputable){const p=Math.round((ev.loaded/ev.total)*100);pg.style.width=p+'%';st.textContent='Flashing... '+p+'%';}};
+  xhr.onload=()=>{st.textContent=xhr.status===200?'Success! Rebooting...':'Failed: '+xhr.responseText;if(xhr.status===200)pg.style.width='100%';};
+  xhr.onerror=()=>{st.textContent='Upload error';};
+  xhr.send(fd);
+};
+</script>
+</body>
+</html>
