@@ -54,10 +54,10 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 
 ## 🗺️ Single-Device Parity Roadmap (`ESP32-2432S028R`)
 
-### `v0.6.0` — Live Price, Captive DNS & Web/OTA Polish
-- [ ] **Live BTC Price & Fiat Currency (`chain.rs`):** Fetch BTC spot price over TLS (e.g. Coinbase / Mempool / CoinGecko fallback) with configurable fiat currency (`USD`, `GBP`, `EUR`) rendered in the CYD header and `/api/status`.
-- [ ] **Captive-Portal UDP DNS Redirect (`dns.rs`):** Lightweight UDP port `53` wildcard DNS responder during `cyd-miner-setup` AP mode so phones/laptops auto-open `http://192.168.4.1/`, plus `GET /api/wifi/scan` SSID list on the setup page.
-- [ ] **OTA `100 Continue` & Web Control Endpoints (`web.rs`):** Reply `HTTP/1.1 100 Continue` when `Expect: 100-continue` is present on `POST /update`, and add `POST /api/reboot` + `POST /api/reset` (clear saved config / all-time best).
+### `v0.6.0` — Live Price, Captive DNS & Web/OTA Polish (Done ✅)
+- [x] **Live BTC Price & Fiat Currency (`chain.rs`):** Fetch BTC spot price over TLS (e.g. Coinbase / Mempool / CoinGecko fallback) with configurable fiat currency (`USD`, `GBP`, `EUR`) rendered in the CYD header and `/api/status`.
+- [x] **Captive-Portal UDP DNS Redirect (`dns.rs`):** Lightweight UDP port `53` wildcard DNS responder during `cyd-miner-setup` AP mode so phones/laptops auto-open `http://192.168.4.1/`, plus `GET /api/wifi/scan` SSID list on the setup page.
+- [x] **OTA `100 Continue` & Web Control Endpoints (`web.rs`):** Reply `HTTP/1.1 100 Continue` when `Expect: 100-continue` is present on `POST /update`, and add `POST /api/reboot` + `POST /api/reset` (clear saved config / all-time best).
 
 ### `v0.7.0` — Display Settings, Night Dimming & Live Monitor
 - [ ] **Display & Brightness Settings (`ui.rs`, `config.rs`):** Persist `flipDisplay` (180° rotation + matching `XPT2046` touch calibration), `invertColors` (`Normal` / `Inverted`), and an `autoBrightness` toggle (`GPIO34` LDR vs manual `brightness`).

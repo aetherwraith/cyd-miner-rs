@@ -88,6 +88,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
 <header>
   <div class="brand"><span class="badge">CYD-MINER-RS</span><span id="wk">...</span></div>
   <div class="hdr-r">
+    <span id="btc" class="meta" style="color:var(--gold)">BTC --</span>
     <span id="st" class="pill"><span class="dot"></span><span id="st_t">...</span></span>
     <span id="up" class="meta">0s</span>
     <a class="nav-btn" href="/update">OTA Update</a>
@@ -116,10 +117,12 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_tz">Timezone (mins)</label><input name="tz_offset_mins" id="f_tz" type="number"></div>
     <div><label for="f_to">Screen Timeout (mins)</label><input name="screen_timeout_mins" id="f_to" type="number"></div>
     <div><label for="f_ac">Accent / LED Colour</label><input id="f_ac" type="color" value="#00f2fe"></div>
+    <div><label for="f_cur">Fiat Currency</label><select id="f_cur" style="width:100%;background:rgba(6,9,16,.85);border:1px solid var(--bd);color:var(--txt);padding:9px 11px;border-radius:8px;font-family:var(--mono);font-size:13px"><option value="gbp">GBP (&pound;)</option><option value="usd">USD ($)</option><option value="eur">EUR (&euro;)</option></select></div>
     <div><label for="f_ab">Auto Backlight (LDR)</label><input id="f_ab" type="checkbox" style="width:18px;height:18px;margin-top:8px"></div>
     <div class="row">
       <button type="submit">Save &amp; Apply</button>
       <button type="button" class="sec" onclick="ident()">Identify LED</button>
+      <button type="button" class="sec" onclick="rebootDev()">Reboot</button>
       <span id="msg"></span>
     </div>
   </form>
@@ -140,6 +143,10 @@ async function poll(){
   try{
     const r=await fetch('/api/status');const d=await r.json();
     if(d.accent)document.documentElement.style.setProperty('--cyan',d.accent);
+    if(d.btc_price>0){
+      const sym=d.currency==='usd'?'$':d.currency==='eur'?'\u20ac':'\u00a3';
+      $('btc').textContent='BTC '+sym+d.btc_price.toLocaleString()+(d.block_height?' \u2022 #'+d.block_height:'');
+    }
     $('wk').textContent=d.hostname;
     const pill=$('st');pill.className='pill'+(d.pool_connected?(d.using_backup?' bk':''):' off');
     $('st_t').textContent=d.pool_connected?(d.using_backup?'BACKUP':'POOL'):'OFFLINE';
@@ -160,6 +167,7 @@ async function loadCfg(){
   $('f_bh').value=c.backup_pool_host||'';$('f_bp').value=c.backup_pool_port||3333;
   $('f_tz').value=c.tz_offset_mins||0;$('f_to').value=c.screen_timeout_mins||0;
   if(c.accent){$('f_ac').value=c.accent;document.documentElement.style.setProperty('--cyan',c.accent);}
+  if(c.currency)$('f_cur').value=c.currency.toLowerCase();
   $('f_ab').checked=c.auto_brightness!==false;
 }
 $('cfg').onsubmit=async e=>{
@@ -170,13 +178,14 @@ $('cfg').onsubmit=async e=>{
     wallet:$('f_wl').value,worker:$('f_wk').value,
     backup_pool_host:$('f_bh').value,backup_pool_port:+$('f_bp').value,
     tz_offset_mins:+$('f_tz').value,screen_timeout_mins:+$('f_to').value,
-    accent_rgb:parseInt(acHex,16)||0xf2fe,auto_brightness:$('f_ab').checked
+    accent_rgb:parseInt(acHex,16)||0xf2fe,currency:$('f_cur').value,auto_brightness:$('f_ab').checked
   };
   document.documentElement.style.setProperty('--cyan',$('f_ac').value);
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   $('msg').textContent=r.ok?'Saved!':'Error';setTimeout(()=>$('msg').textContent='',2500);
 };
 async function ident(){await fetch('/api/identify',{method:'POST'});$('msg').textContent='Identifying 10s...';setTimeout(()=>$('msg').textContent='',2500);}
+async function rebootDev(){await fetch('/api/reboot',{method:'POST'});$('msg').textContent='Rebooting...';}
 loadCfg();poll();setInterval(poll,2000);
 </script>
 </body>

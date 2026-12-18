@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::net::Ipv4Addr;
 use cyd_miner_rs::chain::{ChainStats, run_chain_task};
 use cyd_miner_rs::config::{MinerConfig, load_config, save_config};
+use cyd_miner_rs::dns::{run_ap_dhcp_server, run_captive_dns};
 use cyd_miner_rs::mdns::run_mdns_responder;
 use cyd_miner_rs::mqtt::{MqttCmd, run_mqtt_client};
 use cyd_miner_rs::ota::{stream_ota_upload, validate_ota_on_boot};
@@ -56,6 +57,7 @@ use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, Uart};
 use esp_radio::wifi::ap::AccessPointConfig;
+use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{AuthenticationMethodConfig, Config as WifiModeConfig, Interface, WifiController};
 use heapless::{String, Vec};
@@ -138,6 +140,8 @@ static FAST_FEE_SAT: AtomicU32 = AtomicU32::new(0);
 static BTC_PRICE: AtomicU32 = AtomicU32::new(0);
 static SCREEN_CMD: AtomicU32 = AtomicU32::new(0); // 1=on, 2=off
 static HAS_DUAL_OTA: AtomicBool = AtomicBool::new(false);
+static FACTORY_RESET_REQ: AtomicBool = AtomicBool::new(false);
+static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, String<512>> = Mutex::new(String::new());
 static OTA_SLOT: Mutex<CriticalSectionRawMutex, &'static str> = Mutex::new("factory");
 static SHARED_FLASH: Mutex<CriticalSectionRawMutex, Option<Flash<'static, Blocking>>> =
     Mutex::new(None);
@@ -273,6 +277,35 @@ async fn net_runner_task(mut runner: Runner<'static, Interface>) {
     runner.run().await
 }
 
+async fn update_wifi_scan(controller: &mut WifiController<'static>) {
+    if let Ok(aps) = controller.scan_async(&ScanConfig::default()).await {
+        let mut js: String<512> = String::new();
+        let _ = js.push('[');
+        for (i, ap) in aps.iter().take(10).enumerate() {
+            if ap.ssid.is_empty() {
+                continue;
+            }
+            if js.len() > 1 {
+                let _ = js.push(',');
+            }
+            let mut item: String<96> = String::new();
+            let _ = item.push_str("{\"ssid\":\"");
+            cyd_miner_rs::write_json_escaped(&mut item, ap.ssid.as_str());
+            let _ = write!(item, "\",\"rssi\":{}}}", ap.signal_strength);
+            if js.len() + item.len() + 1 < js.capacity() {
+                let _ = js.push_str(&item);
+            } else {
+                break;
+            }
+            let _ = i;
+        }
+        let _ = js.push(']');
+        if let Ok(mut g) = WIFI_SCAN_JSON.try_lock() {
+            *g = js;
+        }
+    }
+}
+
 #[embassy_executor::task]
 async fn wifi_task(mut controller: WifiController<'static>) {
     loop {
@@ -286,14 +319,22 @@ async fn wifi_task(mut controller: WifiController<'static>) {
             WIFI_CONNECTED.store(false, Ordering::Relaxed);
             let ap_cfg = AccessPointConfig::default()
                 .with_ssid("cyd-miner-setup".try_into().unwrap_or_default());
-            if controller.set_config(&WifiModeConfig::AccessPoint(ap_cfg)).is_ok() {
-                info!("WiFi unconfigured: Soft-AP 'cyd-miner-setup' active (use Serial CLI)");
+            if controller
+                .set_config(&WifiModeConfig::AccessPointStation(
+                    StationConfig::default(),
+                    ap_cfg,
+                ))
+                .is_ok()
+            {
+                info!("WiFi unconfigured: Soft-AP 'cyd-miner-setup' active (192.168.4.1)");
+                update_wifi_scan(&mut controller).await;
             }
             while !WIFI_RECONNECT.load(Ordering::Relaxed) {
-                Timer::after(Duration::from_secs(2)).await;
+                Timer::after(Duration::from_secs(1)).await;
             }
             WIFI_RECONNECT.store(false, Ordering::Relaxed);
-            continue;
+            Timer::after(Duration::from_millis(200)).await;
+            software_reset();
         }
 
         WIFI_RECONNECT.store(false, Ordering::Relaxed);
@@ -313,6 +354,11 @@ async fn wifi_task(mut controller: WifiController<'static>) {
             warn!("WiFi set_config err: {:?}", e);
             Timer::after(Duration::from_secs(3)).await;
             continue;
+        }
+
+        let need_scan = WIFI_SCAN_JSON.try_lock().map(|g| g.is_empty()).unwrap_or(false);
+        if need_scan {
+            update_wifi_scan(&mut controller).await;
         }
 
         info!("WiFi connecting to '{}'...", ssid);
@@ -459,6 +505,16 @@ async fn udp_celebration_task(stack: Stack<'static>) {
     }
 }
 
+#[embassy_executor::task]
+async fn captive_dns_task(stack: Stack<'static>) {
+    run_captive_dns(stack, [192, 168, 4, 1]).await
+}
+
+#[embassy_executor::task]
+async fn ap_dhcp_task(stack: Stack<'static>) {
+    run_ap_dhcp_server(stack, [192, 168, 4, 1]).await
+}
+
 #[embassy_executor::task(pool_size = 2)]
 async fn http_task(stack: Stack<'static>) {
     run_http_server(
@@ -476,6 +532,24 @@ async fn http_task(stack: Stack<'static>) {
                 .unwrap_or_default();
             (tel, cfg)
         },
+        || {
+            WIFI_SCAN_JSON
+                .try_lock()
+                .map(|g| {
+                    if g.is_empty() {
+                        let mut s = String::new();
+                        let _ = s.push_str("[]");
+                        s
+                    } else {
+                        g.clone()
+                    }
+                })
+                .unwrap_or_else(|_| {
+                    let mut s = String::new();
+                    let _ = s.push_str("[]");
+                    s
+                })
+        },
         |action| match action {
             WebAction::UpdateConfig { patch_json } => {
                 if let Ok(mut guard) = PENDING_WEB_PATCH.try_lock() {
@@ -487,6 +561,9 @@ async fn http_task(stack: Stack<'static>) {
             }
             WebAction::Reboot => {
                 software_reset();
+            }
+            WebAction::FactoryReset => {
+                FACTORY_RESET_REQ.store(true, Ordering::Relaxed);
             }
         },
         async |sock, init_body, cl, boundary| {
@@ -1138,25 +1215,44 @@ async fn main(spawner: Spawner) -> ! {
         led_b.set_high();
     }
 
-    // Initialize WiFi + embassy-net
+    // Initialize WiFi + embassy-net (AP captive portal if SSID empty, else Station)
+    let ap_mode = cfg.ssid.is_empty();
     let wifi_ctrl = WifiController::new(peripherals.WIFI, Default::default())
         .expect("WiFi controller init");
-    let wifi_iface = Interface::station();
+    let wifi_iface = if ap_mode {
+        Interface::access_point()
+    } else {
+        Interface::station()
+    };
     let rng = Rng::new();
     let seed = (rng.random() as u64) << 32 | (rng.random() as u64);
     let net_res = NET_RESOURCES.init(StackResources::new());
-    let (stack, runner) = embassy_net::new(wifi_iface, NetConfig::dhcpv4(Default::default()), net_res, seed);
+    let net_cfg = if ap_mode {
+        NetConfig::ipv4_static(embassy_net::StaticConfigV4 {
+            address: embassy_net::Ipv4Cidr::new(embassy_net::Ipv4Address::new(192, 168, 4, 1), 24),
+            gateway: Some(embassy_net::Ipv4Address::new(192, 168, 4, 1)),
+            dns_servers: Default::default(),
+        })
+    } else {
+        NetConfig::dhcpv4(Default::default())
+    };
+    let (stack, runner) = embassy_net::new(wifi_iface, net_cfg, net_res, seed);
 
     spawner.spawn(net_runner_task(runner).expect("spawn net"));
     spawner.spawn(wifi_task(wifi_ctrl).expect("spawn wifi"));
-    spawner.spawn(sntp_task(stack).expect("spawn sntp"));
-    spawner.spawn(stratum_task(stack).expect("spawn stratum"));
     spawner.spawn(http_task(stack).expect("spawn http0"));
     spawner.spawn(http_task(stack).expect("spawn http1"));
-    spawner.spawn(mdns_task(stack).expect("spawn mdns"));
-    spawner.spawn(mqtt_task(stack).expect("spawn mqtt"));
-    spawner.spawn(chain_task(stack).expect("spawn chain"));
-    spawner.spawn(udp_celebration_task(stack).expect("spawn udp33339"));
+    if ap_mode {
+        spawner.spawn(captive_dns_task(stack).expect("spawn dns"));
+        spawner.spawn(ap_dhcp_task(stack).expect("spawn dhcp"));
+    } else {
+        spawner.spawn(sntp_task(stack).expect("spawn sntp"));
+        spawner.spawn(stratum_task(stack).expect("spawn stratum"));
+        spawner.spawn(mdns_task(stack).expect("spawn mdns"));
+        spawner.spawn(mqtt_task(stack).expect("spawn mqtt"));
+        spawner.spawn(chain_task(stack).expect("spawn chain"));
+        spawner.spawn(udp_celebration_task(stack).expect("spawn udp33339"));
+    }
 
     let default_hdr = genesis_header();
 
@@ -1304,6 +1400,16 @@ async fn main(spawner: Spawner) -> ! {
                     Err(_) => warn!("Invalid web config JSON"),
                 }
             }
+        }
+
+        // Handle factory reset request from web API
+        if FACTORY_RESET_REQ.swap(false, Ordering::AcqRel) {
+            cfg = MinerConfig::default();
+            let mut fguard = SHARED_FLASH.lock().await;
+            if let Some(ref mut flash) = *fguard {
+                let _ = with_flash_paused(async { save_config(flash, &cfg) }).await;
+            }
+            software_reset();
         }
 
         // Persist config to flash if updated via CLI or Web
@@ -1472,6 +1578,8 @@ async fn main(spawner: Spawner) -> ! {
             snap.session_best = (SESSION_BEST_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.best_diff = (BEST_DIFF_MILLI.load(Ordering::Relaxed) as f64) / 1000.0;
             snap.jobs_recv = JOBS_RECV.load(Ordering::Relaxed);
+            snap.btc_price = BTC_PRICE.load(Ordering::Relaxed);
+            snap.currency = cfg.currency.clone();
 
             let base_unix = NTP_EPOCH_SECS.load(Ordering::Relaxed);
             if base_unix > 0 {
@@ -1540,6 +1648,7 @@ async fn main(spawner: Spawner) -> ! {
                     has_dual_ota: HAS_DUAL_OTA.load(Ordering::Relaxed),
                     ota_slot: OTA_SLOT.try_lock().map(|g| *g).unwrap_or("factory"),
                     accent_rgb: cfg.accent_rgb,
+                    currency: cfg.currency.clone(),
                 });
             }
 

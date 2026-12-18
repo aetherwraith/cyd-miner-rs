@@ -45,6 +45,7 @@ pub struct WebTelemetry {
     pub has_dual_ota: bool,
     pub ota_slot: &'static str,
     pub accent_rgb: u32,
+    pub currency: String<8>,
 }
 
 #[derive(Deserialize, Default)]
@@ -74,6 +75,7 @@ pub enum WebAction {
     },
     Identify,
     Reboot,
+    FactoryReset,
 }
 
 const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
@@ -96,7 +98,7 @@ fn set_str<const N: usize>(dst: &mut String<N>, val: &str) -> bool {
 
 pub fn format_probe_json(t: &WebTelemetry, out: &mut String<768>) {
     out.clear();
-    let _ = out.push_str("{\"version\":\"0.5.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
+    let _ = out.push_str("{\"version\":\"0.6.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
     write_json_str(out, &t.worker);
     let _ = out.push_str(",\"ip\":");
     write_json_str(out, &t.ip_str);
@@ -115,7 +117,7 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut String<768>) {
 
 pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
     out.clear();
-    let _ = out.push_str("{\"version\":\"0.5.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
+    let _ = out.push_str("{\"version\":\"0.6.0-rs\",\"boardModel\":\"ESP32-2432S028R\",\"hostname\":");
     write_json_str(out, &t.worker);
     let _ = out.push_str(",\"ip\":");
     write_json_str(out, &t.ip_str);
@@ -137,7 +139,7 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
     write_json_str(out, &t.pool_host);
     let _ = write!(
         out,
-        ",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{},\"accent\":\"#{:06x}\"}}",
+        ",\"pool_port\":{},\"using_backup\":{},\"wifi_connected\":{},\"pool_connected\":{},\"brightness\":{},\"screen_on\":{},\"block_height\":{},\"fast_fee_sat\":{},\"btc_price\":{},\"currency\":",
         t.pool_port,
         t.using_backup,
         t.wifi_connected,
@@ -146,9 +148,10 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<768>) {
         t.screen_on,
         t.block_height,
         t.fast_fee_sat,
-        t.btc_price,
-        t.accent_rgb & 0x00FF_FFFF
+        t.btc_price
     );
+    write_json_str(out, &t.currency);
+    let _ = write!(out, ",\"accent\":\"#{:06x}\"}}", t.accent_rgb & 0x00FF_FFFF);
 }
 
 pub fn format_config_json(cfg: &MinerConfig, out: &mut String<768>) {
@@ -286,14 +289,16 @@ async fn write_http_response(
     write_http_response_inner(sock, status, content_type, false, body).await;
 }
 
-pub async fn run_http_server<F, G, H>(
+pub async fn run_http_server<F, S, G, H>(
     stack: Stack<'static>,
     get_state: F,
+    get_scan: S,
     mut on_action: G,
     mut on_ota: H,
 ) -> !
 where
     F: Fn() -> (WebTelemetry, MinerConfig),
+    S: Fn() -> String<512>,
     G: FnMut(WebAction),
     H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>) -> Result<usize, &'static str>,
 {
@@ -446,7 +451,7 @@ where
                     json_buf.clear();
                     let _ = write!(
                         json_buf,
-                        "{{\"boardModel\":\"ESP32-2432S028R\",\"hasDualOta\":{},\"version\":\"0.5.0-rs\",\"slot\":\"{}\"}}",
+                        "{{\"boardModel\":\"ESP32-2432S028R\",\"hasDualOta\":{},\"version\":\"0.6.0-rs\",\"slot\":\"{}\"}}",
                         tel.has_dual_ota, tel.ota_slot
                     );
                     write_http_response(
@@ -459,6 +464,15 @@ where
                 }
                 ("POST", "/update") => {
                     if let Some(hdr_end) = crate::find_http_header_end(&req_buf[..total]) {
+                        let hdr_str = core::str::from_utf8(&req_buf[..hdr_end]).unwrap_or("");
+                        if hdr_str.lines().any(|l| {
+                            l.len() > 7
+                                && l[..7].eq_ignore_ascii_case("expect:")
+                                && l[7..].trim().eq_ignore_ascii_case("100-continue")
+                        }) {
+                            let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                            let _ = sock.flush().await;
+                        }
                         let cl = parse_content_length(&req_buf[..hdr_end]);
                         let mut b_buf: String<80> = String::new();
                         if let Some(b) = parse_boundary(&req_buf[..hdr_end]) {
@@ -502,6 +516,16 @@ where
                         .await;
                     }
                 }
+                ("GET", "/api/wifi/scan") => {
+                    let scan = get_scan();
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        scan.as_bytes(),
+                    )
+                    .await;
+                }
                 ("POST", "/api/identify") => {
                     on_action(WebAction::Identify);
                     write_http_response(
@@ -511,6 +535,40 @@ where
                         b"{\"ok\":true,\"identifying\":true}",
                     )
                     .await;
+                }
+                ("POST", "/api/reboot") => {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        b"{\"ok\":true,\"rebooting\":true}",
+                    )
+                    .await;
+                    sock.close();
+                    Timer::after(Duration::from_millis(250)).await;
+                    on_action(WebAction::Reboot);
+                }
+                ("POST", "/api/reset") => {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        b"{\"ok\":true,\"resetting\":true}",
+                    )
+                    .await;
+                    sock.close();
+                    Timer::after(Duration::from_millis(250)).await;
+                    on_action(WebAction::FactoryReset);
+                }
+                ("GET", "/generate_204")
+                | ("GET", "/hotspot-detect.html")
+                | ("GET", "/ncsi.txt")
+                | ("GET", "/connecttest.txt")
+                | ("GET", "/fwlink") => {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://192.168.4.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.flush().await;
                 }
                 ("OPTIONS", _) => {
                     write_http_response(&mut sock, "204 No Content", "text/plain", b"").await;

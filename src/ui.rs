@@ -73,6 +73,8 @@ pub struct UiSnapshot {
     pub tab: ScreenTab,
     pub accent: Rgb565,
     pub accent_dim: Rgb565,
+    pub btc_price: u32,
+    pub currency: String<8>,
 }
 
 impl Default for UiSnapshot {
@@ -83,6 +85,8 @@ impl Default for UiSnapshot {
         let _ = pool_host.push_str("offline (bench mode)");
         let mut ip_str = String::new();
         let _ = ip_str.push_str("--");
+        let mut currency = String::new();
+        let _ = currency.push_str("gbp");
         Self {
             worker,
             pool_host,
@@ -108,6 +112,8 @@ impl Default for UiSnapshot {
             tab: ScreenTab::Dash,
             accent: CYAN,
             accent_dim: BAR_DIM,
+            btc_price: 0,
+            currency,
         }
     }
 }
@@ -199,8 +205,39 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || (p.hw_khs - snap.hw_khs).abs() >= 0.05
                     || (p.sw_khs - snap.sw_khs).abs() >= 0.05
                     || p.accent != snap.accent
+                    || p.btc_price != snap.btc_price
+                    || p.currency != snap.currency
             });
             if hero_dirty {
+                Rectangle::new(Point::new(82, 40), Size::new(104, 14))
+                    .into_styled(PrimitiveStyle::with_fill(CARD_BG))
+                    .draw(disp)?;
+                if snap.btc_price > 0 {
+                    let mut p_str: String<16> = String::new();
+                    let cur = match snap.currency.as_str() {
+                        "usd" | "USD" => "USD $",
+                        "eur" | "EUR" => "EUR ",
+                        _ => "GBP ",
+                    };
+                    if snap.btc_price >= 1000 {
+                        let _ = write!(
+                            p_str,
+                            "{}{:.1}K",
+                            cur,
+                            (snap.btc_price as f32) / 1000.0
+                        );
+                    } else {
+                        let _ = write!(p_str, "{}{}", cur, snap.btc_price);
+                    }
+                    Text::with_alignment(
+                        p_str.as_str(),
+                        Point::new(182, 48),
+                        MonoTextStyle::new(&FONT_6X10, GOLD),
+                        Alignment::Right,
+                    )
+                    .draw(disp)?;
+                }
+
                 Rectangle::new(Point::new(14, 56), Size::new(172, 52))
                     .into_styled(PrimitiveStyle::with_fill(CARD_BG))
                     .draw(disp)?;

@@ -3,6 +3,7 @@
 
 pub mod chain;
 pub mod config;
+pub mod dns;
 pub mod mdns;
 pub mod mqtt;
 pub mod ota;

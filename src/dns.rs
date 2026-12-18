@@ -1,0 +1,203 @@
+//! Captive-portal UDP port 53 wildcard DNS + UDP port 67 minimal DHCPv4 server
+//! for `cyd-miner-setup` soft-AP mode.
+
+use embassy_net::Stack;
+use embassy_net::udp::{PacketMetadata, UdpSocket};
+use embassy_time::{Duration, Timer};
+use log::info;
+
+/// Respond to all DNS queries on UDP/53 with `ap_ip` so phones/laptops open the captive portal.
+pub async fn run_captive_dns(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
+    let mut rx_meta = [PacketMetadata::EMPTY; 4];
+    let mut rx_buf = [0u8; 512];
+    let mut tx_meta = [PacketMetadata::EMPTY; 4];
+    let mut tx_buf = [0u8; 512];
+    let mut pkt = [0u8; 256];
+    let mut resp = [0u8; 288];
+
+    loop {
+        if !stack.is_link_up() {
+            Timer::after(Duration::from_millis(500)).await;
+            continue;
+        }
+        let mut sock = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+        if sock.bind(53).is_err() {
+            Timer::after(Duration::from_secs(2)).await;
+            continue;
+        }
+        info!("Captive DNS active on UDP/53");
+
+        loop {
+            if !stack.is_link_up() {
+                break;
+            }
+            match embassy_time::with_timeout(Duration::from_secs(5), sock.recv_from(&mut pkt)).await
+            {
+                Ok(Ok((n, ep))) if n >= 12 => {
+                    // Find end of first question (QNAME + QTYPE + QCLASS)
+                    let mut q_end = 12usize;
+                    while q_end < n {
+                        let l = pkt[q_end] as usize;
+                        if l == 0 {
+                            q_end += 1;
+                            break;
+                        }
+                        if (l & 0xC0) == 0xC0 {
+                            q_end += 2;
+                            break;
+                        }
+                        q_end = q_end.saturating_add(1 + l);
+                    }
+                    if q_end + 4 > n || q_end + 4 + 16 > resp.len() {
+                        continue;
+                    }
+                    let q_len = (q_end + 4) - 12;
+                    resp[..12].copy_from_slice(&pkt[..12]);
+                    resp[2] = 0x81; // QR=1, RD=1
+                    resp[3] = 0x80; // RA=1, RCODE=0
+                    resp[4..6].copy_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+                    resp[6..8].copy_from_slice(&[0x00, 0x01]); // ANCOUNT=1
+                    resp[8..12].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+                    resp[12..12 + q_len].copy_from_slice(&pkt[12..12 + q_len]);
+                    let ans = 12 + q_len;
+                    resp[ans..ans + 12].copy_from_slice(&[
+                        0xC0, 0x0C, // pointer to QNAME
+                        0x00, 0x01, // TYPE A
+                        0x00, 0x01, // CLASS IN
+                        0x00, 0x00, 0x00, 0x3C, // TTL 60s
+                        0x00, 0x04, // RDLENGTH 4
+                    ]);
+                    resp[ans + 12..ans + 16].copy_from_slice(&ap_ip);
+                    let _ = sock.send_to(&resp[..ans + 16], ep).await;
+                }
+                Ok(Err(_)) => break,
+                _ => {}
+            }
+        }
+        Timer::after(Duration::from_millis(500)).await;
+    }
+}
+
+/// Minimal DHCPv4 server on UDP/67 for soft-AP clients (`192.168.4.2`..`192.168.4.20`).
+pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
+    let mut rx_meta = [PacketMetadata::EMPTY; 2];
+    let mut rx_buf = [0u8; 768];
+    let mut tx_meta = [PacketMetadata::EMPTY; 2];
+    let mut tx_buf = [0u8; 768];
+    let mut pkt = [0u8; 576];
+    let mut resp = [0u8; 320];
+    let mut next_host: u8 = 2;
+
+    loop {
+        if !stack.is_link_up() {
+            Timer::after(Duration::from_millis(500)).await;
+            continue;
+        }
+        let mut sock = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+        if sock.bind(67).is_err() {
+            Timer::after(Duration::from_secs(2)).await;
+            continue;
+        }
+        info!("AP DHCPv4 server active on UDP/67");
+
+        loop {
+            if !stack.is_link_up() {
+                break;
+            }
+            match embassy_time::with_timeout(Duration::from_secs(5), sock.recv_from(&mut pkt)).await
+            {
+                Ok(Ok((n, _))) if n >= 244 && pkt[0] == 1 && pkt[236..240] == [99, 130, 83, 99] => {
+                    // Parse DHCP option 53 (Message Type) and option 50 (Requested IP)
+                    let mut msg_type = 0u8;
+                    let mut req_ip = [0u8; 4];
+                    let mut i = 240usize;
+                    while i < n {
+                        let opt = pkt[i];
+                        if opt == 255 {
+                            break;
+                        }
+                        if opt == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        if i + 1 >= n {
+                            break;
+                        }
+                        let len = pkt[i + 1] as usize;
+                        if i + 2 + len > n {
+                            break;
+                        }
+                        if opt == 53 && len == 1 {
+                            msg_type = pkt[i + 2];
+                        } else if opt == 50 && len == 4 {
+                            req_ip.copy_from_slice(&pkt[i + 2..i + 6]);
+                        }
+                        i += 2 + len;
+                    }
+
+                    let reply_type = match msg_type {
+                        1 => 2u8, // DISCOVER -> OFFER
+                        3 => 5u8, // REQUEST -> ACK
+                        _ => continue,
+                    };
+
+                    let offer_last = if req_ip[0] == ap_ip[0]
+                        && req_ip[1] == ap_ip[1]
+                        && req_ip[2] == ap_ip[2]
+                        && req_ip[3] >= 2
+                        && req_ip[3] <= 250
+                    {
+                        req_ip[3]
+                    } else {
+                        let h = next_host;
+                        next_host = if next_host >= 20 { 2 } else { next_host + 1 };
+                        h
+                    };
+                    let yiaddr = [ap_ip[0], ap_ip[1], ap_ip[2], offer_last];
+
+                    resp.fill(0);
+                    resp[0] = 2; // BOOTREPLY
+                    resp[1] = pkt[1];
+                    resp[2] = pkt[2];
+                    resp[4..8].copy_from_slice(&pkt[4..8]); // XID
+                    resp[10..12].copy_from_slice(&[0x80, 0x00]); // Broadcast flag
+                    resp[16..20].copy_from_slice(&yiaddr); // YIADDR
+                    resp[20..24].copy_from_slice(&ap_ip); // SIADDR
+                    resp[28..44].copy_from_slice(&pkt[28..44]); // CHADDR
+                    resp[236..240].copy_from_slice(&[99, 130, 83, 99]); // Magic cookie
+
+                    let mut p = 240usize;
+                    // Option 53: DHCP Message Type
+                    resp[p..p + 3].copy_from_slice(&[53, 1, reply_type]);
+                    p += 3;
+                    // Option 54: Server Identifier
+                    resp[p..p + 2].copy_from_slice(&[54, 4]);
+                    resp[p + 2..p + 6].copy_from_slice(&ap_ip);
+                    p += 6;
+                    // Option 51: Lease Time (3600s)
+                    resp[p..p + 6].copy_from_slice(&[51, 4, 0, 0, 0x0E, 0x10]);
+                    p += 6;
+                    // Option 1: Subnet Mask
+                    resp[p..p + 6].copy_from_slice(&[1, 4, 255, 255, 255, 0]);
+                    p += 6;
+                    // Option 3: Router
+                    resp[p..p + 2].copy_from_slice(&[3, 4]);
+                    resp[p + 2..p + 6].copy_from_slice(&ap_ip);
+                    p += 6;
+                    // Option 6: DNS Server
+                    resp[p..p + 2].copy_from_slice(&[6, 4]);
+                    resp[p + 2..p + 6].copy_from_slice(&ap_ip);
+                    p += 6;
+                    resp[p] = 255;
+                    p += 1;
+
+                    let bcast = embassy_net::Ipv4Address::new(255, 255, 255, 255);
+                    let _ = sock.send_to(&resp[..p], (bcast, 68)).await;
+                }
+                Ok(Err(_)) => break,
+                _ => {}
+            }
+        }
+        Timer::after(Duration::from_millis(500)).await;
+    }
+}
