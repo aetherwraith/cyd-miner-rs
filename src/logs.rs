@@ -36,30 +36,25 @@ impl ByteRing {
         }
     }
 
-    fn dump_to(&self, out: &mut String<2048>) {
-        out.clear();
-        let mut linear = [0u8; RING_CAP];
-        let mut n = 0usize;
-        let mut skipped_partial = self.len < RING_CAP;
-        for i in 0..self.len {
-            let b = self.buf[(self.head + i) % RING_CAP];
-            if !skipped_partial {
-                if b == b'\n' {
-                    skipped_partial = true;
-                }
-                continue;
-            }
-            linear[n] = b;
-            n += 1;
+    fn copy_raw_to(&self, dst: &mut [u8; RING_CAP]) -> usize {
+        if self.len == 0 {
+            return 0;
         }
-        for chunk in linear[..n].utf8_chunks() {
-            if out.push_str(chunk.valid()).is_err() {
-                break;
-            }
-            if !chunk.invalid().is_empty() && out.push('\u{FFFD}').is_err() {
-                break;
+        let first_len = self.len.min(RING_CAP - self.head);
+        dst[..first_len].copy_from_slice(&self.buf[self.head..self.head + first_len]);
+        let rem = self.len - first_len;
+        if rem > 0 {
+            dst[first_len..first_len + rem].copy_from_slice(&self.buf[..rem]);
+        }
+        let total = first_len + rem;
+        if self.len == RING_CAP {
+            if let Some(nl) = dst[..total].iter().position(|&b| b == b'\n') {
+                let start = nl + 1;
+                dst.copy_within(start..total, 0);
+                return total - start;
             }
         }
+        total
     }
 }
 
@@ -81,7 +76,11 @@ impl Log for RingLogger {
             Level::Trace => 'T',
         };
         let mut line: String<192> = String::new();
-        let _ = write!(line, "[{}] {}\n", lvl, record.args());
+        let _ = write!(line, "[{}] {}", lvl, record.args());
+        if line.len() >= line.capacity() {
+            let _ = line.pop();
+        }
+        let _ = line.push('\n');
         let txt = line.as_str();
         critical_section::with(|cs| {
             LOG_RING.borrow(cs).borrow_mut().push_bytes(txt.as_bytes());
@@ -103,8 +102,16 @@ pub fn init_logger(level: LevelFilter) {
 }
 
 /// Copy complete buffered log lines into `out`.
-pub fn read_logs(out: &mut String<2048>) {
-    critical_section::with(|cs| {
-        LOG_RING.borrow(cs).borrow().dump_to(out);
-    });
+pub fn read_logs<const N: usize>(out: &mut String<N>) {
+    let mut raw = [0u8; RING_CAP];
+    let n = critical_section::with(|cs| LOG_RING.borrow(cs).borrow().copy_raw_to(&mut raw));
+    out.clear();
+    for chunk in raw[..n].utf8_chunks() {
+        if out.push_str(chunk.valid()).is_err() {
+            break;
+        }
+        if !chunk.invalid().is_empty() && out.push('\u{FFFD}').is_err() {
+            break;
+        }
+    }
 }

@@ -12,8 +12,7 @@ pub async fn run_captive_dns(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
     let mut rx_buf = [0u8; 512];
     let mut tx_meta = [PacketMetadata::EMPTY; 4];
     let mut tx_buf = [0u8; 512];
-    let mut pkt = [0u8; 256];
-    let mut resp = [0u8; 288];
+    let mut pkt = [0u8; 288];
 
     loop {
         if !stack.is_link_up() {
@@ -48,36 +47,34 @@ pub async fn run_captive_dns(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                         }
                         q_end = q_end.saturating_add(1 + l);
                     }
-                    if q_end + 4 > n || q_end + 4 + 16 > resp.len() {
+                    if q_end + 4 > n || q_end + 4 + 16 > pkt.len() {
                         continue;
                     }
                     let qtype = u16::from_be_bytes([pkt[q_end], pkt[q_end + 1]]);
                     let q_len = (q_end + 4) - 12;
-                    resp[..12].copy_from_slice(&pkt[..12]);
-                    resp[2] = 0x81; // QR=1, RD=1
-                    resp[3] = 0x80; // RA=1, RCODE=0
-                    resp[4..6].copy_from_slice(&[0x00, 0x01]); // QDCOUNT=1
-                    resp[8..12].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-                    resp[12..12 + q_len].copy_from_slice(&pkt[12..12 + q_len]);
+                    pkt[2] = 0x81; // QR=1, RD=1
+                    pkt[3] = 0x80; // RA=1, RCODE=0
+                    pkt[4..6].copy_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+                    pkt[8..12].fill(0);
                     let ans = 12 + q_len;
                     if qtype == 1 || qtype == 255 {
-                        resp[6..8].copy_from_slice(&[0x00, 0x01]); // ANCOUNT=1
-                        resp[ans..ans + 12].copy_from_slice(&[
+                        pkt[6..8].copy_from_slice(&[0x00, 0x01]); // ANCOUNT=1
+                        pkt[ans..ans + 12].copy_from_slice(&[
                             0xC0, 0x0C, // pointer to QNAME
                             0x00, 0x01, // TYPE A
                             0x00, 0x01, // CLASS IN
                             0x00, 0x00, 0x00, 0x3C, // TTL 60s
                             0x00, 0x04, // RDLENGTH 4
                         ]);
-                        resp[ans + 12..ans + 16].copy_from_slice(&ap_ip);
-                        let _ = sock.send_to(&resp[..ans + 16], ep).await;
+                        pkt[ans + 12..ans + 16].copy_from_slice(&ap_ip);
+                        let _ = sock.send_to(&pkt[..ans + 16], ep).await;
                     } else {
                         // Return clean NODATA for AAAA / HTTPS / SRV / etc.
-                        resp[6..8].copy_from_slice(&[0x00, 0x00]); // ANCOUNT=0
-                        let _ = sock.send_to(&resp[..ans], ep).await;
+                        pkt[6..8].copy_from_slice(&[0x00, 0x00]); // ANCOUNT=0
+                        let _ = sock.send_to(&pkt[..ans], ep).await;
                     }
                 }
-                Ok(Err(_)) => break,
+                Ok(Err(embassy_net::udp::RecvError::Truncated)) => continue,
                 _ => {}
             }
         }
@@ -92,7 +89,6 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
     let mut tx_meta = [PacketMetadata::EMPTY; 2];
     let mut tx_buf = [0u8; 768];
     let mut pkt = [0u8; 576];
-    let mut resp = [0u8; 344];
     let mut next_host: u8 = 2;
 
     loop {
@@ -183,54 +179,60 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                         [ap_ip[0], ap_ip[1], ap_ip[2], offer_last]
                     };
 
-                    resp.fill(0);
-                    resp[0] = 2; // BOOTREPLY
-                    resp[1] = pkt[1];
-                    resp[2] = pkt[2];
-                    resp[4..8].copy_from_slice(&pkt[4..8]); // XID
-                    resp[10..12].copy_from_slice(&[0x80, 0x00]); // Broadcast flag
-                    resp[16..20].copy_from_slice(&yiaddr); // YIADDR
-                    resp[20..24].copy_from_slice(&ap_ip); // SIADDR
-                    resp[28..44].copy_from_slice(&pkt[28..44]); // CHADDR
-                    resp[236..240].copy_from_slice(&[99, 130, 83, 99]); // Magic cookie
+                    let htype = pkt[1];
+                    let hlen = pkt[2];
+                    let xid = [pkt[4], pkt[5], pkt[6], pkt[7]];
+                    let mut chaddr = [0u8; 16];
+                    chaddr.copy_from_slice(&pkt[28..44]);
+
+                    pkt[..344].fill(0);
+                    pkt[0] = 2; // BOOTREPLY
+                    pkt[1] = htype;
+                    pkt[2] = hlen;
+                    pkt[4..8].copy_from_slice(&xid); // XID
+                    pkt[10..12].copy_from_slice(&[0x80, 0x00]); // Broadcast flag
+                    pkt[16..20].copy_from_slice(&yiaddr); // YIADDR
+                    pkt[20..24].copy_from_slice(&ap_ip); // SIADDR
+                    pkt[28..44].copy_from_slice(&chaddr); // CHADDR
+                    pkt[236..240].copy_from_slice(&[99, 130, 83, 99]); // Magic cookie
 
                     let mut p = 240usize;
                     // Option 53: DHCP Message Type
-                    resp[p..p + 3].copy_from_slice(&[53, 1, reply_type]);
+                    pkt[p..p + 3].copy_from_slice(&[53, 1, reply_type]);
                     p += 3;
                     // Option 54: Server Identifier
-                    resp[p..p + 2].copy_from_slice(&[54, 4]);
-                    resp[p + 2..p + 6].copy_from_slice(&ap_ip);
+                    pkt[p..p + 2].copy_from_slice(&[54, 4]);
+                    pkt[p + 2..p + 6].copy_from_slice(&ap_ip);
                     p += 6;
                     if !nak {
                         // Option 51: Lease Time (3600s)
-                        resp[p..p + 6].copy_from_slice(&[51, 4, 0, 0, 0x0E, 0x10]);
+                        pkt[p..p + 6].copy_from_slice(&[51, 4, 0, 0, 0x0E, 0x10]);
                         p += 6;
                         // Option 1: Subnet Mask
-                        resp[p..p + 6].copy_from_slice(&[1, 4, 255, 255, 255, 0]);
+                        pkt[p..p + 6].copy_from_slice(&[1, 4, 255, 255, 255, 0]);
                         p += 6;
                         // Option 3: Router
-                        resp[p..p + 2].copy_from_slice(&[3, 4]);
-                        resp[p + 2..p + 6].copy_from_slice(&ap_ip);
+                        pkt[p..p + 2].copy_from_slice(&[3, 4]);
+                        pkt[p + 2..p + 6].copy_from_slice(&ap_ip);
                         p += 6;
                         // Option 6: DNS Server
-                        resp[p..p + 2].copy_from_slice(&[6, 4]);
-                        resp[p + 2..p + 6].copy_from_slice(&ap_ip);
+                        pkt[p..p + 2].copy_from_slice(&[6, 4]);
+                        pkt[p + 2..p + 6].copy_from_slice(&ap_ip);
                         p += 6;
                         // Option 114: RFC 8910 Captive Portal API URI ("http://192.168.4.1/")
                         const CAP_URI: &[u8] = b"http://192.168.4.1/";
-                        resp[p] = 114;
-                        resp[p + 1] = CAP_URI.len() as u8;
-                        resp[p + 2..p + 2 + CAP_URI.len()].copy_from_slice(CAP_URI);
+                        pkt[p] = 114;
+                        pkt[p + 1] = CAP_URI.len() as u8;
+                        pkt[p + 2..p + 2 + CAP_URI.len()].copy_from_slice(CAP_URI);
                         p += 2 + CAP_URI.len();
                     }
-                    resp[p] = 255;
+                    pkt[p] = 255;
                     p += 1;
 
                     let bcast = embassy_net::Ipv4Address::new(255, 255, 255, 255);
-                    let _ = sock.send_to(&resp[..p], (bcast, 68)).await;
+                    let _ = sock.send_to(&pkt[..p], (bcast, 68)).await;
                 }
-                Ok(Err(_)) => break,
+                Ok(Err(embassy_net::udp::RecvError::Truncated)) => continue,
                 _ => {}
             }
         }

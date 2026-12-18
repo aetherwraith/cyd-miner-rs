@@ -11,7 +11,7 @@ pub struct StratumJob {
     pub job_id: String<64>,
     pub prevhash: [u8; 32],
     pub coinb1_state: Sha256State,
-    pub coinb2: Vec<u8, 1536>,
+    pub coinb2: Vec<u8, 1024>,
     pub merkle_branches: Vec<[u8; 32], MAX_MERKLE_BRANCHES>,
     pub version: [u8; 4],
     pub nbits: [u8; 4],
@@ -582,83 +582,12 @@ fn parse_extranonce_tail(mut cur: &str) -> Option<SubscribeInfo> {
 }
 
 fn parse_notify_params(arr: &str) -> Option<StratumJob> {
-    let mut job = StratumJob::default();
-    let mut cur = arr.strip_prefix('[')?;
-
-    let jid = next_quoted_str(&mut cur)?;
-    if job.job_id.push_str(jid).is_err() {
-        return None;
+    let cur = arr.strip_prefix('[')?;
+    let mut ns = NotifyStream::new();
+    for &b in cur.as_bytes() {
+        ns.feed(b);
     }
-
-    let prev = next_quoted_str(&mut cur)?;
-    if hex_to_bytes(prev, &mut job.prevhash).ok()? != 32 {
-        return None;
-    }
-
-    // Stream coinb1 hex directly into Sha256State (arbitrary coinbase size)
-    let cb1 = next_quoted_str(&mut cur)?;
-    let cb1_b = cb1.as_bytes();
-    if cb1_b.len() % 2 != 0 {
-        return None;
-    }
-    let mut chunk = [0u8; 64];
-    let mut ci = 0usize;
-    for pair in cb1_b.chunks_exact(2) {
-        chunk[ci] = (hex_nibble(pair[0]).ok()? << 4) | hex_nibble(pair[1]).ok()?;
-        ci += 1;
-        if ci == chunk.len() {
-            job.coinb1_state.update(&chunk);
-            ci = 0;
-        }
-    }
-    if ci > 0 {
-        job.coinb1_state.update(&chunk[..ci]);
-    }
-
-    let cb2 = next_quoted_str(&mut cur)?;
-    let cb2_b = cb2.as_bytes();
-    if cb2_b.len() % 2 != 0 || cb2_b.len() / 2 > 1024 {
-        return None;
-    }
-    for pair in cb2_b.chunks_exact(2) {
-        if job
-            .coinb2
-            .push((hex_nibble(pair[0]).ok()? << 4) | hex_nibble(pair[1]).ok()?)
-            .is_err()
-        {
-            return None;
-        }
-    }
-
-    // Merkle branch array `[...]`
-    let br_start = cur.find('[')?;
-    let mut br_slice = find_balanced_array(&cur[br_start..])?;
-    cur = &cur[br_start + br_slice.len()..];
-    while let Some(b_hex) = next_quoted_str(&mut br_slice) {
-        let mut branch = [0u8; 32];
-        if hex_to_bytes(b_hex, &mut branch).ok()? == 32 {
-            let _ = job.merkle_branches.push(branch);
-        }
-    }
-
-    let ver = next_quoted_str(&mut cur)?;
-    if hex_to_bytes(ver, &mut job.version).ok()? != 4 {
-        return None;
-    }
-
-    let nbits = next_quoted_str(&mut cur)?;
-    if hex_to_bytes(nbits, &mut job.nbits).ok()? != 4 {
-        return None;
-    }
-
-    let ntime = next_quoted_str(&mut cur)?;
-    if hex_to_bytes(ntime, &mut job.ntime).ok()? != 4 {
-        return None;
-    }
-    let _ = job.ntime_hex.push_str(ntime);
-
-    job.clean_jobs = cur.contains("true");
-    Some(job)
+    ns.finish()
 }
 
 struct NotifyStream {
@@ -675,7 +604,7 @@ struct NotifyStream {
     clean_buf: [u8; 8],
     clean_len: usize,
     failed: bool,
-    small_raw: String<128>,
+    small_raw: String<256>,
     small_overflow: bool,
 }
 
@@ -909,8 +838,8 @@ impl NotifyStream {
 
 /// Incremental line decoder that streams arbitrary-length `mining.notify` coinbases without large RAM buffers.
 pub struct StratumLineDecoder {
-    line_buf: String<768>,
-    pre_params: String<96>,
+    line_buf: Vec<u8, 768>,
+    pre_params: String<192>,
     notify: Option<NotifyStream>,
     notify_had_method: bool,
     notify_tail_mode: bool,
@@ -926,7 +855,7 @@ impl Default for StratumLineDecoder {
 impl StratumLineDecoder {
     pub const fn new() -> Self {
         Self {
-            line_buf: String::new(),
+            line_buf: Vec::new(),
             pre_params: String::new(),
             notify: None,
             notify_had_method: false,
@@ -946,32 +875,34 @@ impl StratumLineDecoder {
 
     pub fn feed_byte(&mut self, b: u8, conf_id: u32, sub_id: u32) -> Option<StratumEvent> {
         if b == b'\n' {
+            let line_str = core::str::from_utf8(&self.line_buf).unwrap_or("");
             let ev = if let Some(ns) = self.notify.take() {
                 let is_notify = self.notify_had_method
-                    || find_json_str(&self.line_buf, "\"method\"") == Some("mining.notify");
+                    || find_json_str(line_str, "\"method\"") == Some("mining.notify");
                 if is_notify {
                     Some(ns.finish().map_or(StratumEvent::Unknown, StratumEvent::Notify))
                 } else if !ns.small_overflow {
                     let mut full: String<768> = String::new();
                     let _ = full.push_str(&self.pre_params);
                     let _ = full.push_str(&ns.small_raw);
-                    let _ = full.push_str(&self.line_buf);
+                    let _ = full.push_str(line_str);
                     Some(parse_line(&full, conf_id, sub_id))
                 } else {
                     Some(StratumEvent::Unknown)
                 }
-            } else if self.discard {
+            } else if self.discard || core::str::from_utf8(&self.line_buf).is_err() {
                 None
             } else {
-                Some(parse_line(&self.line_buf, conf_id, sub_id))
+                Some(parse_line(line_str, conf_id, sub_id))
             };
             self.clear();
             return ev;
         }
 
         if self.notify_tail_mode {
-            if b.is_ascii() {
-                let _ = self.line_buf.push(b as char);
+            let _ = self.line_buf.push(b);
+            if self.line_buf.windows(15).any(|w| w == b"\"mining.notify\"") {
+                self.notify_had_method = true;
             }
             return None;
         }
@@ -982,30 +913,32 @@ impl StratumLineDecoder {
             }
             return None;
         }
-        if self.discard || !b.is_ascii() {
+        if self.discard {
             return None;
         }
-        if self.line_buf.push(b as char).is_err() {
+        if self.line_buf.push(b).is_err() {
             self.discard = true;
             self.line_buf.clear();
             return None;
         }
         if b == b'[' && self.line_buf.len() < 192 {
-            let method = find_json_str(&self.line_buf, "\"method\"");
-            let before_bracket = self.line_buf[..self.line_buf.len() - 1].trim_end();
-            let after_params = before_bracket.ends_with(':')
-                && before_bracket[..before_bracket.len() - 1]
-                    .trim_end()
-                    .ends_with("\"params\"");
-            if after_params && (method == Some("mining.notify") || method.is_none()) {
-                self.notify_had_method = method == Some("mining.notify");
-                self.pre_params.clear();
-                if !self.notify_had_method {
-                    let _ = self.pre_params.push_str(&self.line_buf);
+            if let Ok(line_str) = core::str::from_utf8(&self.line_buf) {
+                let method = find_json_str(line_str, "\"method\"");
+                let before_bracket = line_str[..line_str.len() - 1].trim_end();
+                let after_params = before_bracket.ends_with(':')
+                    && before_bracket[..before_bracket.len() - 1]
+                        .trim_end()
+                        .ends_with("\"params\"");
+                if after_params && (method == Some("mining.notify") || method.is_none()) {
+                    self.notify_had_method = method == Some("mining.notify");
+                    self.pre_params.clear();
+                    if !self.notify_had_method {
+                        let _ = self.pre_params.push_str(line_str);
+                    }
+                    self.notify = Some(NotifyStream::new());
+                    self.notify_tail_mode = false;
+                    self.line_buf.clear();
                 }
-                self.notify = Some(NotifyStream::new());
-                self.notify_tail_mode = false;
-                self.line_buf.clear();
             }
         }
         None

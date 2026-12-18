@@ -17,6 +17,7 @@ pub struct CliEffects {
     pub config_dirty: bool,
     pub wifi_reconnect: bool,
     pub pool_reconnect: bool,
+    pub clear_price: bool,
     pub brightness_pct: Option<u8>,
     pub touch_cal: bool,
     pub reboot: bool,
@@ -24,13 +25,17 @@ pub struct CliEffects {
 
 pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> CliEffects {
     let mut fx = CliEffects::default();
-    let mut parts = line.trim().split_whitespace();
-    let Some(cmd) = parts.next() else {
+    let Some((cmd, mut rest)) = crate::next_cli_arg(line) else {
         return fx;
+    };
+    let mut next_arg = || -> Option<&str> {
+        let (tok, r) = crate::next_cli_arg(rest)?;
+        rest = r;
+        Some(tok)
     };
     match cmd {
         "help" | "?" => {
-            esp_println::println!("Commands:");
+            esp_println::println!("Commands (quote args containing spaces):");
             esp_println::println!("  status | save | calibrate | reboot");
             esp_println::println!("  set wifi <ssid> <password>");
             esp_println::println!("  set pool <host> <port> <wallet> [worker]");
@@ -61,9 +66,9 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 st.reset_reason
             );
         }
-        "set" => match parts.next() {
+        "set" => match next_arg() {
             Some("wifi") => {
-                if let (Some(ssid), Some(pw)) = (parts.next(), parts.next()) {
+                if let (Some(ssid), Some(pw)) = (next_arg(), next_arg()) {
                     cfg.ssid = crate::hstr(ssid);
                     cfg.wifi_pw = crate::hstr(pw);
                     fx.config_dirty = true;
@@ -75,13 +80,13 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
             }
             Some("pool") => {
                 if let (Some(host), Some(port_s), Some(wallet)) =
-                    (parts.next(), parts.next(), parts.next())
+                    (next_arg(), next_arg(), next_arg())
                 {
-                    if let Ok(port) = port_s.parse::<u16>() {
+                    if let Some(port) = port_s.parse::<u16>().ok().filter(|&p| p > 0) {
                         cfg.pool_host = crate::hstr(host);
                         cfg.pool_port = port;
                         cfg.wallet = crate::hstr(wallet);
-                        if let Some(worker) = parts.next() {
+                        if let Some(worker) = next_arg() {
                             cfg.worker = crate::hstr(worker);
                         }
                         fx.config_dirty = true;
@@ -95,17 +100,17 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("backup") => {
-                if let (Some(host), Some(port_s)) = (parts.next(), parts.next()) {
-                    if let Ok(port) = port_s.parse::<u16>() {
+                if let (Some(host), Some(port_s)) = (next_arg(), next_arg()) {
+                    if let Some(port) = port_s.parse::<u16>().ok().filter(|&p| p > 0) {
                         cfg.backup_pool_host = crate::hstr(host);
                         cfg.backup_pool_port = port;
-                        if let Some(w) = parts.next() {
+                        if let Some(w) = next_arg() {
                             cfg.backup_wallet = crate::hstr(w);
                         }
-                        if let Some(pw) = parts.next() {
+                        if let Some(pw) = next_arg() {
                             cfg.backup_pool_pw = crate::hstr(pw);
                         }
-                        if let Some(sd) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                        if let Some(sd) = next_arg().and_then(|s| s.parse::<u32>().ok()) {
                             cfg.backup_suggest_diff = sd;
                         }
                         fx.config_dirty = true;
@@ -118,7 +123,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("brightness") => {
-                if let Some(clamped) = parts.next().and_then(|s| s.parse::<u8>().ok()).map(|p| p.clamp(1, 100)) {
+                if let Some(clamped) = next_arg().and_then(|s| s.parse::<u8>().ok()).map(|p| p.clamp(1, 100)) {
                     cfg.brightness = clamped;
                     cfg.auto_brightness = false;
                     fx.brightness_pct = Some(clamped);
@@ -129,7 +134,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("tz") => {
-                if let Some(v) = parts.next() {
+                if let Some(v) = next_arg() {
                     if let Ok(hrs) = v.parse::<i16>() {
                         cfg.tz_offset_mins = hrs.clamp(-12, 14) * 60;
                         cfg.timezone = crate::hstr("UTC0");
@@ -150,7 +155,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("timeout") => {
-                if let Some(mins) = parts.next().and_then(|s| s.parse::<u8>().ok()) {
+                if let Some(mins) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
                     cfg.screen_timeout_mins = mins;
                     fx.config_dirty = true;
                     esp_println::println!("OK: Screen timeout {} min(s)", mins);
@@ -159,13 +164,13 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("led") => {
-                if let Some(v) = parts.next() {
+                if let Some(v) = next_arg() {
                     if !cfg.set_led_mode(v) {
                         let on = parse_bool_flag(v).unwrap_or(false);
                         cfg.led_enabled = on;
                         cfg.led_mode = crate::hstr(if on { "status" } else { "off" });
                     }
-                    if let Some(br) = parts.next().and_then(|s| s.parse::<u8>().ok()) {
+                    if let Some(br) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
                         cfg.led_brightness = br.clamp(1, 100);
                     }
                     fx.config_dirty = true;
@@ -175,7 +180,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("hostname") => {
-                if let Some(h) = parts.next() {
+                if let Some(h) = next_arg() {
                     cfg.hostname = MinerConfig::sanitize_hostname(h);
                     fx.config_dirty = true;
                     esp_println::println!("OK: hostname={}", cfg.resolved_hostname());
@@ -184,7 +189,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("templimit") => {
-                if let Some(tl) = parts.next().and_then(|s| s.parse::<u8>().ok()) {
+                if let Some(tl) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
                     cfg.temp_limit = tl.min(95);
                     fx.config_dirty = true;
                     esp_println::println!("OK: temp_limit={}C", cfg.temp_limit);
@@ -193,7 +198,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("tempoffset") => {
-                if let Some(off) = parts.next().and_then(|s| s.parse::<i8>().ok()) {
+                if let Some(off) = next_arg().and_then(|s| s.parse::<i8>().ok()) {
                     cfg.temp_offset = off.clamp(-30, 30);
                     fx.config_dirty = true;
                     esp_println::println!("OK: temp_offset={}C", cfg.temp_offset);
@@ -202,10 +207,10 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("mqtt") => {
-                if let (Some(host), Some(port)) = (parts.next(), parts.next().and_then(|p| p.parse::<u16>().ok())) {
+                if let (Some(host), Some(port)) = (next_arg(), next_arg().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0)) {
                     cfg.mqtt_host = crate::hstr(host);
                     cfg.mqtt_port = port;
-                    if let Some(t) = parts.next() {
+                    if let Some(t) = next_arg() {
                         cfg.mqtt_topic = MinerConfig::sanitize_mqtt_topic(t);
                     }
                     fx.config_dirty = true;
@@ -215,7 +220,10 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("currency") => {
-                if let Some(c) = parts.next() {
+                if let Some(c) = next_arg() {
+                    if !cfg.currency.as_str().eq_ignore_ascii_case(c) {
+                        fx.clear_price = true;
+                    }
                     cfg.currency = crate::hstr(c);
                     fx.config_dirty = true;
                     esp_println::println!("OK: Currency {}", cfg.currency);
@@ -224,8 +232,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("accent") => {
-                if let Some(rgb) = parts
-                    .next()
+                if let Some(rgb) = next_arg()
                     .and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok())
                 {
                     cfg.accent_rgb = rgb & 0x00FF_FFFF;
@@ -236,7 +243,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("auto") => {
-                if let Some(on) = parts.next().and_then(parse_bool_flag) {
+                if let Some(on) = next_arg().and_then(parse_bool_flag) {
                     cfg.auto_brightness = on;
                     fx.config_dirty = true;
                     esp_println::println!("OK: Auto backlight {}", if on { "ON" } else { "OFF" });
@@ -245,7 +252,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("coin") => {
-                if let Some(v) = parts.next() {
+                if let Some(v) = next_arg() {
                     if v.eq_ignore_ascii_case("auto")
                         || v.eq_ignore_ascii_case("btc")
                         || v.eq_ignore_ascii_case("bch")
@@ -254,6 +261,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                         for ch in v.chars().take(4) {
                             let _ = cfg.coin.push(ch.to_ascii_lowercase());
                         }
+                        fx.clear_price = true;
                         fx.config_dirty = true;
                         esp_println::println!("OK: coin={}", cfg.coin);
                     } else {
@@ -264,7 +272,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("flip") => {
-                if let Some(on) = parts.next().and_then(parse_bool_flag) {
+                if let Some(on) = next_arg().and_then(parse_bool_flag) {
                     cfg.flip_display = on;
                     fx.config_dirty = true;
                     esp_println::println!("OK: flip_display={}", on);
@@ -273,7 +281,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("invert") => {
-                if let Some(on) = parts.next().and_then(parse_bool_flag) {
+                if let Some(on) = next_arg().and_then(parse_bool_flag) {
                     cfg.invert_colors = on;
                     fx.config_dirty = true;
                     esp_println::println!("OK: invert_colors={}", on);
@@ -282,12 +290,12 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("night") => {
-                if let Some(on) = parts.next().and_then(parse_bool_flag) {
+                if let Some(on) = next_arg().and_then(parse_bool_flag) {
                     cfg.night_dim = on;
-                    if let Some(br) = parts.next().and_then(|s| s.parse::<u8>().ok()) {
+                    if let Some(br) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
                         cfg.night_brightness = br.min(100);
                     }
-                    if let Some(fm) = parts.next().and_then(|s| s.parse::<u8>().ok()) {
+                    if let Some(fm) = next_arg().and_then(|s| s.parse::<u8>().ok()) {
                         cfg.night_fade_mins = fm.min(120);
                     }
                     fx.config_dirty = true;
@@ -300,14 +308,9 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("city") => {
-                if let Some(c) = parts.next() {
-                    let mut q = heapless::String::<32>::new();
-                    let _ = q.push_str(c);
-                    for extra in parts {
-                        let _ = q.push(' ');
-                        let _ = q.push_str(extra);
-                    }
-                    if cfg.set_city(&q, true) {
+                let q = rest.trim().trim_matches('"');
+                if !q.is_empty() {
+                    if cfg.set_city(q, true) {
                         fx.config_dirty = true;
                         esp_println::println!(
                             "OK: city ({:.4}, {:.4}, {})",
@@ -321,8 +324,8 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("auth") => {
-                if let Some(v) = parts.next() {
-                    if v.eq_ignore_ascii_case("off") || v == "0" {
+                if let Some(v) = next_arg() {
+                    if parse_bool_flag(v) == Some(false) {
                         cfg.auth_enabled = false;
                         cfg.auth_pass.clear();
                         fx.config_dirty = true;

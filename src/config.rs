@@ -120,6 +120,7 @@ pub struct MinerConfig {
     pub wallet: String<96>,
     pub worker: String<24>,
     pub pool_pw: String<32>,
+    #[serde(default, skip_serializing)]
     pub best_diff_milli: u32,
     #[serde(default = "default_brightness")]
     pub brightness: u8,

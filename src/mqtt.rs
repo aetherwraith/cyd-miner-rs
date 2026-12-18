@@ -114,21 +114,25 @@ fn build_subscribe(pkt_id: u16, topic: &str, out: &mut [u8]) -> Option<usize> {
     Some(pos + 1)
 }
 
-fn build_publish(topic: &str, payload: &[u8], retain: bool, out: &mut [u8]) -> Option<usize> {
+async fn stream_publish(
+    sock: &mut TcpSocket<'_>,
+    topic: &str,
+    payload: &[u8],
+    retain: bool,
+) -> bool {
     let tb = topic.as_bytes();
-    let rem_len = 2 + tb.len() + payload.len();
-    if 5 + rem_len > out.len() {
-        return None;
-    }
-    let mut pos = 0;
-    out[pos] = if retain { 0x31 } else { 0x30 };
+    let Some(rem_len) = tb.len().checked_add(2).and_then(|v| v.checked_add(payload.len())) else {
+        return false;
+    };
+    let mut hdr = [0u8; 96];
+    let mut pos = 0usize;
+    hdr[pos] = if retain { 0x31 } else { 0x30 };
     pos += 1;
-    encode_rem_len(rem_len, out, &mut pos);
-    if !push_mqtt_str(topic, out, &mut pos) {
-        return None;
+    encode_rem_len(rem_len, &mut hdr, &mut pos);
+    if !push_mqtt_str(topic, &mut hdr, &mut pos) {
+        return false;
     }
-    out[pos..pos + payload.len()].copy_from_slice(payload);
-    Some(pos + payload.len())
+    sock.write_all(&hdr[..pos]).await.is_ok() && sock.write_all(payload).await.is_ok()
 }
 
 const HA_SENSORS: &[(&str, &str, &str, &str, &str, &str)] = &[
@@ -146,9 +150,8 @@ async fn publish_ha_discovery(
     sock: &mut TcpSocket<'_>,
     node_id: &str,
     base_topic: &str,
-    pkt_buf: &mut [u8],
     topic_buf: &mut String<80>,
-    payload_buf: &mut String<640>,
+    payload_buf: &mut String<512>,
 ) -> bool {
     for &(key, label, tmpl, unit, dev_cls, st_cls) in HA_SENSORS {
         topic_buf.clear();
@@ -182,10 +185,8 @@ async fn publish_ha_discovery(
             ",\"mdl\":\"ESP32-2432S028R\",\"sw\":\"{}-rs\"}}}}",
             env!("CARGO_PKG_VERSION")
         );
-        if let Some(len) = build_publish(topic_buf, payload_buf.as_bytes(), true, pkt_buf) {
-            if sock.write_all(&pkt_buf[..len]).await.is_err() {
-                return false;
-            }
+        if !stream_publish(sock, topic_buf, payload_buf.as_bytes(), true).await {
+            return false;
         }
     }
     true
@@ -204,10 +205,9 @@ where
 {
     let mut rx_buf = [0u8; 1024];
     let mut tx_buf = [0u8; 1024];
-    let mut pkt_buf = [0u8; 768];
     let mut rx_stream = [0u8; 512];
     let mut topic_buf: String<80> = String::new();
-    let mut payload_buf: String<640> = String::new();
+    let mut payload_buf: String<512> = String::new();
 
     loop {
         if !stack.is_link_up() {
@@ -257,12 +257,12 @@ where
             "offline",
             &cfg.mqtt_user,
             &cfg.mqtt_pass,
-            &mut pkt_buf,
+            &mut rx_stream,
         ) else {
             Timer::after(Duration::from_secs(10)).await;
             continue;
         };
-        if sock.write_all(&pkt_buf[..n_conn]).await.is_err() {
+        if sock.write_all(&rx_stream[..n_conn]).await.is_err() {
             Timer::after(Duration::from_secs(5)).await;
             continue;
         }
@@ -281,7 +281,7 @@ where
                 _ => break,
             }
         }
-        if rx_len >= 4 && rx_stream[0] == 0x20 && rx_stream[3] == 0x00 {
+        if rx_len >= 4 && rx_stream[0] == 0x20 && rx_stream[1] == 0x02 && rx_stream[3] == 0x00 {
             connack_ok = true;
             rx_stream.copy_within(4..rx_len, 0);
             rx_len -= 4;
@@ -294,17 +294,14 @@ where
         info!("MQTT connected to {}:{}", cfg.mqtt_host, cfg.mqtt_port);
 
         let mut last_cfg_gen = get_cfg_gen();
-        if let Some(n_on) = build_publish(&topic_buf, b"online", true, &mut pkt_buf) {
-            if sock.write_all(&pkt_buf[..n_on]).await.is_err() {
-                Timer::after(Duration::from_secs(5)).await;
-                continue;
-            }
+        if !stream_publish(&mut sock, &topic_buf, b"online", true).await {
+            Timer::after(Duration::from_secs(5)).await;
+            continue;
         }
         if !publish_ha_discovery(
             &mut sock,
             host_name,
             base_topic,
-            &mut pkt_buf,
             &mut topic_buf,
             &mut payload_buf,
         )
@@ -316,8 +313,8 @@ where
 
         topic_buf.clear();
         let _ = write!(topic_buf, "{}/cmd", base_topic);
-        if let Some(n_sub) = build_subscribe(1, &topic_buf, &mut pkt_buf) {
-            if sock.write_all(&pkt_buf[..n_sub]).await.is_err() {
+        if let Some(n_sub) = build_subscribe(1, &topic_buf, &mut rx_stream) {
+            if sock.write_all(&rx_stream[..n_sub]).await.is_err() {
                 Timer::after(Duration::from_secs(5)).await;
                 continue;
             }
@@ -344,6 +341,8 @@ where
                     || cur_cfg.mqtt_pass != cfg.mqtt_pass
                     || cur_cfg.resolved_hostname() != host_name
                 {
+                    let _ = sock.write_all(&[0xE0, 0x00]).await;
+                    let _ = sock.flush().await;
                     break;
                 }
             }
@@ -368,10 +367,8 @@ where
                     tel.jobs_recv,
                     tel.pool_connected
                 );
-                if let Some(len) = build_publish(&topic_buf, payload_buf.as_bytes(), false, &mut pkt_buf) {
-                    if sock.write_all(&pkt_buf[..len]).await.is_err() {
-                        break;
-                    }
+                if !stream_publish(&mut sock, &topic_buf, payload_buf.as_bytes(), false).await {
+                    break;
                 }
             }
 

@@ -105,7 +105,7 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Minimal `no_std` Base64 decoder (ignores ASCII whitespace, validates padding).
+/// Minimal `no_std` Base64 decoder (ignores ASCII whitespace, rejects misaligned lengths).
 pub fn decode_base64(input: &str, out: &mut [u8]) -> Option<usize> {
     let mut acc = 0u32;
     let mut bits = 0u8;
@@ -134,7 +134,38 @@ pub fn decode_base64(input: &str, out: &mut [u8]) -> Option<usize> {
             out_len += 1;
         }
     }
+    // 1 leftover base64 char (6 bits) cannot encode a whole byte
+    if bits == 6 {
+        return None;
+    }
     Some(out_len)
+}
+
+/// Step arbitrary (even non-contiguous) BIP-310 version-rolling bits inside `mask`.
+#[inline(always)]
+pub const fn step_version_mask(cur_bits: u32, mask: u32) -> u32 {
+    if mask == 0 {
+        return 0;
+    }
+    ((cur_bits | !mask).wrapping_add(1)) & mask
+}
+
+/// Parse next CLI token (`"quoted string"` or whitespace-delimited token), returning `(token, rest)`.
+pub fn next_cli_arg(input: &str) -> Option<(&str, &str)> {
+    let s = input.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(after_q) = s.strip_prefix('"') {
+        if let Some(end_q) = after_q.find('"') {
+            return Some((&after_q[..end_q], &after_q[end_q + 1..]));
+        }
+        return Some((after_q, ""));
+    }
+    match s.find(char::is_whitespace) {
+        Some(idx) => Some((&s[..idx], &s[idx..])),
+        None => Some((s, "")),
+    }
 }
 
 /// Verify optional local HTTP auth via `Authorization: Bearer <pw>`, `X-Api-Key: <pw>`,
@@ -158,7 +189,7 @@ pub fn check_http_auth(hdr_bytes: &[u8], expected_pass: &str) -> bool {
     }
     if let Some(rest) = auth.get(..6).filter(|p| p.eq_ignore_ascii_case("basic ")) {
         let _ = rest;
-        let mut raw = [0u8; 96];
+        let mut raw = [0u8; 160];
         if let Some(n) = decode_base64(auth[6..].trim(), &mut raw) {
             if let Ok(decoded) = core::str::from_utf8(&raw[..n]) {
                 let pw = decoded.split_once(':').map(|(_, p)| p).unwrap_or(decoded);
@@ -222,5 +253,21 @@ mod tests {
         assert_eq!(parse_bool_flag("maybe"), None);
         assert!(is_valid_ipv4("192.168.4.67"));
         assert!(!is_valid_ipv4("999.1.1.1"));
+    }
+
+    #[test]
+    fn test_step_version_mask_and_cli_arg() {
+        // Non-contiguous mask 0x1000_2000 has 4 distinct values: 0 -> 0x2000 -> 0x10000000 -> 0x10002000 -> 0
+        let m = 0x1000_2000u32;
+        let a = step_version_mask(0, m);
+        let b = step_version_mask(a, m);
+        let c = step_version_mask(b, m);
+        let d = step_version_mask(c, m);
+        assert_eq!([a, b, c, d], [0x2000, 0x1000_0000, 0x1000_2000, 0]);
+
+        let (t1, r1) = next_cli_arg(" \"My WiFi\" \"pass 123\"").unwrap();
+        let (t2, _) = next_cli_arg(r1).unwrap();
+        assert_eq!(t1, "My WiFi");
+        assert_eq!(t2, "pass 123");
     }
 }

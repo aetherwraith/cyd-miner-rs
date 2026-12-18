@@ -12,9 +12,9 @@ pub struct TouchXpt2046<'d> {
 
 #[inline(always)]
 fn pace_half_clock() {
-    // ~240 MHz CPU: ~28 spin loops keeps DCLK safely <= 2 MHz per XPT2046 datasheet.
-    for _ in 0..28 {
-        core::hint::spin_loop();
+    // ~240 MHz CPU: ~60 NOP cycles keeps DCLK <= 2 MHz per XPT2046 datasheet under -Os.
+    for _ in 0..60 {
+        unsafe { core::arch::asm!("nop", options(nomem, nostack, preserves_flags)) };
     }
 }
 
@@ -55,7 +55,7 @@ impl<'d> TouchXpt2046<'d> {
         pace_half_clock();
         let hi = self.transfer_byte(0x00) as u16;
         let lo = self.transfer_byte(0x00) as u16;
-        ((hi << 8) | lo) >> 3
+        (((hi & 0x7F) << 8) | lo) >> 3
     }
 
     fn sample_once(&mut self) -> Option<(u16, u16)> {
@@ -66,7 +66,7 @@ impl<'d> TouchXpt2046<'d> {
         let _ = self.read_channel(0x80);
         self.cs.set_high();
 
-        if z1 < 100 || x_raw == 0 || y_raw >= 4095 {
+        if z1 < 100 || x_raw == 0 || x_raw >= 4095 || y_raw == 0 || y_raw >= 4095 {
             return None;
         }
         Some((x_raw, y_raw))

@@ -353,7 +353,7 @@ fn signed_minute_diff(a: f64, b: f64) -> f64 {
     d
 }
 
-/// NOAA solar position night fraction in `0.0..=1.0` (`0.0` = full day, `1.0` = full night).
+#[cfg(test)]
 pub fn sun_night_fraction(utc_secs: u32, lat_deg: f64, lon_deg: f64, fade_mins: u8) -> f32 {
     SolarCache::new().night_fraction(utc_secs, lat_deg, lon_deg, fade_mins)
 }

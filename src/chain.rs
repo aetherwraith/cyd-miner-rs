@@ -61,10 +61,13 @@ fn chunked_body_complete(body: &[u8]) -> bool {
         if sz == 0 {
             return body[r..].windows(2).any(|w| w == b"\r\n");
         }
-        if r + sz + 2 > body.len() {
+        let Some(next) = r.checked_add(sz).and_then(|v| v.checked_add(2)) else {
+            return false;
+        };
+        if next > body.len() {
             return false;
         }
-        r += sz + 2;
+        r = next;
     }
     false
 }
@@ -146,7 +149,7 @@ async fn read_http_response(
     };
 
     if chunked {
-        let mut raw_chunked = [0u8; 768];
+        let mut raw_chunked = [0u8; 1280];
         let mut raw_len = 0usize;
         take_buffered(&rx, &mut rx_pos, rx_len, &mut raw_chunked, &mut raw_len);
         while raw_len < raw_chunked.len() && !chunked_body_complete(&raw_chunked[..raw_len]) {
@@ -169,7 +172,19 @@ async fn read_http_response(
             }
         }
         if let Some(expected) = cl {
-            (written >= expected.min(body_out.len())).then_some(written)
+            if written < expected.min(body_out.len()) {
+                return None;
+            }
+            // Drain short unread tail if Content-Length exceeded body_out so keep-alive stays aligned.
+            let mut rem = expected.saturating_sub(written);
+            while rem > 0 {
+                let take = rem.min(rx.len());
+                match embassy_time::with_timeout(Duration::from_secs(2), tls.read(&mut rx[..take])).await {
+                    Ok(Ok(n)) if n > 0 => rem -= n,
+                    _ => return None,
+                }
+            }
+            Some(written)
         } else {
             (written > 0).then_some(written)
         }
@@ -191,7 +206,7 @@ async fn https_fetch<F: FnMut(usize, &str)>(
     };
 
     let mut rx_buf = [0u8; 2048];
-    let mut tx_buf = [0u8; 1024];
+    let mut tx_buf = [0u8; 512];
     let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
     sock.set_timeout(Some(Duration::from_secs(10)));
     if sock.connect((ip, 443)).await.is_err() {
@@ -254,12 +269,13 @@ fn decode_chunked_in_place(buf: &mut [u8], body_start: usize, end: usize) -> Opt
         if sz == 0 {
             return Some(w);
         }
-        if r + sz + 2 > end {
+        let next = r.checked_add(sz).and_then(|v| v.checked_add(2))?;
+        if next > end {
             return None;
         }
         buf.copy_within(r..r + sz, w);
         w += sz;
-        r += sz + 2;
+        r = next;
     }
     None
 }
@@ -287,6 +303,28 @@ fn parse_u32_field(s: &str, key: &str) -> Option<u32> {
     Some(val)
 }
 
+fn parse_bch_fee_sat(s: &str) -> Option<u16> {
+    let idx = s.find("\"feerate\"")?;
+    let rest = s[idx + 9..].trim_start().strip_prefix(':')?.trim_start();
+    let tok = rest
+        .trim_start_matches('"')
+        .split([',', '}', '"', ' ', '\r', '\n'])
+        .next()?;
+    let (int_s, frac_s) = tok.split_once('.').unwrap_or((tok, ""));
+    let int_val = int_s.parse::<u32>().ok()?;
+    let fb = frac_s.as_bytes();
+    let mut frac_5 = 0u32;
+    for i in 0..5 {
+        let d = fb.get(i).copied().filter(|c| c.is_ascii_digit()).unwrap_or(b'0') - b'0';
+        frac_5 = frac_5 * 10 + d as u32;
+    }
+    if fb.get(5).is_some_and(|c| *c >= b'5') {
+        frac_5 += 1;
+    }
+    let sat = int_val.saturating_mul(100_000).saturating_add(frac_5);
+    Some(sat.clamp(1, u16::MAX as u32) as u16)
+}
+
 pub async fn run_chain_task<F, C, P, G>(
     stack: Stack<'static>,
     get_currency: F,
@@ -300,7 +338,7 @@ where
     P: Fn() -> bool,
     G: FnMut(ChainStats),
 {
-    let mut resp_buf = [0u8; 512];
+    let mut resp_buf = [0u8; 1024];
     let mut stats = ChainStats::default();
     let mut last_cur = get_currency();
     let mut last_coin = get_coin();
@@ -352,16 +390,17 @@ where
                 https_fetch(
                     stack,
                     "api.bitcore.io",
-                    &["/api/BCH/mainnet/block/tip"],
+                    &["/api/BCH/mainnet/block/tip", "/api/BCH/mainnet/fee/2"],
                     &mut tls_rx,
                     &mut tls_tx,
                     &mut resp_buf,
-                    |_, body| {
-                        if let Some(h) = parse_u32_field(body, "\"height\"") {
-                            stats.block_height = h;
-                        }
-                        if let Some(f) = parse_u32_field(body, "\"median\"") {
-                            stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
+                    |idx, body| {
+                        if idx == 0 {
+                            if let Some(h) = parse_u32_field(body, "\"height\"") {
+                                stats.block_height = h;
+                            }
+                        } else if let Some(fee) = parse_bch_fee_sat(body) {
+                            stats.fast_fee_sat = fee;
                         }
                     },
                 )

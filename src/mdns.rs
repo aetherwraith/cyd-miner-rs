@@ -191,18 +191,21 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
         if pos + 4 > pkt.len() {
             break;
         }
+        let qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
         pos += 4; // QTYPE + QCLASS
 
         if first_len == hostname.len()
             && first_lbl[..first_len].eq_ignore_ascii_case(hostname)
             && second_lbl[..second_len].eq_ignore_ascii_case(b"local")
             && third_len == 0
+            && (qtype == 1 || qtype == 255)
         {
             want_a = true;
         } else if (first_lbl[..first_len].eq_ignore_ascii_case(b"_nerdminer")
             || first_lbl[..first_len].eq_ignore_ascii_case(b"_http"))
             && second_lbl[..second_len].eq_ignore_ascii_case(b"_tcp")
             && (third_len == 0 || third_lbl[..third_len].eq_ignore_ascii_case(b"local"))
+            && (qtype == 12 || qtype == 33 || qtype == 255)
         {
             want_ptr = true;
         } else if first_len == hostname.len()
@@ -212,8 +215,12 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
             && third_lbl[..third_len].eq_ignore_ascii_case(b"_tcp")
             && fourth_lbl[..fourth_len].eq_ignore_ascii_case(b"local")
         {
-            want_a = true;
-            want_ptr = true;
+            if qtype == 1 || qtype == 255 {
+                want_a = true;
+            }
+            if qtype == 12 || qtype == 33 || qtype == 16 || qtype == 255 {
+                want_ptr = true;
+            }
         }
     }
 
@@ -254,59 +261,64 @@ where
 
         // Unsolicited announcement on boot/connect
         let mut resp = [0u8; 448];
-        let n_a = build_a_response(host.as_bytes(), ip, &mut resp);
-        if n_a > 0 {
-            let _ = sock.send_to(&resp[..n_a], (MDNS_ADDR, MDNS_PORT)).await;
-        }
-        let n_ptr = build_ptr_response(host.as_bytes(), ip, &mut resp);
-        if n_ptr > 0 {
-            let _ = sock.send_to(&resp[..n_ptr], (MDNS_ADDR, MDNS_PORT)).await;
-        }
+        send_mdns_records(&sock, host.as_bytes(), ip, true, true, &mut resp).await;
 
         let mut last_host = host;
-        let mut pkt = [0u8; 384];
+        let mut pkt = [0u8; 768];
         loop {
             if !stack.is_link_up() {
                 break;
-            }
-            let h_now = get_hostname();
-            if h_now != last_host && !h_now.is_empty() {
-                last_host = h_now;
-                let n_a = build_a_response(last_host.as_bytes(), ip, &mut resp);
-                if n_a > 0 {
-                    let _ = sock.send_to(&resp[..n_a], (MDNS_ADDR, MDNS_PORT)).await;
-                }
-                let n_ptr = build_ptr_response(last_host.as_bytes(), ip, &mut resp);
-                if n_ptr > 0 {
-                    let _ = sock.send_to(&resp[..n_ptr], (MDNS_ADDR, MDNS_PORT)).await;
-                }
             }
             let cur_ip = stack
                 .config_v4()
                 .map(|c| c.address.address().octets())
                 .unwrap_or(ip);
+            let h_now = get_hostname();
+            if h_now != last_host && !h_now.is_empty() {
+                last_host = h_now;
+                send_mdns_records(&sock, last_host.as_bytes(), cur_ip, true, true, &mut resp).await;
+            }
             match embassy_time::with_timeout(Duration::from_secs(30), sock.recv_from(&mut pkt)).await
             {
                 Ok(Ok((n, _))) => {
                     let h = get_hostname();
                     let (want_a, want_ptr) = query_matches(&pkt[..n], h.as_bytes());
-                    if want_a {
-                        let len = build_a_response(h.as_bytes(), cur_ip, &mut resp);
-                        if len > 0 {
-                            let _ = sock.send_to(&resp[..len], (MDNS_ADDR, MDNS_PORT)).await;
-                        }
-                    }
-                    if want_ptr {
-                        let len = build_ptr_response(h.as_bytes(), cur_ip, &mut resp);
-                        if len > 0 {
-                            let _ = sock.send_to(&resp[..len], (MDNS_ADDR, MDNS_PORT)).await;
-                        }
-                    }
+                    send_mdns_records(
+                        &sock,
+                        h.as_bytes(),
+                        cur_ip,
+                        want_a && !want_ptr,
+                        want_ptr,
+                        &mut resp,
+                    )
+                    .await;
                 }
-                Ok(Err(_)) => break,
+                Ok(Err(embassy_net::udp::RecvError::Truncated)) => continue,
                 Err(_) => {}
             }
         }
         Timer::after(Duration::from_secs(2)).await;
+    }
+}
+
+async fn send_mdns_records(
+    sock: &UdpSocket<'_>,
+    host: &[u8],
+    ip: [u8; 4],
+    send_a: bool,
+    send_ptr: bool,
+    resp: &mut [u8; 448],
+) {
+    if send_a {
+        let len = build_a_response(host, ip, resp);
+        if len > 0 {
+            let _ = sock.send_to(&resp[..len], (MDNS_ADDR, MDNS_PORT)).await;
+        }
+    }
+    if send_ptr {
+        let len = build_ptr_response(host, ip, resp);
+        if len > 0 {
+            let _ = sock.send_to(&resp[..len], (MDNS_ADDR, MDNS_PORT)).await;
+        }
     }
 }

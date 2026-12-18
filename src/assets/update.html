@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
 <title>cyd-miner-rs OTA</title>
 <style>
 :root{--bg:#090c10;--card:rgba(18,24,38,.78);--bd:rgba(255,255,255,.08);--cyan:#00f2fe;--blue:#4facfe;--txt:#f0f4f8;--mut:#8a99ad}
@@ -51,27 +52,36 @@ document.getElementById('f').onsubmit=e=>{
   e.preventDefault();
   const btn=document.querySelector('#f button');
   const file=document.getElementById('bin').files[0];if(!file)return;
-  btn.disabled=true;
   const st=document.getElementById('st'),pg=document.getElementById('pg');
-  st.textContent='Uploading '+file.size+' bytes...';
-  const fd=new FormData();fd.append('update',file,file.name);
-  const xhr=new XMLHttpRequest();
-  xhr.open('POST','/update',true);
-  const tok=localStorage.getItem('cyd_tok');
-  if(tok)xhr.setRequestHeader('Authorization','Bearer '+tok);
   const sha=document.getElementById('sha').value.trim();
-  if(sha)xhr.setRequestHeader('X-Firmware-Sha256',sha);
-  xhr.upload.onprogress=ev=>{if(ev.lengthComputable){const p=Math.round((ev.loaded/ev.total)*100);pg.style.width=p+'%';st.textContent='Flashing... '+p+'%';}};
-  xhr.onload=()=>{
-    if(xhr.status===200){pg.style.width='100%';st.textContent='Success! Rebooting (redirecting in 8s)...';setTimeout(()=>location.href='/',8000);}
-    else{btn.disabled=false;if(xhr.status===401){const t=prompt('Admin password required:');if(t)localStorage.setItem('cyd_tok',t);}let err=xhr.responseText;try{err=JSON.parse(err).error||err;}catch(ex){}st.textContent='Failed: '+err;}
+  const sendUpload=allowRetry=>{
+    btn.disabled=true;
+    st.textContent='Uploading '+file.size+' bytes...';
+    const fd=new FormData();fd.append('update',file,file.name);
+    const xhr=new XMLHttpRequest();
+    xhr.open('POST','/update',true);
+    const tok=localStorage.getItem('cyd_tok');
+    if(tok)xhr.setRequestHeader('Authorization','Bearer '+tok);
+    if(sha)xhr.setRequestHeader('X-Firmware-Sha256',sha);
+    xhr.upload.onprogress=ev=>{if(ev.lengthComputable){const p=Math.round((ev.loaded/ev.total)*100);pg.style.width=p+'%';st.textContent='Flashing... '+p+'%';}};
+    xhr.onload=()=>{
+      if(xhr.status===200){pg.style.width='100%';st.textContent='Success! Rebooting (redirecting in 8s)...';setTimeout(()=>location.href='/',8000);}
+      else if(xhr.status===401&&allowRetry){
+        const t=prompt('Admin password required:');
+        if(t){localStorage.setItem('cyd_tok',t);sendUpload(false);return;}
+        btn.disabled=false;st.textContent='Auth cancelled';
+      }else{btn.disabled=false;let err=xhr.responseText;try{err=JSON.parse(err).error||err;}catch(ex){}st.textContent='Failed: '+err;}
+    };
+    xhr.onerror=()=>{btn.disabled=false;st.textContent='Upload error';};
+    xhr.send(fd);
   };
-  xhr.onerror=()=>{btn.disabled=false;st.textContent='Upload error';};
-  xhr.send(fd);
+  sendUpload(true);
 };
 document.getElementById('fu').onsubmit=async e=>{
   e.preventDefault();
   const url=document.getElementById('url').value.trim();if(!url)return;
+  const btn=document.querySelector('#fu button');
+  btn.disabled=true;
   const st=document.getElementById('st'),pg=document.getElementById('pg');
   st.textContent='Pulling firmware from URL...';pg.style.width='25%';
   const sha=document.getElementById('sha').value.trim();
@@ -81,9 +91,10 @@ document.getElementById('fu').onsubmit=async e=>{
     let r=await fetch('/api/ota_url',{method:'POST',headers:h,body:JSON.stringify(sha?{url,sha256:sha}:{url})});
     if(r.status===401){tok=prompt('Admin password required:');if(tok){localStorage.setItem('cyd_tok',tok);h['Authorization']='Bearer '+tok;r=await fetch('/api/ota_url',{method:'POST',headers:h,body:JSON.stringify(sha?{url,sha256:sha}:{url})});}}
     const d=await r.json();
-    if(r.ok&&d.ok){pg.style.width='100%';st.textContent='Pulled '+d.written+'B! Rebooting...';setTimeout(()=>location.href='/',8000);}
-    else{pg.style.width='0%';st.textContent='Failed: '+(d.error||r.status);}
+    if(r.ok&&d.ok){pg.style.width='100%';st.textContent='Pulled '+d.written+'B! Rebooting...';setTimeout(()=>location.href='/',8000);return;}
+    pg.style.width='0%';st.textContent='Failed: '+(d.error||r.status);
   }catch(ex){pg.style.width='0%';st.textContent='Pull OTA error';}
+  btn.disabled=false;
 };
 </script>
 </body>

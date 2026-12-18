@@ -220,7 +220,20 @@ fn format_diff_compact(diff: f64, out: &mut String<14>) {
     }
 }
 
-/// Draw centered OTA firmware update progress overlay.
+fn fill_rect<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    col: Rgb565,
+) -> Result<(), D::Error> {
+    Rectangle::new(Point::new(x, y), Size::new(w, h))
+        .into_styled(PrimitiveStyle::with_fill(col))
+        .draw(disp)
+}
+
+/// Centered OTA firmware update progress overlay.
 pub fn draw_ota_progress<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     pct: u8,
@@ -352,7 +365,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
         draw_header(disp, snap)?;
     } else {
         let hdr_dirty = prev.map_or(true, |p| {
-            p.ap_mode != snap.ap_mode
+            p.safe_mode != snap.safe_mode
+                || p.ap_mode != snap.ap_mode
                 || p.thermal_throttle != snap.thermal_throttle
                 || p.pool_connected != snap.pool_connected
                 || p.using_backup != snap.using_backup
@@ -364,7 +378,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
             draw_header_status(disp, snap)?;
         }
     }
-    if prev.map_or(false, |p| p.pool_host != snap.pool_host) {
+    if prev.map_or(false, |p| p.pool_host != snap.pool_host || p.accent != snap.accent) {
         draw_footer(disp, snap)?;
     }
 
@@ -481,9 +495,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     let _ = write!(sub2, "odds {}", odds_str);
                 }
                 if !sub2.is_empty() {
-                    let s2_len = sub2.len().min(28);
                     Text::new(
-                        &sub2.as_str()[..s2_len],
+                        crate::prefix_chars(sub2.as_str(), 28),
                         Point::new(16, 108),
                         MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
                     )
@@ -629,19 +642,26 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
         }
         ScreenTab::Info => {
             let info_dirty = prev.map_or(true, |p| {
-                (p.temp_c - snap.temp_c).abs() >= 0.5
+                p.hostname != snap.hostname
+                    || p.ota_slot != snap.ota_slot
+                    || p.blocks_found != snap.blocks_found
+                    || (p.temp_c - snap.temp_c).abs() >= 0.5
                     || p.wifi_rssi != snap.wifi_rssi
                     || p.pool_ping_ms != snap.pool_ping_ms
                     || p.shares_ok != snap.shares_ok
                     || p.shares_rej != snap.shares_rej
                     || p.shares_stale != snap.shares_stale
                     || p.failover_retry_s != snap.failover_retry_s
+                    || p.failover_reason != snap.failover_reason
                     || p.last_share_err != snap.last_share_err
                     || p.night_dimming != snap.night_dimming
                     || p.night_dim != snap.night_dim
                     || p.flip_display != snap.flip_display
+                    || p.invert_colors != snap.invert_colors
                     || p.brightness != snap.brightness
                     || p.auto_brightness != snap.auto_brightness
+                    || p.pool_host != snap.pool_host
+                    || p.pool_port != snap.pool_port
                     || p.ip_str != snap.ip_str
             });
             let info_btns_dirty = prev.map_or(true, |p| {
@@ -658,11 +678,6 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
         }
     }
     Ok(())
-}
-
-/// Refresh all dynamic values without redrawing static card frames/borders/footer.
-pub fn draw_update<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    draw_update_diff(disp, snap, None)
 }
 
 fn draw_header<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
@@ -785,10 +800,11 @@ fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnaps
 
 fn draw_ap_setup<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     draw_card(disp, 6, 34, 308, 162)?;
-    // White quiet zone for 29x29 QR at 4px/module (116x116 + 8px padding = 132x132)
-    Rectangle::new(Point::new(14, 42), Size::new(132, 132))
-        .into_styled(PrimitiveStyle::with_fill(Rgb565::WHITE))
-        .draw(disp)?;
+    // 8px white quiet zone around 29x29 QR at 4px/module (116x116 inside 132x132) without double-drawing center
+    fill_rect(disp, 14, 42, 132, 8, Rgb565::WHITE)?;
+    fill_rect(disp, 14, 166, 132, 8, Rgb565::WHITE)?;
+    fill_rect(disp, 14, 50, 8, 116, Rgb565::WHITE)?;
+    fill_rect(disp, 138, 50, 8, 116, Rgb565::WHITE)?;
     let qr_pixels = (0..(116usize * 116usize)).map(|i| {
         let r = (i / 116) / 4;
         let c = (i % 116) / 4;
@@ -919,9 +935,6 @@ pub fn draw_info_buttons<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiS
 }
 
 fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    Rectangle::new(Point::new(12, 60), Size::new(296, 102))
-        .into_styled(PrimitiveStyle::with_fill(CARD_BG))
-        .draw(disp)?;
     let txt = MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY);
     let mut line: String<48> = String::new();
     let _ = write!(
@@ -931,6 +944,7 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
         snap.ota_slot,
         snap.blocks_found
     );
+    fill_rect(disp, 14, 62, 292, 16, CARD_BG)?;
     Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 74), txt).draw(disp)?;
 
     line.clear();
@@ -943,13 +957,13 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
     } else {
         let _ = write!(
             line,
-            "Temp:{:.0}C | Ping:{}ms | {} {}",
+            "Temp:{:.0}C | Ping:{}ms | {}",
             snap.temp_c,
             snap.pool_ping_ms,
-            if snap.flip_display { "180" } else { "0" },
             if snap.invert_colors { "Inv" } else { "Norm" }
         );
     }
+    fill_rect(disp, 14, 80, 292, 16, CARD_BG)?;
     Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 92), txt).draw(disp)?;
 
     line.clear();
@@ -978,13 +992,16 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
             if snap.night_dimming { "NIGHT" } else { "DAY" }
         );
     }
+    fill_rect(disp, 14, 98, 292, 16, CARD_BG)?;
     Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 110), txt).draw(disp)?;
 
     line.clear();
     let _ = write!(line, "Pool: {}:{}", crate::prefix_chars(&snap.pool_host, 28), snap.pool_port);
+    fill_rect(disp, 14, 116, 292, 16, CARD_BG)?;
     Text::new(crate::prefix_chars(line.as_str(), 41), Point::new(16, 128), txt).draw(disp)?;
 
     line.clear();
+    fill_rect(disp, 14, 134, 292, 16, CARD_BG)?;
     if !snap.last_share_err.is_empty() {
         let _ = write!(line, "Rej: {}", crate::prefix_chars(&snap.last_share_err, 36));
         Text::new(

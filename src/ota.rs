@@ -60,11 +60,12 @@ where
     X: AsyncFnMut(),
     P: FnMut(u8),
 {
-    stream_ota_from_reader(
+    stream_ota_impl(
         sock,
         flash,
         initial_body,
         Some(content_length),
+        false,
         boundary,
         expected_sha256,
         &mut enter_flash,
@@ -74,8 +75,9 @@ where
     .await
 }
 
-/// Download a raw `.bin` firmware image over HTTP or HTTPS (following `301`/`302`/`307`/`308` redirects
+/// Download a raw `.bin` firmware image over HTTP or HTTPS (following `301`/`302`/`303`/`307`/`308` redirects
 /// and handling both `Content-Length` and chunked transfers) and write it to the inactive OTA slot.
+/// Callers must hold `crate::TLS_GATE` before entering flash/OTA.
 pub async fn stream_ota_from_url<E, X, P>(
     stack: Stack<'static>,
     flash: &mut Flash<'_, Blocking>,
@@ -90,8 +92,7 @@ where
     X: AsyncFnMut(),
     P: FnMut(u8),
 {
-    let _gate = crate::TLS_GATE.lock().await;
-    let mut cur_url: String<384> = String::new();
+    let mut cur_url: String<768> = String::new();
     if cur_url.push_str(url.trim()).is_err() {
         return Err("ota url too long");
     }
@@ -121,25 +122,25 @@ where
             .ok_or("ota dns failed")?;
 
         let mut rx_buf = alloc::vec![0u8; 2048];
-        let mut tx_buf = alloc::vec![0u8; 1024];
+        let mut tx_buf = alloc::vec![0u8; 512];
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         sock.set_timeout(Some(Duration::from_secs(15)));
         sock.connect((ip, port))
             .await
             .map_err(|_| "ota connect failed")?;
 
-        let mut req: String<512> = String::new();
-        let _ = write!(
+        let mut req: String<896> = String::new();
+        let hdr_host = if port != default_port { host_port } else { host };
+        if write!(
             req,
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cyd-miner-rs/{}\r\nConnection: close\r\n\r\n",
             path,
-            host,
+            hdr_host,
             env!("CARGO_PKG_VERSION")
-        );
-
-        enum UrlOutcome {
-            Done(usize),
-            Redirect(String<384>),
+        )
+        .is_err()
+        {
+            return Err("ota url too long");
         }
 
         let out = if is_tls {
@@ -160,12 +161,9 @@ where
             ))
             .await
             .map_err(|_| "ota tls handshake failed")?;
-            tls.write_all(req.as_bytes())
-                .await
-                .map_err(|_| "ota http send failed")?;
-            let _ = tls.flush().await;
-            match read_hdrs_and_stream(
+            send_and_stream_ota(
                 &mut tls,
+                req.as_str(),
                 flash,
                 expected_sha256,
                 &mut enter_flash,
@@ -173,17 +171,10 @@ where
                 &mut on_progress,
             )
             .await?
-            {
-                HdrStreamRes::Written(w) => UrlOutcome::Done(w),
-                HdrStreamRes::Redirect(loc) => UrlOutcome::Redirect(loc),
-            }
         } else {
-            sock.write_all(req.as_bytes())
-                .await
-                .map_err(|_| "ota http send failed")?;
-            let _ = sock.flush().await;
-            match read_hdrs_and_stream(
+            send_and_stream_ota(
                 &mut sock,
+                req.as_str(),
                 flash,
                 expected_sha256,
                 &mut enter_flash,
@@ -191,19 +182,15 @@ where
                 &mut on_progress,
             )
             .await?
-            {
-                HdrStreamRes::Written(w) => UrlOutcome::Done(w),
-                HdrStreamRes::Redirect(loc) => UrlOutcome::Redirect(loc),
-            }
         };
 
         match out {
-            UrlOutcome::Done(w) => return Ok(w),
-            UrlOutcome::Redirect(loc) => {
+            HdrStreamRes::Written(w) => return Ok(w),
+            HdrStreamRes::Redirect(loc) => {
                 if loc.starts_with("http://") || loc.starts_with("https://") {
                     cur_url = loc;
                 } else if loc.starts_with('/') {
-                    let mut next: String<384> = String::new();
+                    let mut next: String<768> = String::new();
                     let scheme = if is_tls { "https" } else { "http" };
                     if write!(next, "{}://{}{}", scheme, host_port, loc).is_err() {
                         return Err("redirect url too long");
@@ -212,16 +199,45 @@ where
                 } else {
                     return Err("unsupported ota redirect location");
                 }
-                continue;
             }
         }
     }
     Err("too many ota redirects")
 }
 
+async fn send_and_stream_ota<
+    S: AsyncRead + AsyncWrite,
+    E: AsyncFnMut(),
+    X: AsyncFnMut(),
+    P: FnMut(u8),
+>(
+    stream: &mut S,
+    req: &str,
+    flash: &mut Flash<'_, Blocking>,
+    expected_sha256: Option<[u8; 32]>,
+    enter_flash: &mut E,
+    exit_flash: &mut X,
+    on_progress: &mut P,
+) -> Result<HdrStreamRes, &'static str> {
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|_| "ota http send failed")?;
+    let _ = stream.flush().await;
+    read_hdrs_and_stream(
+        stream,
+        flash,
+        expected_sha256,
+        enter_flash,
+        exit_flash,
+        on_progress,
+    )
+    .await
+}
+
 enum HdrStreamRes {
     Written(usize),
-    Redirect(String<384>),
+    Redirect(String<768>),
 }
 
 struct ChunkedReader<'a, R> {
@@ -255,6 +271,20 @@ impl<'a, R: AsyncRead> ChunkedReader<'a, R> {
         match embassy_time::with_timeout(Duration::from_secs(6), self.inner.read(&mut b)).await {
             Ok(Ok(1)) => Ok(b[0]),
             _ => Err("chunked ota read error"),
+        }
+    }
+
+    async fn consume_crlf(&mut self) -> Result<(), &'static str> {
+        let b = self.read_byte().await?;
+        if b == b'\r' {
+            if self.read_byte().await? != b'\n' {
+                return Err("bad chunk terminator");
+            }
+            Ok(())
+        } else if b == b'\n' {
+            Ok(())
+        } else {
+            Err("bad chunk terminator")
         }
     }
 
@@ -300,8 +330,7 @@ impl<'a, R: AsyncRead> ChunkedReader<'a, R> {
             self.init_pos += n;
             self.rem_in_chunk -= n;
             if self.rem_in_chunk == 0 {
-                let _ = self.read_byte().await;
-                let _ = self.read_byte().await;
+                self.consume_crlf().await?;
             }
             return Ok(n);
         }
@@ -310,9 +339,7 @@ impl<'a, R: AsyncRead> ChunkedReader<'a, R> {
             Ok(Ok(n)) => {
                 self.rem_in_chunk -= n;
                 if self.rem_in_chunk == 0 {
-                    // Consume trailing `\r\n` after chunk data
-                    let _ = self.read_byte().await;
-                    let _ = self.read_byte().await;
+                    self.consume_crlf().await?;
                 }
                 Ok(n)
             }
@@ -329,207 +356,165 @@ async fn read_hdrs_and_stream<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P:
     exit_flash: &mut X,
     on_progress: &mut P,
 ) -> Result<HdrStreamRes, &'static str> {
-    let mut hdr_buf = alloc::vec![0u8; 1536];
-    let mut total = 0usize;
-    let hdr_end = loop {
-        if let Some(pos) = crate::find_http_header_end(&hdr_buf[..total]) {
-            break pos;
+    // Stream HTTP response headers line-by-line so long CDN/signed headers stay off heap.
+    let mut rx = [0u8; 256];
+    let mut rx_len = 0usize;
+    let mut rx_pos = 0usize;
+    let mut status: u16 = 0;
+    let mut loc: String<768> = String::new();
+    let mut loc_overflow = false;
+    let mut cl: Option<usize> = None;
+    let mut chunked = false;
+    let mut hdr_lines = 0u16;
+
+    let mut line_key: [u8; 32] = [0u8; 32];
+    let mut line_val: [u8; 48] = [0u8; 48];
+    let mut key_len = 0usize;
+    let mut val_len = 0usize;
+    let mut saw_colon = false;
+    let mut is_loc_hdr = false;
+    let mut line_chars = 0usize;
+
+    loop {
+        if rx_pos >= rx_len {
+            rx_pos = 0;
+            rx_len = match embassy_time::with_timeout(Duration::from_secs(8), reader.read(&mut rx)).await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return Err("ota header read error"),
+            };
         }
-        if total >= hdr_buf.len() {
-            return Err("ota response headers too large");
+        let b = rx[rx_pos];
+        rx_pos += 1;
+        if b == b'\r' {
+            continue;
         }
-        match embassy_time::with_timeout(Duration::from_secs(8), reader.read(&mut hdr_buf[total..])).await {
-            Ok(Ok(n)) if n > 0 => total += n,
-            _ => return Err("ota header read error"),
+        if b == b'\n' {
+            if line_chars == 0 {
+                break;
+            }
+            if hdr_lines == 0 {
+                if let Ok(s) = core::str::from_utf8(&line_key[..key_len]) {
+                    status = s
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|c| c.parse::<u16>().ok())
+                        .unwrap_or(0);
+                }
+            } else if saw_colon {
+                if let (Ok(k), Ok(v)) = (
+                    core::str::from_utf8(&line_key[..key_len]),
+                    core::str::from_utf8(&line_val[..val_len]),
+                ) {
+                    let kt = k.trim();
+                    let vt = v.trim();
+                    if kt.eq_ignore_ascii_case("content-length") {
+                        cl = vt.parse::<usize>().ok();
+                    } else if kt.eq_ignore_ascii_case("transfer-encoding")
+                        && vt.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                    {
+                        chunked = true;
+                    }
+                }
+            }
+            hdr_lines += 1;
+            key_len = 0;
+            val_len = 0;
+            saw_colon = false;
+            is_loc_hdr = false;
+            line_chars = 0;
+            continue;
         }
-    };
-    let (status, loc_opt) = crate::parse_http_status_and_location(&hdr_buf[..hdr_end]);
+        line_chars += 1;
+        if hdr_lines == 0 {
+            if key_len < line_key.len() {
+                line_key[key_len] = b;
+                key_len += 1;
+            }
+        } else if !saw_colon {
+            if b == b':' {
+                saw_colon = true;
+                is_loc_hdr = core::str::from_utf8(&line_key[..key_len])
+                    .is_ok_and(|k| k.trim().eq_ignore_ascii_case("location"));
+                if is_loc_hdr {
+                    loc.clear();
+                    loc_overflow = false;
+                }
+            } else if key_len < line_key.len() {
+                line_key[key_len] = b;
+                key_len += 1;
+            }
+        } else if is_loc_hdr {
+            if !(loc.is_empty() && (b == b' ' || b == b'\t')) {
+                if loc.push(b as char).is_err() {
+                    loc_overflow = true;
+                }
+            }
+        } else if val_len < line_val.len() {
+            line_val[val_len] = b;
+            val_len += 1;
+        }
+    }
+
     if matches!(status, 301 | 302 | 303 | 307 | 308) {
-        let Some(loc) = loc_opt else {
+        while loc.ends_with([' ', '\t']) {
+            loc.pop();
+        }
+        if loc.is_empty() {
             return Err("ota redirect missing location");
-        };
-        let mut next: String<384> = String::new();
-        if next.push_str(loc).is_err() {
+        }
+        if loc_overflow {
             return Err("redirect location too long");
         }
-        return Ok(HdrStreamRes::Redirect(next));
+        return Ok(HdrStreamRes::Redirect(loc));
     }
     if status != 200 {
         return Err("ota url returned non-200 status");
     }
-    let chunked = crate::find_http_header(&hdr_buf[..hdr_end], "transfer-encoding")
-        .is_some_and(|v| v.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked")));
-    let cl = crate::parse_content_length(&hdr_buf[..hdr_end]);
-    if !chunked && cl < 1024 {
+    let content_len_opt = if chunked { None } else { cl };
+    if !chunked && content_len_opt.is_none_or(|n| n < 1024) {
         return Err("ota content-length missing or too small");
     }
-    let content_len_opt = if chunked && cl == 0 { None } else { Some(cl) };
-    let initial = &hdr_buf[hdr_end..total];
-    let written = if content_len_opt.is_some() {
-        stream_ota_from_reader(
-            reader,
-            flash,
-            initial,
-            content_len_opt,
-            None,
-            expected_sha256,
-            enter_flash,
-            exit_flash,
-            on_progress,
-        )
-        .await?
-    } else {
-        // Chunked response: seed pre-read chunk bytes from hdr_buf if present isn't trivial,
-        // so parse any buffered tail via small inline slice + ChunkedReader if empty.
-        if !initial.is_empty() {
-            stream_ota_chunked(
-                reader,
-                flash,
-                initial,
-                expected_sha256,
-                enter_flash,
-                exit_flash,
-                on_progress,
-            )
-            .await?
-        } else {
-            stream_ota_chunked(
-                reader,
-                flash,
-                &[],
-                expected_sha256,
-                enter_flash,
-                exit_flash,
-                on_progress,
-            )
-            .await?
-        }
-    };
+    let written = stream_ota_impl(
+        reader,
+        flash,
+        &rx[rx_pos..rx_len],
+        content_len_opt,
+        chunked,
+        None,
+        expected_sha256,
+        enter_flash,
+        exit_flash,
+        on_progress,
+    )
+    .await?;
     Ok(HdrStreamRes::Written(written))
 }
 
-async fn stream_ota_chunked<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
-    reader: &mut R,
-    flash: &mut Flash<'_, Blocking>,
-    initial: &[u8],
-    expected_sha256: Option<[u8; 32]>,
-    enter_flash: &mut E,
-    exit_flash: &mut X,
-    on_progress: &mut P,
-) -> Result<usize, &'static str> {
-    on_progress(0);
-    let mut pt_vec = alloc::vec![0u8; PARTITION_TABLE_MAX_LEN];
-    let pt_arr: &mut [u8; PARTITION_TABLE_MAX_LEN] = (&mut pt_vec[..]).try_into().unwrap();
-    enter_flash().await;
-    let ota_init = OtaUpdater::new(flash, pt_arr);
-    let mut ota = match ota_init {
-        Ok(o) => o,
-        Err(_) => {
-            exit_flash().await;
-            return Err("no dual-OTA partition table");
-        }
-    };
-    let (mut region, next_slot) = match ota.next_partition() {
-        Ok(v) => v,
-        Err(_) => {
-            exit_flash().await;
-            return Err("no next OTA slot");
-        }
-    };
-    exit_flash().await;
-    let part_cap = region.capacity();
-    info!("OTA chunked download starting -> slot {:?}", next_slot);
-
-    let mut cr = ChunkedReader::new(reader, initial);
-    let mut stream_buf = alloc::vec![0u8; 2048];
-    let mut sector_buf = alloc::vec![0xFFu8; 4096];
-    let mut sector_fill = 0usize;
-    let mut flash_off = 0u32;
-    let mut sha = expected_sha256.map(|_| Sha256State::new());
-    let mut first_byte = true;
-
-    loop {
-        let n = cr.read_chunk(&mut stream_buf).await?;
-        if n == 0 {
-            break;
-        }
-        if first_byte {
-            first_byte = false;
-            if stream_buf[0] != 0xE9 {
-                return Err("invalid ESP32 firmware magic (expected 0xE9)");
-            }
-        }
-        if let Some(ref mut s) = sha {
-            s.update(&stream_buf[..n]);
-        }
-        let mut idx = 0usize;
-        while idx < n {
-            let take = (n - idx).min(4096 - sector_fill);
-            sector_buf[sector_fill..sector_fill + take].copy_from_slice(&stream_buf[idx..idx + take]);
-            sector_fill += take;
-            idx += take;
-            if sector_fill == 4096 {
-                if (flash_off as usize) + 4096 > part_cap {
-                    return Err("image overflowed partition");
-                }
-                write_sector_paused(&mut region, flash_off, &sector_buf, enter_flash, exit_flash).await?;
-                embassy_futures::yield_now().await;
-                flash_off += 4096;
-                sector_fill = 0;
-                on_progress(((flash_off as u64 * 100) / (part_cap as u64).max(1)).min(99) as u8);
-            }
-        }
-    }
-    if (flash_off as usize) + sector_fill < 1024 {
-        return Err("image too small");
-    }
-    if sector_fill > 0 {
-        sector_buf[sector_fill..4096].fill(0xFF);
-        if (flash_off as usize) + 4096 > part_cap {
-            return Err("image overflowed partition");
-        }
-        write_sector_paused(&mut region, flash_off, &sector_buf, enter_flash, exit_flash).await?;
-        flash_off += sector_fill as u32;
-    }
-    drop(region);
-    if let (Some(exp), Some(s)) = (expected_sha256, sha) {
-        if s.finalize() != exp {
-            return Err("firmware sha256 mismatch");
-        }
-    }
-    enter_flash().await;
-    let act = ota.activate_next_partition();
-    if act.is_ok() {
-        let _ = ota.set_current_ota_state(OtaImageState::New);
-    }
-    exit_flash().await;
-    act.map_err(|_| "failed to activate OTA partition")?;
-    on_progress(100);
-    Ok(flash_off as usize)
-}
-
-async fn stream_ota_from_reader<R, E, X, P>(
+#[allow(clippy::too_many_arguments)]
+async fn stream_ota_impl<R: AsyncRead, E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
     sock: &mut R,
     flash: &mut Flash<'_, Blocking>,
     initial_body: &[u8],
     content_length: Option<usize>,
+    chunked: bool,
     boundary: Option<&str>,
     expected_sha256: Option<[u8; 32]>,
     enter_flash: &mut E,
     exit_flash: &mut X,
     on_progress: &mut P,
-) -> Result<usize, &'static str>
-where
-    R: AsyncRead,
-    E: AsyncFnMut(),
-    X: AsyncFnMut(),
-    P: FnMut(u8),
-{
-    let content_length = content_length.ok_or("missing content length")?;
-    on_progress(0);
-    if content_length < 1024 {
-        return Err("image too small");
+) -> Result<usize, &'static str> {
+    if let Some(b) = boundary {
+        if b.len() > 128 {
+            return Err("multipart boundary too long");
+        }
     }
+    if !chunked {
+        let cl = content_length.ok_or("missing content length")?;
+        if cl < 1024 {
+            return Err("image too small");
+        }
+    }
+    on_progress(0);
 
     let mut pt_vec = alloc::vec![0u8; PARTITION_TABLE_MAX_LEN];
     let pt_arr: &mut [u8; PARTITION_TABLE_MAX_LEN] = (&mut pt_vec[..]).try_into().unwrap();
@@ -551,25 +536,139 @@ where
     };
     exit_flash().await;
     let part_cap = region.capacity();
-    let max_upload = if boundary.is_some() {
-        part_cap + 4096
-    } else {
-        part_cap
-    };
-    if content_length > max_upload {
-        return Err("image exceeds OTA partition size");
+    if !chunked {
+        let cl = content_length.unwrap_or(0);
+        let max_upload = if boundary.is_some() {
+            part_cap + 4096
+        } else {
+            part_cap
+        };
+        if cl > max_upload {
+            return Err("image exceeds OTA partition size");
+        }
     }
-    info!("OTA upload starting -> slot {:?}", next_slot);
+    info!("OTA write starting -> slot {:?}", next_slot);
 
-    let mut stream_buf = alloc::vec![0u8; initial_body.len().max(2560)];
-    let mut buf_len = initial_body.len();
-    let mut total_rx = buf_len;
-    stream_buf[..buf_len].copy_from_slice(initial_body);
+    let mut sector_buf = alloc::vec![0xFFu8; 4096];
+    let mut sector_fill = 0usize;
+    let mut flash_off = 0u32;
+    let mut last_pct = 0u8;
+    let mut sha = expected_sha256.map(|_| Sha256State::new());
+    let mut first_byte = true;
 
-    // If multipart, strip the initial multipart headers up to `\r\n\r\n`
-    if boundary.is_some() {
+    if chunked {
+        let mut cr = ChunkedReader::new(sock, initial_body);
+        loop {
+            let avail = 4096 - sector_fill;
+            let n = cr.read_chunk(&mut sector_buf[sector_fill..sector_fill + avail]).await?;
+            if n == 0 {
+                break;
+            }
+            if first_byte {
+                first_byte = false;
+                if sector_buf[sector_fill] != 0xE9 {
+                    return Err("invalid ESP32 firmware magic (expected 0xE9)");
+                }
+            }
+            if let Some(ref mut s) = sha {
+                s.update(&sector_buf[sector_fill..sector_fill + n]);
+            }
+            sector_fill += n;
+            if sector_fill == 4096 {
+                if (flash_off as usize) + 4096 > part_cap {
+                    return Err("image overflowed partition");
+                }
+                write_sector_paused(&mut region, flash_off, &sector_buf, enter_flash, exit_flash)
+                    .await?;
+                embassy_futures::yield_now().await;
+                flash_off += 4096;
+                sector_fill = 0;
+                let pct = ((flash_off as u64 * 100) / (part_cap as u64).max(1)).min(99) as u8;
+                if pct != last_pct {
+                    last_pct = pct;
+                    on_progress(pct);
+                }
+                if flash_off % 131_072 == 0 {
+                    info!("OTA: written {} KB", flash_off / 1024);
+                }
+            }
+        }
+    } else if boundary.is_none() {
+        // Direct raw binary upload/download straight into sector_buf (no extra stream buffer).
+        let cl = content_length.unwrap();
+        let mut total_rx = 0usize;
+        if !initial_body.is_empty() {
+            let init_n = initial_body.len().min(cl);
+            flush_ota_slice(
+                &initial_body[..init_n],
+                cl,
+                part_cap,
+                &mut region,
+                &mut sector_buf,
+                &mut sector_fill,
+                &mut flash_off,
+                &mut last_pct,
+                &mut sha,
+                &mut first_byte,
+                enter_flash,
+                exit_flash,
+                on_progress,
+            )
+            .await?;
+            total_rx += init_n;
+        }
+        while total_rx < cl {
+            let want = (cl - total_rx).min(4096 - sector_fill);
+            let n = match embassy_time::with_timeout(
+                Duration::from_secs(5),
+                sock.read(&mut sector_buf[sector_fill..sector_fill + want]),
+            )
+            .await
+            {
+                Ok(Ok(0)) => return Err("unexpected EOF during upload"),
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) | Err(_) => return Err("upload socket error/timeout"),
+            };
+            if first_byte {
+                first_byte = false;
+                if sector_buf[sector_fill] != 0xE9 {
+                    return Err("invalid ESP32 firmware magic (expected 0xE9)");
+                }
+            }
+            if let Some(ref mut s) = sha {
+                s.update(&sector_buf[sector_fill..sector_fill + n]);
+            }
+            sector_fill += n;
+            total_rx += n;
+            if sector_fill == 4096 {
+                if (flash_off as usize) + 4096 > part_cap {
+                    return Err("image overflowed partition");
+                }
+                write_sector_paused(&mut region, flash_off, &sector_buf, enter_flash, exit_flash)
+                    .await?;
+                embassy_futures::yield_now().await;
+                flash_off += 4096;
+                sector_fill = 0;
+                let pct = ((flash_off as u64 * 100) / (cl as u64).max(1)).min(99) as u8;
+                if pct != last_pct {
+                    last_pct = pct;
+                    on_progress(pct);
+                }
+                if flash_off % 131_072 == 0 {
+                    info!("OTA: written {} KB", flash_off / 1024);
+                }
+            }
+        }
+    } else {
+        // Multipart upload: buffer sliding window to strip `\r\n\r\n` header & trailing `\r\n--<boundary>`.
+        let cl = content_length.unwrap();
+        let mut stream_buf = alloc::vec![0u8; initial_body.len().max(2560)];
+        let mut buf_len = initial_body.len();
+        let mut total_rx = buf_len;
+        stream_buf[..buf_len].copy_from_slice(initial_body);
+
         while crate::find_http_header_end(&stream_buf[..buf_len]).is_none() {
-            if buf_len >= stream_buf.len() || total_rx >= content_length {
+            if buf_len >= stream_buf.len() || total_rx >= cl {
                 return Err("malformed multipart header");
             }
             match embassy_time::with_timeout(
@@ -589,115 +688,87 @@ where
         let rem = buf_len - hdr_end;
         stream_buf.copy_within(hdr_end..buf_len, 0);
         buf_len = rem;
-    }
 
-    // Read more if needed to validate magic byte 0xE9
-    if buf_len == 0 && total_rx < content_length {
-        match embassy_time::with_timeout(Duration::from_secs(5), sock.read(&mut stream_buf)).await {
-            Ok(Ok(n)) if n > 0 => {
-                buf_len = n;
-                total_rx += n;
-            }
-            _ => return Err("empty firmware payload"),
-        }
-    }
-    if buf_len == 0 || stream_buf[0] != 0xE9 {
-        return Err("invalid ESP32 firmware magic (expected 0xE9)");
-    }
-
-    let mut flash_off = 0u32;
-    let mut sector_buf = alloc::vec![0xFFu8; 4096];
-    let mut sector_fill = 0usize;
-    let mut last_pct = 0u8;
-    let mut sha = expected_sha256.map(|_| Sha256State::new());
-
-    // Hold a small tail window so we can strip `\r\n--<boundary>--` at EOF cleanly
-    let mut tail_marker: heapless::String<144> = heapless::String::new();
-    if let Some(b) = boundary {
-        let _ = core::fmt::Write::write_fmt(&mut tail_marker, format_args!("\r\n--{}", b));
-    }
-
-    loop {
-        // Determine how many bytes in `stream_buf[..buf_len]` are safe to flush
-        let at_eof = total_rx >= content_length;
-        if at_eof && !tail_marker.is_empty() {
-            if let Some(pos) = find_subslice(&stream_buf[..buf_len], tail_marker.as_bytes()) {
-                buf_len = pos;
+        if buf_len == 0 && total_rx < cl {
+            match embassy_time::with_timeout(Duration::from_secs(5), sock.read(&mut stream_buf)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    buf_len = n;
+                    total_rx += n;
+                }
+                _ => return Err("empty firmware payload"),
             }
         }
+        if buf_len == 0 || stream_buf[0] != 0xE9 {
+            return Err("invalid ESP32 firmware magic (expected 0xE9)");
+        }
 
-        let flush_len = if at_eof {
-            buf_len
-        } else {
-            buf_len.saturating_sub(128)
-        };
+        let mut tail_marker: heapless::String<144> = heapless::String::new();
+        if let Some(b) = boundary {
+            let _ = core::fmt::Write::write_fmt(&mut tail_marker, format_args!("\r\n--{}", b));
+        }
+        let keep_tail = tail_marker.len().max(136);
 
-        if flush_len > 0 {
-            if let Some(ref mut s) = sha {
-                s.update(&stream_buf[..flush_len]);
-            }
-            let mut idx = 0usize;
-            while idx < flush_len {
-                let take = (flush_len - idx).min(4096 - sector_fill);
-                sector_buf[sector_fill..sector_fill + take]
-                    .copy_from_slice(&stream_buf[idx..idx + take]);
-                sector_fill += take;
-                idx += take;
-
-                if sector_fill == 4096 {
-                    if (flash_off as usize) + 4096 > part_cap {
-                        return Err("image overflowed partition");
-                    }
-                    write_sector_paused(&mut region, flash_off, &sector_buf, enter_flash, exit_flash)
-                        .await?;
-                    embassy_futures::yield_now().await;
-                    flash_off += 4096;
-                    sector_fill = 0;
-                    let pct = ((flash_off as u64 * 100) / (content_length as u64).max(1)).min(99) as u8;
-                    if pct != last_pct {
-                        last_pct = pct;
-                        on_progress(pct);
-                    }
-                    if flash_off % 131_072 == 0 {
-                        info!("OTA: written {} KB", flash_off / 1024);
-                    }
+        loop {
+            let at_eof = total_rx >= cl;
+            if at_eof && !tail_marker.is_empty() {
+                if let Some(pos) = find_subslice(&stream_buf[..buf_len], tail_marker.as_bytes()) {
+                    buf_len = pos;
                 }
             }
-
-            let rem = buf_len - flush_len;
-            stream_buf.copy_within(flush_len..buf_len, 0);
-            buf_len = rem;
-        }
-
-        if at_eof {
-            break;
-        }
-
-        let want = (content_length - total_rx).min(stream_buf.len() - buf_len);
-        match embassy_time::with_timeout(
-            Duration::from_secs(5),
-            sock.read(&mut stream_buf[buf_len..buf_len + want]),
-        )
-        .await
-        {
-            Ok(Ok(0)) => return Err("unexpected EOF during upload"),
-            Ok(Ok(n)) => {
-                buf_len += n;
-                total_rx += n;
+            let flush_len = if at_eof {
+                buf_len
+            } else {
+                buf_len.saturating_sub(keep_tail)
+            };
+            if flush_len > 0 {
+                flush_ota_slice(
+                    &stream_buf[..flush_len],
+                    cl,
+                    part_cap,
+                    &mut region,
+                    &mut sector_buf,
+                    &mut sector_fill,
+                    &mut flash_off,
+                    &mut last_pct,
+                    &mut sha,
+                    &mut first_byte,
+                    enter_flash,
+                    exit_flash,
+                    on_progress,
+                )
+                .await?;
+                let rem = buf_len - flush_len;
+                stream_buf.copy_within(flush_len..buf_len, 0);
+                buf_len = rem;
             }
-            Ok(Err(_)) | Err(_) => return Err("upload socket error/timeout"),
+            if at_eof {
+                break;
+            }
+            let want = (cl - total_rx).min(stream_buf.len() - buf_len);
+            match embassy_time::with_timeout(
+                Duration::from_secs(5),
+                sock.read(&mut stream_buf[buf_len..buf_len + want]),
+            )
+            .await
+            {
+                Ok(Ok(0)) => return Err("unexpected EOF during upload"),
+                Ok(Ok(n)) => {
+                    buf_len += n;
+                    total_rx += n;
+                }
+                Ok(Err(_)) | Err(_) => return Err("upload socket error/timeout"),
+            }
+        }
+        if total_rx < cl {
+            return Err("incomplete firmware upload");
         }
     }
 
-    if total_rx < content_length {
-        return Err("incomplete firmware upload");
+    if (flash_off as usize) + sector_fill < 1024 {
+        return Err("image too small");
     }
-
-    // Flush final partial sector (padded with 0xFF)
     if sector_fill > 0 {
-        for b in &mut sector_buf[sector_fill..4096] {
-            *b = 0xFF;
-        }
+        sector_buf[sector_fill..4096].fill(0xFF);
         if (flash_off as usize) + 4096 > part_cap {
             return Err("image overflowed partition");
         }
@@ -720,8 +791,63 @@ where
     exit_flash().await;
     act.map_err(|_| "failed to activate OTA partition")?;
     on_progress(100);
-    info!("OTA upload complete ({} bytes written), rebooting...", flash_off);
+    info!("OTA complete ({} bytes written), rebooting...", flash_off);
     Ok(flash_off as usize)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_ota_slice<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
+    data: &[u8],
+    est_total: usize,
+    part_cap: usize,
+    region: &mut esp_bootloader_esp_idf::partitions::AutoFlashRegion<'_, '_>,
+    sector_buf: &mut [u8],
+    sector_fill: &mut usize,
+    flash_off: &mut u32,
+    last_pct: &mut u8,
+    sha: &mut Option<Sha256State>,
+    first_byte: &mut bool,
+    enter_flash: &mut E,
+    exit_flash: &mut X,
+    on_progress: &mut P,
+) -> Result<(), &'static str> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if *first_byte {
+        *first_byte = false;
+        if data[0] != 0xE9 {
+            return Err("invalid ESP32 firmware magic (expected 0xE9)");
+        }
+    }
+    if let Some(s) = sha.as_mut() {
+        s.update(data);
+    }
+    let mut idx = 0usize;
+    while idx < data.len() {
+        let take = (data.len() - idx).min(4096 - *sector_fill);
+        sector_buf[*sector_fill..*sector_fill + take].copy_from_slice(&data[idx..idx + take]);
+        *sector_fill += take;
+        idx += take;
+        if *sector_fill == 4096 {
+            if (*flash_off as usize) + 4096 > part_cap {
+                return Err("image overflowed partition");
+            }
+            write_sector_paused(region, *flash_off, sector_buf, enter_flash, exit_flash).await?;
+            embassy_futures::yield_now().await;
+            *flash_off += 4096;
+            *sector_fill = 0;
+            let pct = ((*flash_off as u64 * 100) / (est_total as u64).max(1)).min(99) as u8;
+            if pct != *last_pct {
+                *last_pct = pct;
+                on_progress(pct);
+            }
+            if *flash_off % 131_072 == 0 {
+                info!("OTA: written {} KB", *flash_off / 1024);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

@@ -179,6 +179,7 @@ static FAILOVER_RETRY_S: AtomicU32 = AtomicU32::new(0);
 static FAILOVER_REASON: CsMutex<RefCell<String<32>>> = CsMutex::new(RefCell::new(String::new()));
 static LAST_SHARE_ERR: CsMutex<RefCell<String<64>>> = CsMutex::new(RefCell::new(String::new()));
 static TOUCH_CAL_REQ: AtomicBool = AtomicBool::new(false);
+static HW_THERMAL_SLEEP: AtomicBool = AtomicBool::new(false);
 static ROLL_EN2_REQ: AtomicBool = AtomicBool::new(false);
 static WIFI_SCAN_REQ: AtomicBool = AtomicBool::new(false);
 static WIFI_SCAN_DONE: AtomicU32 = AtomicU32::new(0);
@@ -250,7 +251,15 @@ static SHARE_QUEUE: CsMutex<RefCell<Vec<ShareSubmit, 8>>> = CsMutex::new(RefCell
 static SHARE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 static mut APP_CORE_STACK: CoreStack<4096> = CoreStack::new();
-static NET_RESOURCES: StaticCell<StackResources<14>> = StaticCell::new();
+static NET_RESOURCES: StaticCell<StackResources<12>> = StaticCell::new();
+
+const fn disp_rotation(flip: bool) -> Rotation {
+    if flip {
+        Rotation::Deg270
+    } else {
+        Rotation::Deg90
+    }
+}
 
 fn update_best_diff(hash: &[u8; 32]) -> f64 {
     let diff = hash_to_difficulty(hash);
@@ -591,12 +600,65 @@ fn read_scan_json() -> String<512> {
         .unwrap_or_else(|_| cyd_miner_rs::hstr("[]"))
 }
 
+enum OtaJob<'a, 's> {
+    Upload(&'a mut TcpSocket<'s>, &'a [u8], usize, Option<&'a str>),
+    Url(Stack<'static>, &'a str),
+}
+
+async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<usize, &'static str> {
+    if OTA_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("ota already in progress");
+    }
+    let _gate = cyd_miner_rs::TLS_GATE.lock().await;
+    let mut fguard = SHARED_FLASH.lock().await;
+    let Some(ref mut flash) = *fguard else {
+        OTA_ACTIVE.store(false, Ordering::Release);
+        return Err("flash busy");
+    };
+    OTA_PROGRESS_PCT.store(0, Ordering::Release);
+    let res = match job {
+        OtaJob::Upload(sock, init_body, cl, boundary) => alloc::boxed::Box::pin(stream_ota_upload(
+            sock,
+            flash,
+            init_body,
+            cl,
+            boundary,
+            sha_opt,
+            enter_flash_pause,
+            exit_flash_pause,
+            |pct| {
+                OTA_PROGRESS_PCT.store(pct as u32, Ordering::Release);
+            },
+        ))
+        .await,
+        OtaJob::Url(stack, url) => alloc::boxed::Box::pin(stream_ota_from_url(
+            stack,
+            flash,
+            url,
+            sha_opt,
+            enter_flash_pause,
+            exit_flash_pause,
+            |pct| {
+                OTA_PROGRESS_PCT.store(pct as u32, Ordering::Release);
+            },
+        ))
+        .await,
+    };
+    OTA_PROGRESS_PCT.store(255, Ordering::Release);
+    OTA_ACTIVE.store(false, Ordering::Release);
+    res
+}
+
 #[embassy_executor::task(pool_size = 3)]
 async fn http_task(stack: Stack<'static>) {
     run_http_server(
         stack,
         read_telemetry,
         read_config,
+        || CFG_GEN.load(Ordering::Acquire),
         read_scan_json,
         async || {
             if AP_MODE.load(Ordering::Relaxed) || WIFI_CONNECTED.load(Ordering::Relaxed) {
@@ -635,65 +697,9 @@ async fn http_task(stack: Stack<'static>) {
             }
         },
         async |sock, init_body, cl, boundary, sha_opt| {
-            if OTA_ACTIVE
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return Err("ota already in progress");
-            }
-            let mut fguard = SHARED_FLASH.lock().await;
-            let Some(ref mut flash) = *fguard else {
-                OTA_ACTIVE.store(false, Ordering::Release);
-                return Err("flash busy");
-            };
-            OTA_PROGRESS_PCT.store(0, Ordering::Release);
-            let res = alloc::boxed::Box::pin(stream_ota_upload(
-                sock,
-                flash,
-                init_body,
-                cl,
-                boundary,
-                sha_opt,
-                enter_flash_pause,
-                exit_flash_pause,
-                |pct| {
-                    OTA_PROGRESS_PCT.store(pct as u32, Ordering::Release);
-                },
-            ))
-            .await;
-            OTA_PROGRESS_PCT.store(255, Ordering::Release);
-            OTA_ACTIVE.store(false, Ordering::Release);
-            res
+            run_ota_job(OtaJob::Upload(sock, init_body, cl, boundary), sha_opt).await
         },
-        async |url, sha_opt| {
-            if OTA_ACTIVE
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return Err("ota already in progress");
-            }
-            let mut fguard = SHARED_FLASH.lock().await;
-            let Some(ref mut flash) = *fguard else {
-                OTA_ACTIVE.store(false, Ordering::Release);
-                return Err("flash busy");
-            };
-            OTA_PROGRESS_PCT.store(0, Ordering::Release);
-            let res = alloc::boxed::Box::pin(stream_ota_from_url(
-                stack,
-                flash,
-                url,
-                sha_opt,
-                enter_flash_pause,
-                exit_flash_pause,
-                |pct| {
-                    OTA_PROGRESS_PCT.store(pct as u32, Ordering::Release);
-                },
-            ))
-            .await;
-            OTA_PROGRESS_PCT.store(255, Ordering::Release);
-            OTA_ACTIVE.store(false, Ordering::Release);
-            res
-        },
+        async |url, sha_opt| run_ota_job(OtaJob::Url(stack, url), sha_opt).await,
     )
     .await
 }
@@ -936,6 +942,7 @@ async fn stratum_task(stack: Stack<'static>) {
                 let mut cw = CURRENT_WORK.lock().await;
                 *cw = Some(work);
             }
+            ROLL_EN2_REQ.store(false, Ordering::Release);
             JOBS_RECV.fetch_add(1, Ordering::Relaxed);
             WORK_GEN.fetch_add(1, Ordering::Release);
             abort_hw_mining();
@@ -1255,11 +1262,7 @@ async fn main(spawner: Spawner) -> ! {
     let di = SpiInterface::new(spi_dev, dc, &mut di_buf);
     let mut delay = Delay::new();
     let mut display = Builder::new(ILI9341Rgb565, di)
-        .orientation(Orientation::new().rotate(if cfg.flip_display {
-            Rotation::Deg270
-        } else {
-            Rotation::Deg90
-        }))
+        .orientation(Orientation::new().rotate(disp_rotation(cfg.flip_display)))
         .color_order(ColorOrder::Rgb)
         .invert_colors(if cfg.invert_colors {
             ColorInversion::Inverted
@@ -1360,7 +1363,6 @@ async fn main(spawner: Spawner) -> ! {
                 let mut hw_ctx = PlCtx::from_header(&hw_hdr);
                 let mut cur_vbits: Option<u32> = None;
                 let mut nonce_done_in_ver: u64 = 0;
-                let mut v_roll_step: u32 = 0;
                 let mut roll_sent = false;
                 const HW_CHUNK: u32 = 262_144;
 
@@ -1378,7 +1380,6 @@ async fn main(spawner: Spawner) -> ! {
                                 active_work = Some(w.clone());
                                 local_gen = g;
                                 nonce_done_in_ver = 0;
-                                v_roll_step = 0;
                                 roll_sent = false;
                             }
                         }
@@ -1398,14 +1399,21 @@ async fn main(spawner: Spawner) -> ! {
                     }
                     HW_HASHES.fetch_add(hw_done, Ordering::Relaxed);
                     nonce_done_in_ver = nonce_done_in_ver.saturating_add(hw_done as u64);
+                    if HW_THERMAL_SLEEP.load(Ordering::Relaxed) {
+                        let t0 = esp_hal::time::Instant::now();
+                        while t0.elapsed() < esp_hal::time::Duration::from_millis(8) {
+                            if FLASH_PAUSE.load(Ordering::Acquire) {
+                                park_core1_in_iram();
+                            }
+                            core::hint::spin_loop();
+                        }
+                    }
                     if let Some(ref w) = active_work {
-                        if w.version_mask != 0 && nonce_done_in_ver >= 0x1_0000_0000u64 {
+                        if w.version_mask != 0 && nonce_done_in_ver >= 0x8000_0000u64 {
                             // Pure in-IRAM BIP-310 version roll across mask bits before hitting Stratum en2 roll
-                            v_roll_step = v_roll_step.wrapping_add(1);
                             let base_ver = u32::from_le_bytes([w.header[0], w.header[1], w.header[2], w.header[3]]);
-                            let shift = w.version_mask.trailing_zeros();
                             let orig_bits = base_ver & w.version_mask;
-                            let next_bits = orig_bits.wrapping_add(v_roll_step.wrapping_shl(shift)) & w.version_mask;
+                            let next_bits = cyd_miner_rs::step_version_mask(cur_vbits.unwrap_or(orig_bits), w.version_mask);
                             let rolled = (base_ver & !w.version_mask) | next_bits;
                             hw_hdr[0..4].copy_from_slice(&rolled.to_le_bytes());
                             hw_ctx.set_version_le(rolled);
@@ -1451,7 +1459,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut sw_gen = 0u32;
     let mut sw_work: Option<PreparedWork> = None;
     let mut sw_prep = PreparedHeader::from_header(&default_hdr);
-    let mut sw_nonce = 0u32;
+    let mut sw_nonce = 0x8000_0000u32;
     let mut last_tick = Instant::now();
     let mut last_disp = Instant::now();
     let mut last_activity = Instant::now();
@@ -1517,17 +1525,17 @@ async fn main(spawner: Spawner) -> ! {
                     sw_prep = PreparedHeader::from_header(&w.header);
                     sw_work = Some(w.clone());
                     sw_gen = g;
-                    sw_nonce = 0;
+                    sw_nonce = 0x8000_0000;
                 }
             }
         }
 
-        // Mine one SW chunk on Core 0 (skip if thermal guard active), then yield
-        let cur_sw = if THERMAL_THROTTLE.load(Ordering::Relaxed) {
+        // Mine one SW chunk on Core 0 (skip in safe_mode or thermal guard), then yield
+        let cur_sw = if safe_mode || THERMAL_THROTTLE.load(Ordering::Relaxed) {
             Timer::after(Duration::from_millis(25)).await;
             SW_HASHES.load(Ordering::Relaxed)
         } else {
-            const SW_CHUNK: u32 = 256;
+            const SW_CHUNK: u32 = 128;
             let (sw_res, sw_done) = mine_chunk_sw(&sw_prep, sw_nonce, SW_CHUNK);
             if let Some((hit_nonce, hash)) = sw_res {
                 if let Some(ref w) = sw_work {
@@ -1566,9 +1574,14 @@ async fn main(spawner: Spawner) -> ! {
                         if fx.pool_reconnect {
                             POOL_RECONNECT.store(true, Ordering::Relaxed);
                         }
+                        if fx.clear_price {
+                            BTC_PRICE.store(0, Ordering::Relaxed);
+                        }
                         if let Some(bp) = fx.brightness_pct {
                             BRIGHTNESS_PCT.store(bp as u32, Ordering::Relaxed);
-                            brightness_dirty = true;
+                            if screen_on {
+                                brightness_dirty = true;
+                            }
                         }
                         if fx.touch_cal {
                             TOUCH_CAL_REQ.store(true, Ordering::Relaxed);
@@ -1578,6 +1591,8 @@ async fn main(spawner: Spawner) -> ! {
                         }
                         cli_buf.clear();
                     }
+                } else if b == 0x08 || b == 0x7F {
+                    cli_buf.pop();
                 } else if b >= 0x20 && b < 0x7F {
                     let _ = cli_buf.push(b as char);
                 }
@@ -1605,7 +1620,9 @@ async fn main(spawner: Spawner) -> ! {
                     cfg.auto_brightness = false;
                     cfg.brightness = b.clamp(1, 100);
                     BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
-                    brightness_dirty = true;
+                    if screen_on {
+                        brightness_dirty = true;
+                    }
                     CONFIG_DIRTY.store(true, Ordering::Relaxed);
                 }
             }
@@ -1627,10 +1644,7 @@ async fn main(spawner: Spawner) -> ! {
                 if nc != snap.accent {
                     snap.accent = nc;
                     snap.accent_dim = dim_rgb565(nc);
-                    if screen_on && ota_prev_pct == 255 {
-                        if display.is_sleeping() {
-                            let _ = display.wake(&mut delay);
-                        }
+                    if screen_on && ota_prev_pct == 255 && !display.is_sleeping() {
                         let _ = draw_full(&mut display, &snap);
                         prev_snap = Some(snap.clone());
                     }
@@ -1732,11 +1746,7 @@ async fn main(spawner: Spawner) -> ! {
             let mut full_redraw = false;
             if cfg.flip_display != snap.flip_display {
                 snap.flip_display = cfg.flip_display;
-                let _ = display.set_orientation(Orientation::new().rotate(if cfg.flip_display {
-                    Rotation::Deg270
-                } else {
-                    Rotation::Deg90
-                }));
+                let _ = display.set_orientation(Orientation::new().rotate(disp_rotation(cfg.flip_display)));
                 full_redraw = true;
             }
             if cfg.invert_colors != snap.invert_colors {
@@ -1760,18 +1770,22 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
 
-        // Flush unsaved share/best-diff stats and reboot cleanly
+        // Flush unsaved share/best-diff/touch config and reboot cleanly
         if !ota_busy && REBOOT_REQ.swap(false, Ordering::AcqRel) {
+            let touch_pending = touch_save_at.take().is_some();
+            let cfg_pending = CONFIG_DIRTY.swap(false, Ordering::AcqRel);
             let cur_best = critical_section::with(|cs| BEST_DIFF.borrow(cs).get());
             let cur_ok = SHARES_OK.load(Ordering::Relaxed);
             let cur_rej = SHARES_REJ.load(Ordering::Relaxed);
             let cur_stale = SHARES_STALE.load(Ordering::Relaxed);
-            if cur_best > cfg.best_diff
+            let stats_dirty = cur_best > cfg.best_diff
                 || cur_ok != cfg.shares_ok_total
                 || cur_rej != cfg.shares_rej_total
-                || cur_stale != cfg.shares_stale_total
-            {
-                cfg.sync_stats(cur_best, cur_ok, cur_rej, cur_stale);
+                || cur_stale != cfg.shares_stale_total;
+            if stats_dirty || touch_pending || cfg_pending {
+                if stats_dirty {
+                    cfg.sync_stats(cur_best, cur_ok, cur_rej, cur_stale);
+                }
                 let mut fguard = SHARED_FLASH.lock().await;
                 if let Some(ref mut flash) = *fguard {
                     let _ = with_flash_paused(async { save_config(flash, &cfg) }).await;
@@ -1789,6 +1803,19 @@ async fn main(spawner: Spawner) -> ! {
             let _ = bl_ch.set_duty(pct);
         }
 
+        macro_rules! wake_night {
+            () => {{
+                night_wake_until = Some(now + Duration::from_secs(60));
+                BRIGHTNESS_PCT.store(25, Ordering::Relaxed);
+                let _ = bl_ch.set_duty(25);
+                if display.is_sleeping() {
+                    let _ = display.wake(&mut delay);
+                    let _ = draw_full(&mut display, &snap);
+                    prev_snap = Some(snap.clone());
+                }
+            }};
+        }
+
         // Screen wake/sleep macro (drives both LED backlight PWM and ILI9341 SLPIN/SLPOUT)
         macro_rules! set_screen {
             ($on:expr) => {{
@@ -1796,6 +1823,10 @@ async fn main(spawner: Spawner) -> ! {
                 screen_on = on;
                 if on {
                     last_activity = Instant::now();
+                    if BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                        night_wake_until = Some(last_activity + Duration::from_secs(60));
+                        BRIGHTNESS_PCT.store(25, Ordering::Relaxed);
+                    }
                     if display.is_sleeping() {
                         let _ = display.wake(&mut delay);
                     }
@@ -1822,17 +1853,12 @@ async fn main(spawner: Spawner) -> ! {
         let boot_low = boot_btn.is_low();
         if boot_low && !boot_was_low && last_btn_press.elapsed() >= Duration::from_millis(200) {
             last_btn_press = Instant::now();
-            if screen_on && BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
-                night_wake_until = Some(now + Duration::from_secs(60));
-                BRIGHTNESS_PCT.store(25, Ordering::Relaxed);
-                let _ = bl_ch.set_duty(25);
-                if display.is_sleeping() {
-                    let _ = display.wake(&mut delay);
-                    let _ = draw_full(&mut display, &snap);
-                    prev_snap = Some(snap.clone());
-                }
+            if !screen_on {
+                set_screen!(true);
+            } else if BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                wake_night!();
             } else {
-                set_screen!(!screen_on);
+                set_screen!(false);
             }
         }
         boot_was_low = boot_low;
@@ -1844,6 +1870,8 @@ async fn main(spawner: Spawner) -> ! {
             cal_started = now;
             if !screen_on {
                 set_screen!(true);
+            } else if BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                wake_night!();
             } else if display.is_sleeping() {
                 let _ = display.wake(&mut delay);
             }
@@ -1860,12 +1888,7 @@ async fn main(spawner: Spawner) -> ! {
                     let _ = draw_full(&mut display, &snap);
                     prev_snap = Some(snap.clone());
                 } else if let Some(raw) = touch.poll_raw() {
-                    let logical = if cfg.flip_display {
-                        (4095 - raw.0, 4095 - raw.1)
-                    } else {
-                        raw
-                    };
-                    cal_raw_cur = Some(logical);
+                    cal_raw_cur = Some(raw);
                     touch_last_seen = now;
                 } else if let Some(pt) = cal_raw_cur.take() {
                     if now.saturating_duration_since(touch_last_seen) >= Duration::from_millis(60) {
@@ -1875,13 +1898,18 @@ async fn main(spawner: Spawner) -> ! {
                             cal_started = now;
                             let _ = draw_touch_cal_target(&mut display, 2, snap.accent);
                         } else {
-                            let dx = pt.0 as i32 - cal_p1.0 as i32;
-                            let dy = pt.1 as i32 - cal_p1.1 as i32;
+                            let (p_min, p_max) = if cfg.flip_display {
+                                (pt, cal_p1)
+                            } else {
+                                (cal_p1, pt)
+                            };
+                            let dx = p_max.0 as i32 - p_min.0 as i32;
+                            let dy = p_max.1 as i32 - p_min.1 as i32;
                             if dx > 400 && dy > 400 {
-                                let x_min = (cal_p1.0 as i32 - dx * 20 / 280).clamp(0, 4000) as u16;
-                                let x_max = (pt.0 as i32 + dx * 20 / 280).clamp(x_min as i32 + 100, 4095) as u16;
-                                let y_min = (cal_p1.1 as i32 - dy * 20 / 200).clamp(0, 4000) as u16;
-                                let y_max = (pt.1 as i32 + dy * 20 / 200).clamp(y_min as i32 + 100, 4095) as u16;
+                                let x_min = (p_min.0 as i32 - dx * 20 / 280).clamp(0, 4000) as u16;
+                                let x_max = (p_max.0 as i32 + dx * 20 / 280).clamp(x_min as i32 + 100, 4095) as u16;
+                                let y_min = (p_min.1 as i32 - dy * 20 / 200).clamp(0, 4000) as u16;
+                                let y_max = (p_max.1 as i32 + dy * 20 / 200).clamp(y_min as i32 + 100, 4095) as u16;
                                 cfg.touch_cal = [x_min, x_max, y_min, y_max];
                                 CONFIG_DIRTY.store(true, Ordering::Relaxed);
                                 info!("Touch calibrated: {:?}", cfg.touch_cal);
@@ -1905,14 +1933,7 @@ async fn main(spawner: Spawner) -> ! {
                     touch_down_pos = (tx, ty);
                     touch_long_fired = true;
                 } else if BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
-                    night_wake_until = Some(now + Duration::from_secs(60));
-                    BRIGHTNESS_PCT.store(25, Ordering::Relaxed);
-                    let _ = bl_ch.set_duty(25);
-                    if display.is_sleeping() {
-                        let _ = display.wake(&mut delay);
-                        let _ = draw_full(&mut display, &snap);
-                        prev_snap = Some(snap.clone());
-                    }
+                    wake_night!();
                     touch_down_at = Some(Instant::now());
                     touch_down_pos = (tx, ty);
                     touch_long_fired = true;
@@ -1952,11 +1973,7 @@ async fn main(spawner: Spawner) -> ! {
                         if tx < 85 {
                             cfg.flip_display = !cfg.flip_display;
                             snap.flip_display = cfg.flip_display;
-                            let _ = display.set_orientation(Orientation::new().rotate(if cfg.flip_display {
-                                Rotation::Deg270
-                            } else {
-                                Rotation::Deg90
-                            }));
+                            let _ = display.set_orientation(Orientation::new().rotate(disp_rotation(cfg.flip_display)));
                             let _ = draw_full(&mut display, &snap);
                             prev_snap = Some(snap.clone());
                         } else if tx < 159 {
@@ -2110,8 +2127,12 @@ async fn main(spawner: Spawner) -> ! {
         if ota_pct != ota_prev_pct {
             if ota_pct <= 100 {
                 last_activity = now;
-                if !screen_on {
+                if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
                     screen_on = true;
+                    if BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                        night_wake_until = Some(now + Duration::from_secs(60));
+                        BRIGHTNESS_PCT.store(25, Ordering::Relaxed);
+                    }
                     if display.is_sleeping() {
                         let _ = display.wake(&mut delay);
                     }
@@ -2169,6 +2190,12 @@ async fn main(spawner: Spawner) -> ! {
                 if now_hot {
                     warn!("Thermal guard active ({:.1}C >= {}C)", snap.temp_c, cfg.temp_limit);
                 }
+            }
+            let was_hw_sleep = HW_THERMAL_SLEEP.load(Ordering::Relaxed);
+            let hw_sleep = cfg.temp_limit > 0
+                && snap.temp_c >= (cfg.temp_limit as f32) + if was_hw_sleep { 2.0 } else { 5.0 };
+            if hw_sleep != was_hw_sleep {
+                HW_THERMAL_SLEEP.store(hw_sleep, Ordering::Relaxed);
             }
             snap.thermal_throttle = now_hot;
             snap.pool_diff = critical_section::with(|cs| POOL_DIFF.borrow(cs).get());

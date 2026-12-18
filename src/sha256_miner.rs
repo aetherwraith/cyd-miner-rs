@@ -297,17 +297,18 @@ pub fn mine_chunk_sw(
     start_nonce: u32,
     count: u32,
 ) -> (Option<(u32, [u8; 32])>, u32) {
-    let mut tail16 = [0u8; 16];
-    tail16[0..12].copy_from_slice(&job.header[64..76]);
+    let mut tail16 = [0u32; 4];
+    let tail_bytes = unsafe { core::slice::from_raw_parts_mut(tail16.as_mut_ptr() as *mut u8, 16) };
+    tail_bytes[0..12].copy_from_slice(&job.header[64..76]);
 
     let end = start_nonce.wrapping_add(count);
     let mut nonce = start_nonce;
     while nonce != end {
-        tail16[12..16].copy_from_slice(&nonce.to_le_bytes());
+        tail16[3] = nonce.to_le();
         let hit = unsafe {
             nerd_sha256d_prefilter(
                 job.midstate.as_ptr(),
-                tail16.as_ptr(),
+                tail16.as_ptr() as *const u8,
                 job.bake.as_ptr(),
             )
         };

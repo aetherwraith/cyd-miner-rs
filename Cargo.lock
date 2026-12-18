@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "cyd-miner-rs"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "critical-section",
  "embassy-executor",
@@ -575,7 +575,6 @@ dependencies = [
  "document-features",
  "embassy-executor-macros",
  "embassy-executor-timer-queue",
- "log",
 ]
 
 [[package]]
@@ -624,7 +623,6 @@ dependencies = [
  "embedded-io-async 0.7.0",
  "embedded-nal-async",
  "heapless 0.9.4",
- "log",
  "managed",
  "smoltcp",
 ]
@@ -676,7 +674,6 @@ dependencies = [
  "embedded-hal 1.0.0",
  "embedded-hal-async",
  "futures-core",
- "log",
 ]
 
 [[package]]
@@ -1046,7 +1043,6 @@ dependencies = [
  "esp-sync",
  "esp-wifi-sys-esp32",
  "esp32",
- "log",
 ]
 
 [[package]]
@@ -1093,14 +1089,11 @@ dependencies = [
  "esp-wifi-sys-esp32c5",
  "esp-wifi-sys-esp32c6",
  "esp-wifi-sys-esp32c61",
- "esp-wifi-sys-esp32h2",
- "esp-wifi-sys-esp32h4",
  "esp-wifi-sys-esp32s2",
  "esp-wifi-sys-esp32s3",
  "esp-wifi-sys-esp32s31",
  "esp32",
  "instability",
- "log",
  "num-derive",
  "num-traits",
  "portable-atomic",
@@ -1188,99 +1181,54 @@ name = "esp-wifi-sys-esp32"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a263f718a730e25be23d69aef9982b832a15400a3e8c60b02a31158679fed426"
-dependencies = [
- "log",
-]
 
 [[package]]
 name = "esp-wifi-sys-esp32c2"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5421731263c322c631bddc260eeac77316555fa300fe2d381fdf3ee77de535a7"
-dependencies = [
- "log",
-]
 
 [[package]]
 name = "esp-wifi-sys-esp32c3"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9112036155ad7cb2901f58733f1256f4850a33e7b96b8e04f981562ef706d13b"
-dependencies = [
- "log",
-]
 
 [[package]]
 name = "esp-wifi-sys-esp32c5"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e57f8d38aeac12b87a7a2703ea8cd1043c3c519d14c1ea6f201ea25410eccd5c"
-dependencies = [
- "log",
-]
 
 [[package]]
 name = "esp-wifi-sys-esp32c6"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d0068bc08ae8d5d9240d6559e626608b93bf23244ae39a7eb974dbde9f2320c"
-dependencies = [
- "log",
-]
 
 [[package]]
 name = "esp-wifi-sys-esp32c61"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "548caa82398c439f27002710d64773fbc7bb36cfc0e50d2579b677eca6236710"
-dependencies = [
- "log",
-]
-
-[[package]]
-name = "esp-wifi-sys-esp32h2"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6550d04a1408920ed0d35cf471c0d94e1c7244b5696c3a34de5b3e61e1582f58"
-dependencies = [
- "log",
-]
-
-[[package]]
-name = "esp-wifi-sys-esp32h4"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad38527f8addd7b24fd75d171b2b8b4fc7807499607517e88688022dcf96de0e"
-dependencies = [
- "log",
-]
 
 [[package]]
 name = "esp-wifi-sys-esp32s2"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e42551b71261ac4221e29f5be632f04dff19acf7f435d1d54e77a25317777973"
-dependencies = [
- "log",
-]
 
 [[package]]
 name = "esp-wifi-sys-esp32s3"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e761129ff6192c3a1d479ae4cd3ce3785fce85e22a6eefbdaf727c19cd8f9e7c"
-dependencies = [
- "log",
-]
 
 [[package]]
 name = "esp-wifi-sys-esp32s31"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d7ff528843af947b425811dbc2163064332bec2e57f862cbf37fec2b6b5fb63"
-dependencies = [
- "log",
-]
 
 [[package]]
 name = "esp32"
