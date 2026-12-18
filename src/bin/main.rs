@@ -1052,7 +1052,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut delay = Delay::new();
     let mut display = Builder::new(ILI9341Rgb565, di)
         .orientation(Orientation::new().rotate(Rotation::Deg90))
-        .color_order(ColorOrder::Bgr)
+        .color_order(ColorOrder::Rgb)
         .invert_colors(ColorInversion::Normal)
         .display_size(240, 320)
         .init(&mut delay)
