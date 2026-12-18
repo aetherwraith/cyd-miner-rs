@@ -10,14 +10,14 @@
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, Ordering};
 use critical_section::Mutex as CsMutex;
 use cyd_miner_rs::chain::{ChainStats, run_chain_task};
 use cyd_miner_rs::config::{MinerConfig, load_config, save_config};
 use cyd_miner_rs::dns::{run_ap_dhcp_server, run_captive_dns};
 use cyd_miner_rs::mdns::run_mdns_responder;
 use cyd_miner_rs::mqtt::{MqttCmd, run_mqtt_client};
-use cyd_miner_rs::ota::{stream_ota_upload, validate_ota_on_boot};
+use cyd_miner_rs::ota::{stream_ota_from_url, stream_ota_upload, validate_ota_on_boot};
 use cyd_miner_rs::sha256_miner::{
     PlCtx, PreparedHeader, abort_hw_mining, hash_to_difficulty, mine_chunk_hw, mine_chunk_hw_ctx,
     mine_chunk_sw, sha256d,
@@ -29,8 +29,8 @@ use cyd_miner_rs::stratum::{
 };
 use cyd_miner_rs::time::{SolarCache, local_offset_secs};
 use cyd_miner_rs::ui::{
-    ScreenTab, UiSnapshot, dim_rgb565, draw_full, draw_ota_progress, draw_update_diff,
-    rgb888_to_rgb565,
+    ScreenTab, UiSnapshot, dim_rgb565, draw_full, draw_ota_progress, draw_touch_cal_target,
+    draw_update_diff, rgb888_to_rgb565,
 };
 use cyd_miner_rs::web::{
     ConfigPatch, PreviewPatch, WebAction, WebTelemetry, apply_config_patch,
@@ -53,6 +53,7 @@ use esp_hal::Blocking;
 use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
+use esp_hal::{dma_rx_buffer, dma_tx_buffer};
 use esp_hal::flash::{Config as FlashConfig, Flash, MultiCoreStrategy};
 use esp_hal::gpio::{DriveMode, Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::ledc::channel::{self, ChannelIFace};
@@ -168,6 +169,11 @@ static OTA_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BLOCKS_FOUND: AtomicU32 = AtomicU32::new(0);
 static BLOCK_FOUND_FLASH: AtomicBool = AtomicBool::new(false);
 static NET_DIFF: CsMutex<Cell<f64>> = CsMutex::new(Cell::new(0.0));
+static WIFI_RSSI: AtomicI8 = AtomicI8::new(0);
+static FAILOVER_RETRY_S: AtomicU32 = AtomicU32::new(0);
+static FAILOVER_REASON: CsMutex<RefCell<String<32>>> = CsMutex::new(RefCell::new(String::new()));
+static LAST_SHARE_ERR: CsMutex<RefCell<String<64>>> = CsMutex::new(RefCell::new(String::new()));
+static TOUCH_CAL_REQ: AtomicBool = AtomicBool::new(false);
 static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, String<512>> = Mutex::new(String::new());
 static OTA_SLOT: Mutex<CriticalSectionRawMutex, &'static str> = Mutex::new("factory");
 static SHARED_FLASH: Mutex<CriticalSectionRawMutex, Option<Flash<'static, Blocking>>> =
@@ -321,7 +327,7 @@ impl<'d> TouchXpt2046<'d> {
         ((hi << 8) | lo) >> 3
     }
 
-    fn poll(&mut self, flip: bool) -> Option<(i32, i32)> {
+    fn poll_raw(&mut self) -> Option<(u16, u16)> {
         if self.irq.is_high() {
             return None;
         }
@@ -335,8 +341,15 @@ impl<'d> TouchXpt2046<'d> {
         if z1 < 100 || x_raw == 0 || y_raw >= 4095 {
             return None;
         }
-        let x = ((x_raw as i32 - 300) * 320 / 3500).clamp(0, 319);
-        let y = ((y_raw as i32 - 300) * 240 / 3500).clamp(0, 239);
+        Some((x_raw, y_raw))
+    }
+
+    fn poll(&mut self, cal: [u16; 4], flip: bool) -> Option<(i32, i32)> {
+        let (x_raw, y_raw) = self.poll_raw()?;
+        let x_span = (cal[1] as i32 - cal[0] as i32).max(100);
+        let y_span = (cal[3] as i32 - cal[2] as i32).max(100);
+        let x = ((x_raw as i32 - cal[0] as i32) * 320 / x_span).clamp(0, 319);
+        let y = ((y_raw as i32 - cal[2] as i32) * 240 / y_span).clamp(0, 239);
         Some(if flip { (319 - x, 239 - y) } else { (x, y) })
     }
 }
@@ -448,11 +461,19 @@ async fn wifi_task(mut controller: WifiController<'static>) {
                 WIFI_CONNECTED.store(true, Ordering::Relaxed);
                 let disc_fut = controller.wait_for_disconnect_async();
                 let reconf_fut = async {
+                    let mut ticks = 0u32;
                     while !WIFI_RECONNECT.load(Ordering::Relaxed) {
+                        if ticks % 20 == 0 {
+                            if let Ok(r) = controller.rssi() {
+                                WIFI_RSSI.store(r.clamp(-127, 0) as i8, Ordering::Relaxed);
+                            }
+                        }
+                        ticks = ticks.wrapping_add(1);
                         Timer::after(Duration::from_millis(250)).await;
                     }
                 };
                 embassy_futures::select::select(disc_fut, reconf_fut).await;
+                WIFI_RSSI.store(0, Ordering::Relaxed);
                 WIFI_CONNECTED.store(false, Ordering::Relaxed);
                 POOL_CONNECTED.store(false, Ordering::Relaxed);
                 let _ = controller.disconnect_async().await;
@@ -631,6 +652,9 @@ async fn http_task(stack: Stack<'static>) {
             WebAction::Identify => {
                 IDENTIFY_REQ.store(true, Ordering::Relaxed);
             }
+            WebAction::CalibrateTouch => {
+                TOUCH_CAL_REQ.store(true, Ordering::Relaxed);
+            }
             WebAction::Reboot => {
                 REBOOT_REQ.store(true, Ordering::Relaxed);
             }
@@ -638,7 +662,7 @@ async fn http_task(stack: Stack<'static>) {
                 FACTORY_RESET_REQ.store(true, Ordering::Relaxed);
             }
         },
-        async |sock, init_body, cl, boundary| {
+        async |sock, init_body, cl, boundary, sha_opt| {
             OTA_ACTIVE.store(true, Ordering::Release);
             let mut fguard = SHARED_FLASH.lock().await;
             let Some(ref mut flash) = *fguard else {
@@ -652,6 +676,43 @@ async fn http_task(stack: Stack<'static>) {
                 init_body,
                 cl,
                 boundary,
+                sha_opt,
+                async || {
+                    FLASH_PAUSE.store(true, Ordering::Release);
+                    abort_hw_mining();
+                    while !CORE1_PAUSED.load(Ordering::Acquire) {
+                        abort_hw_mining();
+                        Timer::after(Duration::from_millis(1)).await;
+                    }
+                },
+                async || {
+                    FLASH_PAUSE.store(false, Ordering::Release);
+                    while CORE1_PAUSED.load(Ordering::Acquire) {
+                        Timer::after(Duration::from_millis(1)).await;
+                    }
+                },
+                |pct| {
+                    OTA_PROGRESS_PCT.store(pct as u32, Ordering::Release);
+                },
+            )
+            .await;
+            OTA_PROGRESS_PCT.store(255, Ordering::Release);
+            OTA_ACTIVE.store(false, Ordering::Release);
+            res
+        },
+        async |url, sha_opt| {
+            OTA_ACTIVE.store(true, Ordering::Release);
+            let mut fguard = SHARED_FLASH.lock().await;
+            let Some(ref mut flash) = *fguard else {
+                OTA_ACTIVE.store(false, Ordering::Release);
+                return Err("flash busy");
+            };
+            OTA_PROGRESS_PCT.store(0, Ordering::Release);
+            let res = stream_ota_from_url(
+                stack,
+                flash,
+                url,
+                sha_opt,
                 async || {
                     FLASH_PAUSE.store(true, Ordering::Release);
                     abort_hw_mining();
@@ -759,13 +820,22 @@ async fn stratum_task(stack: Stack<'static>) {
         }
         let cfg = read_config();
 
-        if use_backup && backup_started_at.elapsed() >= Duration::from_secs(600) {
-            use_backup = false;
-            primary_fails = 0;
+        if use_backup {
+            let el = backup_started_at.elapsed().as_secs() as u32;
+            if el >= 600 {
+                use_backup = false;
+                primary_fails = 0;
+                FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
+            } else {
+                FAILOVER_RETRY_S.store(600 - el, Ordering::Relaxed);
+            }
+        } else {
+            FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
         }
         let has_backup = !cfg.backup_pool_host.is_empty();
         if !has_backup {
             use_backup = false;
+            FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
         }
         let mut p = cfg.pool_params(use_backup);
         if let Some((rh, rp)) = RECONNECT_TARGET.lock().await.take() {
@@ -780,15 +850,20 @@ async fn stratum_task(stack: Stack<'static>) {
 
         let record_fail = |use_backup: &mut bool,
                            primary_fails: &mut u8,
-                           backup_started_at: &mut Instant| {
+                           backup_started_at: &mut Instant,
+                           reason: &str| {
             if !*use_backup {
                 *primary_fails = primary_fails.saturating_add(1);
                 if has_backup && *primary_fails >= 3 {
                     *use_backup = true;
                     *backup_started_at = Instant::now();
+                    FAILOVER_RETRY_S.store(600, Ordering::Relaxed);
+                    critical_section::with(|cs| {
+                        *FAILOVER_REASON.borrow(cs).borrow_mut() = cyd_miner_rs::hstr(reason);
+                    });
                     warn!(
-                        "Switching to backup pool {}:{}",
-                        cfg.backup_pool_host, cfg.backup_pool_port
+                        "Switching to backup pool {}:{} ({})",
+                        cfg.backup_pool_host, cfg.backup_pool_port, reason
                     );
                 }
             }
@@ -796,7 +871,7 @@ async fn stratum_task(stack: Stack<'static>) {
 
         let Some(remote_ip) = cyd_miner_rs::resolve_host(stack, p.host.as_str()).await else {
             warn!("DNS lookup failed for {}", p.host);
-            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at);
+            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at, "dns");
             Timer::after(Duration::from_secs(5)).await;
             continue;
         };
@@ -805,7 +880,7 @@ async fn stratum_task(stack: Stack<'static>) {
         socket.set_timeout(Some(Duration::from_secs(190)));
         if let Err(e) = socket.connect((remote_ip, p.port)).await {
             warn!("Stratum TCP connect failed ({}): {:?}", p.host, e);
-            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at);
+            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at, "tcp");
             Timer::after(Duration::from_secs(5)).await;
             continue;
         }
@@ -815,7 +890,7 @@ async fn stratum_task(stack: Stack<'static>) {
         let conf_id = msg_id;
         format_configure(conf_id, &mut tx_msg);
         if socket.write_all(tx_msg.as_bytes()).await.is_err() {
-            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at);
+            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at, "tx");
             Timer::after(Duration::from_secs(3)).await;
             continue;
         }
@@ -823,7 +898,7 @@ async fn stratum_task(stack: Stack<'static>) {
         let sub_id = msg_id;
         format_subscribe(sub_id, &mut tx_msg);
         if socket.write_all(tx_msg.as_bytes()).await.is_err() {
-            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at);
+            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at, "tx");
             Timer::after(Duration::from_secs(3)).await;
             continue;
         }
@@ -831,7 +906,7 @@ async fn stratum_task(stack: Stack<'static>) {
         let auth_id = msg_id;
         format_authorize(auth_id, &p.user, &p.pass, &mut tx_msg);
         if socket.write_all(tx_msg.as_bytes()).await.is_err() {
-            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at);
+            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at, "tx");
             Timer::after(Duration::from_secs(3)).await;
             continue;
         }
@@ -907,12 +982,16 @@ async fn stratum_task(stack: Stack<'static>) {
             abort_hw_mining();
         };
 
+        let mut fail_tag: &str = "disconnect";
         'session: loop {
             if !WIFI_CONNECTED.load(Ordering::Relaxed)
                 || WIFI_RECONNECT.load(Ordering::Relaxed)
                 || POOL_RECONNECT.load(Ordering::Relaxed)
-                || last_rx.elapsed() >= Duration::from_secs(180)
             {
+                break;
+            }
+            if last_rx.elapsed() >= Duration::from_secs(180) {
+                fail_tag = "silence_180s";
                 break;
             }
 
@@ -1015,13 +1094,14 @@ async fn stratum_task(stack: Stack<'static>) {
                                         last_job = Some(job);
                                     }
                                 }
-                                StratumEvent::ShareReply { id, accepted, stale } => {
+                                StratumEvent::ShareReply { id, accepted, stale, error } => {
                                     if id == auth_id {
                                         if accepted {
                                             authorized = true;
                                             POOL_CONNECTED.store(true, Ordering::Relaxed);
                                             info!("Stratum authorized!");
                                         } else {
+                                            fail_tag = "auth";
                                             warn!("Stratum authorize failed; reconnecting...");
                                             break 'session;
                                         }
@@ -1036,13 +1116,24 @@ async fn stratum_task(stack: Stack<'static>) {
                                             SHARES_OK.fetch_add(1, Ordering::Relaxed);
                                             SHARE_FLASH.store(true, Ordering::Relaxed);
                                             UDP_CELEBRATE_TX.store(true, Ordering::Relaxed);
+                                            critical_section::with(|cs| {
+                                                LAST_SHARE_ERR.borrow(cs).borrow_mut().clear();
+                                            });
                                             info!("Share #{} ACCEPTED!", id);
-                                        } else if stale {
-                                            SHARES_STALE.fetch_add(1, Ordering::Relaxed);
-                                            warn!("Share #{} stale", id);
                                         } else {
-                                            SHARES_REJ.fetch_add(1, Ordering::Relaxed);
-                                            warn!("Share #{} rejected", id);
+                                            let err_s = error.unwrap_or_else(|| {
+                                                cyd_miner_rs::hstr(if stale { "stale" } else { "rejected" })
+                                            });
+                                            critical_section::with(|cs| {
+                                                *LAST_SHARE_ERR.borrow(cs).borrow_mut() = err_s.clone();
+                                            });
+                                            if stale {
+                                                SHARES_STALE.fetch_add(1, Ordering::Relaxed);
+                                                warn!("Share #{} stale ({})", id, err_s);
+                                            } else {
+                                                SHARES_REJ.fetch_add(1, Ordering::Relaxed);
+                                                warn!("Share #{} rejected ({})", id, err_s);
+                                            }
                                         }
                                     }
                                 }
@@ -1059,7 +1150,7 @@ async fn stratum_task(stack: Stack<'static>) {
         }
 
         if !authorized || !got_job {
-            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at);
+            record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at, fail_tag);
         }
         POOL_CONNECTED.store(false, Ordering::Relaxed);
         warn!("Stratum disconnected; reconnecting in 3s...");
@@ -1432,7 +1523,7 @@ fn handle_cli_line(line: &str, cfg: &mut MinerConfig) {
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     esp_println::println!("CYD-MINER-RS: early boot");
-    esp_println::logger::init_logger(log::LevelFilter::Info);
+    cyd_miner_rs::logs::init_logger(log::LevelFilter::Info);
 
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
@@ -1533,7 +1624,9 @@ async fn main(spawner: Spawner) -> ! {
     }
     let _ = ch_r.set_duty(60); // Boot red pulse
 
-    // Display SPI2
+    // Display SPI2 with DMA
+    let dma_rx_buf = dma_rx_buffer!(32).expect("DMA rx buf");
+    let dma_tx_buf = dma_tx_buffer!(2048).expect("DMA tx buf");
     let spi = Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
@@ -1543,7 +1636,9 @@ async fn main(spawner: Spawner) -> ! {
     .expect("SPI2 init")
     .with_sck(peripherals.GPIO14)
     .with_mosi(peripherals.GPIO13)
-    .with_miso(peripherals.GPIO12);
+    .with_miso(peripherals.GPIO12)
+    .with_dma(peripherals.DMA_SPI2)
+    .with_buffers(dma_rx_buf, dma_tx_buf);
 
     let cs = Output::new(peripherals.GPIO15, Level::High, OutputConfig::default());
     let dc = Output::new(peripherals.GPIO2, Level::Low, OutputConfig::default());
@@ -1738,6 +1833,17 @@ async fn main(spawner: Spawner) -> ! {
     let mut touch_last_seen = Instant::now();
     let mut touch_long_fired = false;
     let mut last_tap_info: Option<(Instant, bool)> = None;
+    let mut cal_step: u8 = 0; // 0=idle, 1=wait top-left, 2=wait bottom-right
+    let mut cal_p1: (u16, u16) = (0, 0);
+    let mut cal_raw_cur: Option<(u16, u16)> = None;
+    let mut cal_started = Instant::now();
+    let mut rate_1s = [0u16; 60];
+    let mut rate_1s_sum = 0u32;
+    let mut rate_1s_idx = 0usize;
+    let mut rate_1s_len = 0usize;
+    let mut rate_1m = [0u16; 60];
+    let mut rate_1m_idx = 0usize;
+    let mut rate_1m_len = 0usize;
     let mut boot_was_low = boot_btn.is_low();
     let mut ldr_pct: u8 = cfg.brightness.clamp(1, 100);
     let mut cli_buf: String<192> = String::new();
@@ -1995,12 +2101,64 @@ async fn main(spawner: Spawner) -> ! {
         }
         boot_was_low = boot_low;
 
-        // Touch gestures: wake sleeping screen; bottom bar switches tabs;
-        // long-press (>=750ms) sleeps screen; double-tap top header triggers Identify;
-        // double-tap body cycles tabs.
-        if last_touch.elapsed() >= Duration::from_millis(40) {
-            last_touch = Instant::now();
-            if let Some((tx, ty)) = touch.poll(cfg.flip_display) {
+        // 2-point touchscreen calibration trigger & state machine
+        if TOUCH_CAL_REQ.swap(false, Ordering::AcqRel) {
+            cal_step = 1;
+            cal_raw_cur = None;
+            cal_started = now;
+            if !screen_on {
+                set_screen(true, &mut screen_on, &mut last_activity, &snap, &mut prev_snap, &mut display);
+            }
+            let _ = draw_touch_cal_target(&mut display, 1, snap.accent);
+        }
+
+        // Touch gestures / calibration
+        if now.saturating_duration_since(last_touch) >= Duration::from_millis(40) {
+            last_touch = now;
+            if cal_step > 0 {
+                if now.saturating_duration_since(cal_started) >= Duration::from_secs(15) {
+                    cal_step = 0;
+                    cal_raw_cur = None;
+                    let _ = draw_full(&mut display, &snap);
+                    prev_snap = Some(snap.clone());
+                } else if let Some(raw) = touch.poll_raw() {
+                    let logical = if cfg.flip_display {
+                        (4095 - raw.0, 4095 - raw.1)
+                    } else {
+                        raw
+                    };
+                    cal_raw_cur = Some(logical);
+                    touch_last_seen = now;
+                } else if let Some(pt) = cal_raw_cur.take() {
+                    if now.saturating_duration_since(touch_last_seen) >= Duration::from_millis(60) {
+                        if cal_step == 1 {
+                            cal_p1 = pt;
+                            cal_step = 2;
+                            cal_started = now;
+                            let _ = draw_touch_cal_target(&mut display, 2, snap.accent);
+                        } else {
+                            let dx = pt.0 as i32 - cal_p1.0 as i32;
+                            let dy = pt.1 as i32 - cal_p1.1 as i32;
+                            if dx > 400 && dy > 400 {
+                                let x_min = (cal_p1.0 as i32 - dx * 20 / 280).clamp(0, 4000) as u16;
+                                let x_max = (pt.0 as i32 + dx * 20 / 280).clamp(x_min as i32 + 100, 4095) as u16;
+                                let y_min = (cal_p1.1 as i32 - dy * 20 / 200).clamp(0, 4000) as u16;
+                                let y_max = (pt.1 as i32 + dy * 20 / 200).clamp(y_min as i32 + 100, 4095) as u16;
+                                cfg.touch_cal = [x_min, x_max, y_min, y_max];
+                                CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                                info!("Touch calibrated: {:?}", cfg.touch_cal);
+                            } else {
+                                warn!("Touch calibration rejected (points too close)");
+                            }
+                            cal_step = 0;
+                            let _ = draw_full(&mut display, &snap);
+                            prev_snap = Some(snap.clone());
+                        }
+                    } else {
+                        cal_raw_cur = Some(pt);
+                    }
+                }
+            } else if let Some((tx, ty)) = touch.poll(cfg.touch_cal, cfg.flip_display) {
                 touch_last_seen = Instant::now();
                 last_activity = Instant::now();
                 if !screen_on {
@@ -2287,6 +2445,56 @@ async fn main(spawner: Spawner) -> ! {
             snap.history_khs.rotate_left(1);
             snap.history_khs[23] = snap.total_khs as u16;
 
+            // Rolling 1m / 15m / 1h hashrate rings + estimated time-to-share (TTS)
+            let cur_khs_u16 = (snap.total_khs + 0.5) as u16;
+            rate_1s_sum = rate_1s_sum - (rate_1s[rate_1s_idx] as u32) + (cur_khs_u16 as u32);
+            rate_1s[rate_1s_idx] = cur_khs_u16;
+            rate_1s_idx = (rate_1s_idx + 1) % 60;
+            if rate_1s_len < 60 {
+                rate_1s_len += 1;
+            }
+            let rate_1m_khs = (rate_1s_sum as f32) / (rate_1s_len as f32);
+            if rate_1s_idx == 0 {
+                rate_1m[rate_1m_idx] = (rate_1m_khs + 0.5) as u16;
+                rate_1m_idx = (rate_1m_idx + 1) % 60;
+                if rate_1m_len < 60 {
+                    rate_1m_len += 1;
+                }
+            }
+            let avg_last_mins = |n: usize, r_arr: &[u16; 60], idx: usize, len: usize| -> f32 {
+                let cnt = n.min(len);
+                if cnt == 0 {
+                    return rate_1m_khs;
+                }
+                let mut sum = 0u32;
+                for k in 1..=cnt {
+                    sum += r_arr[(idx + 60 - k) % 60] as u32;
+                }
+                (sum as f32) / (cnt as f32)
+            };
+            let rate_15m_khs = avg_last_mins(15, &rate_1m, rate_1m_idx, rate_1m_len);
+            let rate_1h_khs = avg_last_mins(60, &rate_1m, rate_1m_idx, rate_1m_len);
+            let tts_secs = if snap.total_khs > 0.0 && snap.pool_diff > 0.0 {
+                let est = (snap.pool_diff * 4_294_967.296) / (snap.total_khs as f64);
+                est.clamp(0.0, u32::MAX as f64) as u32
+            } else {
+                0
+            };
+            let hstats = esp_alloc::HEAP.stats();
+            let heap_free = hstats.size.saturating_sub(hstats.current_usage) as u32;
+            let heap_min_free = hstats.size.saturating_sub(hstats.max_usage) as u32;
+            snap.wifi_rssi = WIFI_RSSI.load(Ordering::Relaxed);
+            snap.failover_retry_s = if snap.using_backup {
+                FAILOVER_RETRY_S.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            snap.tts_secs = tts_secs;
+            critical_section::with(|cs| {
+                snap.last_share_err = LAST_SHARE_ERR.borrow(cs).borrow().clone();
+                snap.failover_reason = FAILOVER_REASON.borrow(cs).borrow().clone();
+            });
+
             let tel_snap = WebTelemetry {
                 hostname: snap.hostname.clone(),
                 worker: snap.worker.clone(),
@@ -2325,7 +2533,16 @@ async fn main(spawner: Spawner) -> ! {
                 invert_colors: cfg.invert_colors,
                 temp_c: snap.temp_c,
                 thermal_throttle: snap.thermal_throttle,
-                heap_free: esp_alloc::HEAP.free() as u32,
+                heap_free,
+                heap_min_free,
+                wifi_rssi: snap.wifi_rssi,
+                rate_1m_khs,
+                rate_15m_khs,
+                rate_1h_khs,
+                tts_secs,
+                last_share_err: snap.last_share_err.clone(),
+                failover_reason: snap.failover_reason.clone(),
+                failover_retry_s: snap.failover_retry_s,
             };
             critical_section::with(|cs| {
                 *SHARED_TELEMETRY.borrow(cs).borrow_mut() = Some(tel_snap);
@@ -2344,6 +2561,7 @@ async fn main(spawner: Spawner) -> ! {
 
             if screen_on
                 && ota_prev_pct == 255
+                && cal_step == 0
                 && now.saturating_duration_since(last_disp).as_millis() >= 2000
             {
                 last_disp = now;

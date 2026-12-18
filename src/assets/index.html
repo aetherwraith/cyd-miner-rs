@@ -100,6 +100,8 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <span id="ota" class="slot-b">slot: --</span>
     <span id="tmp" class="slot-b">--&deg;C</span>
     <span id="up" class="meta">0s</span>
+    <a class="nav-btn" href="/api/logs" target="_blank">Logs</a>
+    <a class="nav-btn" href="/metrics" target="_blank">Metrics</a>
     <a class="nav-btn" href="/update">OTA Update</a>
   </div>
 </header>
@@ -174,6 +176,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
       <button type="submit">Save &amp; Apply</button>
       <button type="button" class="sec" onclick="ident()">Identify LED</button>
       <button type="button" class="sec" id="scrBtn" onclick="toggleScr()">Screen</button>
+      <button type="button" class="sec" onclick="calTouch()">Cal Touch</button>
       <button type="button" class="sec" onclick="exportCfg()">Export JSON</button>
       <button type="button" class="sec" onclick="$('imp').click()">Import JSON</button>
       <input id="imp" type="file" accept=".json,application/json" style="display:none">
@@ -204,6 +207,7 @@ function drawSpark(){
   }).join(' ');
   s.innerHTML='<polyline fill="none" stroke="var(--cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="'+pts+'"/>';
 }
+function fmtDur(s){if(!s)return'';if(s<60)return s+'s';if(s<3600)return Math.round(s/60)+'m';if(s<86400)return(s/3600).toFixed(1)+'h';return Math.round(s/86400)+'d';}
 function applyTel(d){
   if(d.accent)document.documentElement.style.setProperty('--cyan',d.accent);
   const cn=(d.coin||'btc').toUpperCase();
@@ -215,16 +219,17 @@ function applyTel(d){
   }else{$('btc').textContent=cn+' --'+(d.block_height?' \u2022 #'+d.block_height:'')+fee;}
   $('wk').textContent=d.hostname;
   const pill=$('st');pill.className='pill'+(d.pool_connected?(d.using_backup?' bk':''):' off');
-  $('st_t').textContent=d.pool_connected?(d.using_backup?'BACKUP':'POOL'):'OFFLINE';
-  $('ota').textContent='slot: '+(d.ota_slot||'factory')+(d.night_dimming?' \u2022 NIGHT':'');
-  $('tmp').textContent=(d.temp_c?d.temp_c.toFixed(0)+'C':'--C')+(d.thermal_throttle?' HOT!':'');
+  $('st_t').textContent=d.pool_connected?(d.using_backup?'BACKUP'+(d.failover_retry_s?' '+d.failover_retry_s+'s':''):'POOL'):'OFFLINE';
+  $('ota').textContent='slot: '+(d.ota_slot||'factory')+(d.wifi_rssi<0?' \u2022 '+d.wifi_rssi+'dBm':'')+(d.night_dimming?' \u2022 NIGHT':'');
+  $('tmp').textContent=(d.temp_c?d.temp_c.toFixed(0)+'C':'--C')+(d.thermal_throttle?' HOT!':'')+(d.heap_min_free?' \u2022 '+Math.round(d.heap_min_free/1024)+'K min':'');
   $('up').textContent=d.uptime_s+'s';
   $('scrBtn').textContent=d.screen_on?'Screen: ON':'Screen: OFF';
   $('hr').textContent=d.rate_khs>=1000?(d.rate_khs/1000).toFixed(2)+' MH/s':d.rate_khs.toFixed(1)+' KH/s';
-  $('sp').textContent='HW '+d.hw_khs.toFixed(1)+' / SW '+d.sw_khs.toFixed(1)+' KH/s';
+  $('sp').textContent='HW '+d.hw_khs.toFixed(0)+' / SW '+d.sw_khs.toFixed(0)+' | 1m:'+(d.rate_1m_khs||0).toFixed(0)+' 15m:'+(d.rate_15m_khs||0).toFixed(0)+' 1h:'+(d.rate_1h_khs||0).toFixed(0);
   hist.push(d.rate_khs);if(hist.length>24)hist.shift();drawSpark();
   $('sh').textContent=d.shares_ok+'/'+d.shares_rej+(d.shares_stale?'/'+d.shares_stale:'');
-  $('pd').textContent='diff '+(d.pool_diff<10?d.pool_diff.toFixed(2):Math.round(d.pool_diff))+(d.pool_ping_ms?' ('+d.pool_ping_ms+'ms)':'');
+  const tts=d.tts_secs?' \u2022 ~'+fmtDur(d.tts_secs):'';
+  $('pd').textContent='diff '+(d.pool_diff<10?d.pool_diff.toFixed(2):Math.round(d.pool_diff))+(d.pool_ping_ms?' '+d.pool_ping_ms+'ms':'')+tts+(d.last_share_err?' ['+d.last_share_err+']':'');
   $('sb').textContent=d.session_best.toFixed(2);
   $('ab').textContent='all '+d.best_diff.toFixed(2)+(d.blocks_found?' \u2022 BLK:'+d.blocks_found:'');
   $('jb').textContent='#'+d.jobs;
@@ -380,6 +385,7 @@ $('imp').onchange=async e=>{
   e.target.value='';
 };
 async function toggleScr(){try{const r=await fetch('/api/screen',{method:'POST'});if(r.ok){const d=await r.json();$('scrBtn').textContent=d.screen_on?'Screen: ON':'Screen: OFF';}}catch(e){}}
+async function calTouch(){try{const r=await fetch('/api/touch/calibrate',{method:'POST'});$('msg').textContent=r.ok?'Tap corners on CYD screen...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',4000);}
 async function ident(){try{const r=await fetch('/api/identify',{method:'POST'});$('msg').textContent=r.ok?'Identifying 10s...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',2500);}
 async function rebootDev(){try{const r=await fetch('/api/reboot',{method:'POST'});$('msg').textContent=r.ok?'Rebooting...':'Failed';}catch(e){$('msg').textContent='Error';}}
 async function resetDev(){if(!confirm('Factory reset WiFi & stats?'))return;try{const r=await fetch('/api/reset',{method:'POST'});$('msg').textContent=r.ok?'Resetting...':'Failed';}catch(e){$('msg').textContent='Error';}}

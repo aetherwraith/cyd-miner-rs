@@ -15,7 +15,7 @@ use heapless::String;
 use log::{info, warn};
 use rand_core::{CryptoRng, RngCore};
 
-struct HalRng(Rng);
+pub struct HalRng(pub Rng);
 
 impl RngCore for HalRng {
     fn next_u32(&mut self) -> u32 {

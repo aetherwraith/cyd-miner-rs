@@ -59,6 +59,15 @@ pub struct WebTelemetry {
     pub temp_c: f32,
     pub thermal_throttle: bool,
     pub heap_free: u32,
+    pub heap_min_free: u32,
+    pub wifi_rssi: i8,
+    pub rate_1m_khs: f32,
+    pub rate_15m_khs: f32,
+    pub rate_1h_khs: f32,
+    pub tts_secs: u32,
+    pub last_share_err: String<64>,
+    pub failover_reason: String<32>,
+    pub failover_retry_s: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -135,6 +144,7 @@ pub struct ConfigPatch {
     pub led_screen_off: Option<bool>,
     #[serde(alias = "tempLimit")]
     pub temp_limit: Option<u8>,
+    pub touch_cal: Option<[u16; 4]>,
 }
 
 #[derive(Deserialize, Default)]
@@ -156,6 +166,12 @@ struct PoolTestReq {
 }
 
 #[derive(Deserialize)]
+struct OtaUrlReq {
+    url: String<160>,
+    sha256: Option<String<72>>,
+}
+
+#[derive(Deserialize)]
 struct ScreenReq {
     on: Option<bool>,
 }
@@ -165,6 +181,7 @@ pub enum WebAction {
     Preview(PreviewPatch),
     SetScreen(bool),
     Identify,
+    CalibrateTouch,
     Reboot,
     FactoryReset,
 }
@@ -233,9 +250,12 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<2048>) {
     write_json_str(out, &t.ip_str);
     let _ = write!(
         out,
-        ",\"uptime_s\":{},\"rate_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"net_diff\":{:.0},\"blocks_found\":{},\"pool_ping_ms\":{},\"jobs\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"heap_free\":{},\"pool_host\":",
+        ",\"uptime_s\":{},\"rate_khs\":{:.1},\"rate_1m_khs\":{:.1},\"rate_15m_khs\":{:.1},\"rate_1h_khs\":{:.1},\"hw_khs\":{:.1},\"sw_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"session_best\":{:.3},\"best_diff\":{:.3},\"pool_diff\":{:.1},\"net_diff\":{:.0},\"blocks_found\":{},\"pool_ping_ms\":{},\"tts_secs\":{},\"jobs\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"heap_free\":{},\"heap_min_free\":{},\"wifi_rssi\":{},\"failover_retry_s\":{},\"last_share_err\":",
         t.uptime_secs,
         t.total_khs,
+        t.rate_1m_khs,
+        t.rate_15m_khs,
+        t.rate_1h_khs,
         t.hw_khs,
         t.sw_khs,
         t.shares_ok,
@@ -247,11 +267,19 @@ pub fn format_status_json(t: &WebTelemetry, out: &mut String<2048>) {
         t.net_diff,
         t.blocks_found,
         t.pool_ping_ms,
+        t.tts_secs,
         t.jobs_recv,
         t.temp_c,
         t.thermal_throttle,
-        t.heap_free
+        t.heap_free,
+        t.heap_min_free,
+        t.wifi_rssi,
+        t.failover_retry_s
     );
+    write_json_str(out, &t.last_share_err);
+    let _ = out.push_str(",\"failover_reason\":");
+    write_json_str(out, &t.failover_reason);
+    let _ = out.push_str(",\"pool_host\":");
     write_json_str(out, &t.pool_host);
     let _ = write!(
         out,
@@ -343,11 +371,15 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut String<2048>) {
     write_json_str(out, &cfg.led_mode);
     let _ = write!(
         out,
-        ",\"led_color\":\"#{:06x}\",\"led_brightness\":{},\"led_screen_off\":{},\"temp_limit\":{}}}",
+        ",\"led_color\":\"#{:06x}\",\"led_brightness\":{},\"led_screen_off\":{},\"temp_limit\":{},\"touch_cal\":[{},{},{},{}]}}",
         cfg.led_color & 0x00FF_FFFF,
         cfg.led_brightness,
         cfg.led_screen_off,
-        cfg.temp_limit
+        cfg.temp_limit,
+        cfg.touch_cal[0],
+        cfg.touch_cal[1],
+        cfg.touch_cal[2],
+        cfg.touch_cal[3]
     );
 }
 
@@ -588,6 +620,11 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> (bool, 
     if let Some(v) = patch.temp_limit {
         cfg.temp_limit = v.min(95);
     }
+    if let Some(cal) = patch.touch_cal {
+        if cal[1] > cal[0] && cal[3] > cal[2] && cal[1] <= 4095 && cal[3] <= 4095 {
+            cfg.touch_cal = cal;
+        }
+    }
 
     (wifi_changed, pool_changed)
 }
@@ -605,6 +642,51 @@ fn extract_req_body<'a>(req_buf: &'a [u8], total: usize, cl_hdr: usize) -> Resul
         total
     };
     core::str::from_utf8(&req_buf[hdr_end..body_end]).map_err(|_| false)
+}
+
+fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    let clean = hex.trim().trim_start_matches("0x").trim_start_matches("0X");
+    if clean.len() != 64 {
+        return None;
+    }
+    crate::stratum::hex_to_bytes(clean, &mut out)
+        .ok()
+        .filter(|&n| n == 32)
+        .map(|_| out)
+}
+
+fn format_metrics_prom(t: &WebTelemetry, out: &mut String<2048>) {
+    out.clear();
+    let _ = write!(
+        out,
+        "# TYPE cyd_hashrate_khs gauge\ncyd_hashrate_khs {:.1}\ncyd_hashrate_1m_khs {:.1}\ncyd_hashrate_15m_khs {:.1}\ncyd_hashrate_1h_khs {:.1}\n\
+         # TYPE cyd_shares_total counter\ncyd_shares_total{{result=\"accepted\"}} {}\ncyd_shares_total{{result=\"rejected\"}} {}\ncyd_shares_total{{result=\"stale\"}} {}\n\
+         # TYPE cyd_best_diff gauge\ncyd_best_diff {:.3}\ncyd_pool_diff {:.1}\ncyd_pool_ping_ms {}\ncyd_tts_seconds {}\n\
+         # TYPE cyd_temp_celsius gauge\ncyd_temp_celsius {:.1}\ncyd_thermal_throttle {}\n\
+         # TYPE cyd_heap_free_bytes gauge\ncyd_heap_free_bytes {}\ncyd_heap_min_free_bytes {}\n\
+         # TYPE cyd_wifi_rssi_dbm gauge\ncyd_wifi_rssi_dbm {}\ncyd_pool_connected {}\n\
+         # TYPE cyd_blocks_found counter\ncyd_blocks_found {}\ncyd_uptime_seconds {}\n",
+        t.total_khs,
+        t.rate_1m_khs,
+        t.rate_15m_khs,
+        t.rate_1h_khs,
+        t.shares_ok,
+        t.shares_rej,
+        t.shares_stale,
+        t.best_diff,
+        t.pool_diff,
+        t.pool_ping_ms,
+        t.tts_secs,
+        t.temp_c,
+        u8::from(t.thermal_throttle),
+        t.heap_free,
+        t.heap_min_free,
+        t.wifi_rssi,
+        u8::from(t.pool_connected),
+        t.blocks_found,
+        t.uptime_secs
+    );
 }
 
 fn format_cities_json(out: &mut String<2048>) {
@@ -654,20 +736,22 @@ async fn write_http_response(
     write_http_response_inner(sock, status, content_type, false, body).await;
 }
 
-pub async fn run_http_server<F, C, S, G, H>(
+pub async fn run_http_server<F, C, S, G, H, U>(
     stack: Stack<'static>,
     get_tel: F,
     get_cfg: C,
     get_scan: S,
     mut on_action: G,
     mut on_ota: H,
+    mut on_ota_url: U,
 ) -> !
 where
     F: Fn() -> WebTelemetry,
     C: Fn() -> MinerConfig,
     S: Fn() -> String<512>,
     G: FnMut(WebAction),
-    H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>) -> Result<usize, &'static str>,
+    H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>, Option<[u8; 32]>) -> Result<usize, &'static str>,
+    U: AsyncFnMut(&str, Option<[u8; 32]>) -> Result<usize, &'static str>,
 {
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 1024];
@@ -775,6 +859,27 @@ where
                     )
                     .await;
                 }
+                ("GET", "/metrics") => {
+                    let tel = get_tel();
+                    format_metrics_prom(&tel, &mut json_buf);
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        json_buf.as_bytes(),
+                    )
+                    .await;
+                }
+                ("GET", "/api/logs") => {
+                    crate::logs::read_logs(&mut json_buf);
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        json_buf.as_bytes(),
+                    )
+                    .await;
+                }
                 ("GET", "/api/cities") => {
                     format_cities_json(&mut json_buf);
                     write_http_response(
@@ -872,7 +977,9 @@ where
                             let _ = b_buf.push_str(b);
                         }
                         let b_opt = if b_buf.is_empty() { None } else { Some(b_buf.as_str()) };
-                        match on_ota(&mut sock, &req_buf[hdr_end..total], cl, b_opt).await {
+                        let sha_opt = crate::find_http_header(&req_buf[..hdr_end], "x-firmware-sha256")
+                            .and_then(parse_sha256_hex);
+                        match on_ota(&mut sock, &req_buf[hdr_end..total], cl, b_opt, sha_opt).await {
                             Ok(written) => {
                                 json_buf.clear();
                                 let _ = write!(json_buf, "{{\"ok\":true,\"written\":{}}}", written);
@@ -908,6 +1015,34 @@ where
                         )
                         .await;
                     }
+                }
+                ("POST", "/api/ota_url") => {
+                    let body = extract_req_body(&req_buf, total, cl_hdr).unwrap_or("");
+                    let mut unesc = [0u8; 160];
+                    if let Ok((req, _)) = serde_json_core::from_str_escaped::<OtaUrlReq>(body, &mut unesc) {
+                        let sha_opt = req.sha256.as_deref().and_then(parse_sha256_hex);
+                        match on_ota_url(req.url.as_str(), sha_opt).await {
+                            Ok(written) => {
+                                json_buf.clear();
+                                let _ = write!(json_buf, "{{\"ok\":true,\"written\":{}}}", written);
+                                write_http_response(&mut sock, "200 OK", "application/json", json_buf.as_bytes()).await;
+                                sock.close();
+                                Timer::after(Duration::from_millis(300)).await;
+                                on_action(WebAction::Reboot);
+                            }
+                            Err(msg) => {
+                                json_buf.clear();
+                                let _ = write!(json_buf, "{{\"ok\":false,\"error\":\"{}\"}}", msg);
+                                write_http_response(&mut sock, "500 Internal Server Error", "application/json", json_buf.as_bytes()).await;
+                            }
+                        }
+                    } else {
+                        write_http_response(&mut sock, "400 Bad Request", "application/json", b"{\"ok\":false,\"error\":\"invalid json\"}").await;
+                    }
+                }
+                ("POST", "/api/touch/calibrate") => {
+                    on_action(WebAction::CalibrateTouch);
+                    write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}").await;
                 }
                 ("POST", "/api/pools/test") => {
                     let body = extract_req_body(&req_buf, total, cl_hdr).unwrap_or("");

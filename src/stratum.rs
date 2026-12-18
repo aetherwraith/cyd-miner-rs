@@ -106,7 +106,7 @@ pub enum StratumEvent {
     ConfigureOk { version_mask: u32 },
     SubscribeOk(SubscribeInfo),
     SetExtranonce(SubscribeInfo),
-    ShareReply { id: u32, accepted: bool, stale: bool },
+    ShareReply { id: u32, accepted: bool, stale: bool, error: Option<String<64>> },
     SetDifficulty(f64),
     Notify(StratumJob),
     Ping { id: Option<u32> },
@@ -375,10 +375,12 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
         let accepted = find_json_bool(trimmed, "\"result\"") == Some(true)
             && !has_non_null_error(trimmed);
         let stale = !accepted && has_stale_error(trimmed);
+        let error = if accepted { None } else { extract_error_msg(trimmed) };
         return StratumEvent::ShareReply {
             id: id_val,
             accepted,
             stale,
+            error,
         };
     }
 
@@ -390,6 +392,33 @@ fn has_stale_error(s: &str) -> bool {
     b.windows(5).any(|w| w.eq_ignore_ascii_case(b"stale"))
         || b.windows(13).any(|w| w.eq_ignore_ascii_case(b"job not found"))
         || b.windows(7).any(|w| w.eq_ignore_ascii_case(b"expired"))
+}
+
+fn extract_error_msg(s: &str) -> Option<String<64>> {
+    let v = find_json_val(s, "\"error\"")?;
+    if v.starts_with("null") || v.starts_with("false") {
+        return None;
+    }
+    if v.starts_with('"') {
+        let mut cur = v;
+        if let Some(msg) = next_quoted_str(&mut cur) {
+            if !msg.is_empty() {
+                return Some(crate::hstr(msg));
+            }
+        }
+    } else if let Some(arr) = find_balanced_array(v) {
+        let mut cur = arr;
+        if let Some(msg) = next_quoted_str(&mut cur) {
+            if !msg.is_empty() {
+                return Some(crate::hstr(msg));
+            }
+        }
+        let compact = arr.trim_matches(['[', ']', ' ']);
+        if !compact.is_empty() {
+            return Some(crate::hstr(compact));
+        }
+    }
+    Some(crate::hstr("rejected"))
 }
 
 fn find_json_val<'a>(s: &'a str, key: &str) -> Option<&'a str> {

@@ -73,11 +73,11 @@ A focused, progressive roadmap to bring **`cyd-miner-rs`** (`no_std` Rust on `ES
 - [x] **Thermal Guard, Watchdog & Power-Safe Persistence:** `tempLimit` thermal auto-dim/throttle threshold, `esp_hal` hardware `Wdt` watchdog, ping-pong dual-sector config flash (`0x3F0000`/`0x3F1000`) for power-loss safety, `saveStatsToNVS` periodic persistence, and separate `shares_stale` counter.
 - [x] **Deep Hardening & Optimisations (`v0.8.1`):** Instant `ctx.run` Core 1 abort (`~1µs` flash-park/job switch), OTA-safe `TIMG1` WDT/`SHARED_FLASH` lock isolation, non-blocking ESP32 TSENS (`tsens_clk_gated` + `force_xpd_sar`), `client.reconnect`/BIP-310/`set_extranonce`/190s TCP fixes, wait-free `CsMutex` share/config synchronization, daily `SolarCache`, differential sparkline updates, and `/api/cities` single-source preset serving.
 
-### `v0.9.0` — Fleet Observability, DMA & Diagnostics
+### `v0.9.0` — Fleet Observability, DMA & Diagnostics (Done ✅)
 - [x] **Stratum Inactivity Watchdog:** Track `last_rx` in `stratum_task` and trigger reconnect/backup failover after 180s of silence on half-open TCP drops.
-- [ ] **Share Rejection Reason & Live `[INFO]` Tab:** Parse `"error"` text on rejected shares (`last_share_err` in `/api/status`), surface backup failover reason + primary retry countdown, and show live `pool_ping_ms`, WiFi RSSI, acceptance `%`, and version on the CYD `[INFO]` tab.
-- [ ] **Prometheus `/metrics`, Heap Stats & `/api/logs`:** Lightweight Prometheus scrape endpoint, `esp_alloc::HEAP.stats()` free/min-free telemetry, rolling 1m/15m/1h hashrates + estimated time-to-share (`TTS`), and an in-memory log ring buffer for headless debugging.
-- [ ] **Hardware & OTA Extensions:** DMA SPI (`SpiDma`) for Core 0 display transfers, optional `X-Firmware-Sha256` OTA integrity verification + pull-based `/api/ota_url`, and 2-point `XPT2046` touch calibration persistence.
+- [x] **Share Rejection Reason & Live `[INFO]` Tab:** Parse `"error"` text on rejected shares (`last_share_err` in `/api/status`), surface backup failover reason + primary retry countdown, and show live `pool_ping_ms`, WiFi RSSI, acceptance `%`, and version on the CYD `[INFO]` tab.
+- [x] **Prometheus `/metrics`, Heap Stats & `/api/logs`:** Lightweight Prometheus scrape endpoint, `esp_alloc::HEAP.stats()` free/min-free telemetry, rolling 1m/15m/1h hashrates + estimated time-to-share (`TTS`), and an in-memory log ring buffer for headless debugging.
+- [x] **Hardware & OTA Extensions:** DMA SPI (`SpiDma`) for Core 0 display transfers, optional `X-Firmware-Sha256` OTA integrity verification + pull-based `/api/ota_url`, and 2-point `XPT2046` touch calibration persistence.
 
 ### `v0.10.0` — Autonomous Recovery, Dark-Room UX & Protocol Polish
 - [ ] **Boot-Loop Safe-Mode Guard (`rtc_fast`):** Count rapid crash/WDT reboots (`<15s` uptime x3) and automatically enter minimal Soft-AP recovery mode so bad config or network targets can't brick headless nodes.

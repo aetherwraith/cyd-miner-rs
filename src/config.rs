@@ -14,7 +14,7 @@ pub const CONFIG_FLASH_OFFSET_B: u32 = 0x3F_1000;
 const MAGIC_V1: [u8; 4] = *b"CYDR";
 const MAGIC_V2: [u8; 4] = *b"CYD2";
 const SCHEMA_VERSION: u16 = 1;
-const SECTOR_SIZE: usize = 3072;
+const SECTOR_SIZE: usize = 3584;
 
 static ACTIVE_SLOT: AtomicU8 = AtomicU8::new(0);
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -95,6 +95,10 @@ fn default_led_brightness() -> u8 {
 
 fn default_temp_limit() -> u8 {
     85
+}
+
+pub fn default_touch_cal() -> [u16; 4] {
+    [300, 3800, 300, 3800]
 }
 
 #[derive(Clone)]
@@ -201,6 +205,8 @@ pub struct MinerConfig {
     pub shares_rej_total: u32,
     #[serde(default)]
     pub shares_stale_total: u32,
+    #[serde(default = "default_touch_cal")]
+    pub touch_cal: [u16; 4],
 }
 
 impl Default for MinerConfig {
@@ -256,6 +262,7 @@ impl Default for MinerConfig {
             shares_ok_total: 0,
             shares_rej_total: 0,
             shares_stale_total: 0,
+            touch_cal: default_touch_cal(),
         }
     }
 }

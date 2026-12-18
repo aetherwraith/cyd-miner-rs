@@ -29,7 +29,12 @@ a:hover{color:var(--txt)}
   <div class="sub" id="slot">Checking OTA slot...</div>
   <form id="f">
     <input type="file" id="bin" accept=".bin" required>
+    <input type="text" id="sha" placeholder="Optional SHA-256 hex (64 chars)" style="width:100%;padding:9px 11px;border:1px solid var(--bd);border-radius:8px;background:rgba(6,9,16,.7);color:var(--txt);margin-bottom:10px;font-family:ui-monospace,monospace;font-size:12px">
     <button type="submit">Upload &amp; Flash</button>
+  </form>
+  <form id="fu" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--bd)">
+    <input type="url" id="url" placeholder="Or pull firmware URL (http:// or https://...)" style="width:100%;padding:9px 11px;border:1px solid var(--bd);border-radius:8px;background:rgba(6,9,16,.7);color:var(--txt);margin-bottom:10px;font-family:ui-monospace,monospace;font-size:12px">
+    <button type="submit">Pull &amp; Flash URL</button>
   </form>
   <div class="bar"><div class="fill" id="pg"></div></div>
   <div id="st">Select firmware.bin (ESP32)</div>
@@ -38,7 +43,7 @@ a:hover{color:var(--txt)}
 <script>
 fetch('/api/system/update').then(r=>r.json()).then(d=>{
   document.getElementById('slot').textContent='Active slot: '+d.slot+' | Version: '+d.version+(d.hasDualOta?'':' (No Dual-OTA)');
-  if(!d.hasDualOta){document.querySelector('#f button').disabled=true;document.getElementById('st').textContent='OTA disabled: single-partition layout';}
+  if(!d.hasDualOta){document.querySelectorAll('button').forEach(b=>b.disabled=true);document.getElementById('st').textContent='OTA disabled: single-partition layout';}
 }).catch(()=>{});
 document.getElementById('f').onsubmit=e=>{
   e.preventDefault();
@@ -50,6 +55,8 @@ document.getElementById('f').onsubmit=e=>{
   const fd=new FormData();fd.append('update',file,file.name);
   const xhr=new XMLHttpRequest();
   xhr.open('POST','/update',true);
+  const sha=document.getElementById('sha').value.trim();
+  if(sha)xhr.setRequestHeader('X-Firmware-Sha256',sha);
   xhr.upload.onprogress=ev=>{if(ev.lengthComputable){const p=Math.round((ev.loaded/ev.total)*100);pg.style.width=p+'%';st.textContent='Flashing... '+p+'%';}};
   xhr.onload=()=>{
     if(xhr.status===200){pg.style.width='100%';st.textContent='Success! Rebooting (redirecting in 8s)...';setTimeout(()=>location.href='/',8000);}
@@ -57,6 +64,19 @@ document.getElementById('f').onsubmit=e=>{
   };
   xhr.onerror=()=>{btn.disabled=false;st.textContent='Upload error';};
   xhr.send(fd);
+};
+document.getElementById('fu').onsubmit=async e=>{
+  e.preventDefault();
+  const url=document.getElementById('url').value.trim();if(!url)return;
+  const st=document.getElementById('st'),pg=document.getElementById('pg');
+  st.textContent='Pulling firmware from URL...';pg.style.width='25%';
+  const sha=document.getElementById('sha').value.trim();
+  try{
+    const r=await fetch('/api/ota_url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sha?{url,sha256:sha}:{url})});
+    const d=await r.json();
+    if(r.ok&&d.ok){pg.style.width='100%';st.textContent='Pulled '+d.written+'B! Rebooting...';setTimeout(()=>location.href='/',8000);}
+    else{pg.style.width='0%';st.textContent='Failed: '+(d.error||r.status);}
+  }catch(ex){pg.style.width='0%';st.textContent='Pull OTA error';}
 };
 </script>
 </body>
