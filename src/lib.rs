@@ -16,6 +16,13 @@ pub mod web;
 use embassy_net::dns::DnsQueryType;
 use embassy_net::{IpAddress, Stack};
 
+/// Construct a bounded `heapless::String` truncated safely at char boundaries.
+pub fn hstr<const N: usize>(s: &str) -> heapless::String<N> {
+    let mut out = heapless::String::new();
+    let _ = out.push_str(prefix_chars(s, N));
+    out
+}
+
 /// Return at most `max_chars` Unicode scalar values from `s` without ever splitting UTF-8.
 pub fn prefix_chars(s: &str, max_chars: usize) -> &str {
     match s.char_indices().nth(max_chars) {
@@ -27,24 +34,23 @@ pub fn prefix_chars(s: &str, max_chars: usize) -> &str {
 /// Write a JSON-escaped string (without surrounding quotes) into any `core::fmt::Write`.
 pub fn write_json_escaped(out: &mut impl core::fmt::Write, s: &str) {
     for c in s.chars() {
-        match c {
-            '"' => {
-                let _ = out.write_str("\\\"");
-            }
-            '\\' => {
-                let _ = out.write_str("\\\\");
-            }
-            c if (c as u32) < 0x20 => {}
-            c => {
-                let _ = out.write_char(c);
-            }
+        let res = match c {
+            '"' => out.write_str("\\\""),
+            '\\' => out.write_str("\\\\"),
+            c if (c as u32) < 0x20 => Ok(()),
+            c => out.write_char(c),
+        };
+        if res.is_err() {
+            break;
         }
     }
 }
 
 /// Write a quoted JSON-escaped string into any `core::fmt::Write`.
 pub fn write_json_str(out: &mut impl core::fmt::Write, s: &str) {
-    let _ = out.write_char('"');
+    if out.write_char('"').is_err() {
+        return;
+    }
     write_json_escaped(out, s);
     let _ = out.write_char('"');
 }
@@ -57,14 +63,15 @@ pub fn find_http_header_end(buf: &[u8]) -> Option<usize> {
 /// Case-insensitively find an HTTP header value by `name` (without trailing `:`).
 pub fn find_http_header<'a>(hdr_bytes: &'a [u8], name: &str) -> Option<&'a str> {
     let name_b = name.as_bytes();
-    let s = core::str::from_utf8(hdr_bytes).ok()?;
-    for line in s.lines() {
-        let lb = line.as_bytes();
-        if lb.len() > name_b.len()
-            && lb[..name_b.len()].eq_ignore_ascii_case(name_b)
-            && lb[name_b.len()] == b':'
+    for raw_line in hdr_bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.len() > name_b.len()
+            && line[..name_b.len()].eq_ignore_ascii_case(name_b)
+            && line[name_b.len()] == b':'
         {
-            return Some(line[name_b.len() + 1..].trim());
+            return core::str::from_utf8(&line[name_b.len() + 1..])
+                .ok()
+                .map(|s| s.trim());
         }
     }
     None

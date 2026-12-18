@@ -414,6 +414,102 @@ pub fn sun_night_fraction(utc_secs: u32, lat_deg: f64, lon_deg: f64, fade_mins: 
     if since_rise < day_len { 0.0 } else { 1.0 }
 }
 
+/// Daily sunrise/sunset cache avoiding repeated soft-float `f64` trig calls on tick updates.
+pub struct SolarCache {
+    day: i64,
+    lat_milli: i32,
+    lon_milli: i32,
+    state: u8,
+    sunrise_min: f64,
+    sunset_min: f64,
+}
+
+impl Default for SolarCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SolarCache {
+    pub const fn new() -> Self {
+        Self {
+            day: i64::MIN,
+            lat_milli: 0,
+            lon_milli: 0,
+            state: 0,
+            sunrise_min: 0.0,
+            sunset_min: 0.0,
+        }
+    }
+
+    pub fn night_fraction(&mut self, utc_secs: u32, lat_deg: f64, lon_deg: f64, fade_mins: u8) -> f32 {
+        let days = (utc_secs as i64).div_euclid(86_400);
+        let tod_secs = (utc_secs as i64).rem_euclid(86_400);
+        let lat_m = (lat_deg * 1000.0) as i32;
+        let lon_m = (lon_deg * 1000.0) as i32;
+
+        if self.state == 0 || self.day != days || self.lat_milli != lat_m || self.lon_milli != lon_m {
+            self.day = days;
+            self.lat_milli = lat_m;
+            self.lon_milli = lon_m;
+            let (_, _, _, yday, _) = civil_from_days(days);
+            let lat = lat_deg.clamp(-89.9, 89.9);
+            let gamma = (TAU / 365.0) * (yday as f64);
+            let (sg1, cg1) = sin_cos_f64(gamma);
+            let (sg2, cg2) = sin_cos_f64(2.0 * gamma);
+            let (sg3, cg3) = sin_cos_f64(3.0 * gamma);
+
+            let eq_time = 229.18
+                * (0.000075 + 0.001868 * cg1 - 0.032077 * sg1 - 0.014615 * cg2 - 0.040849 * sg2);
+            let decl = 0.006918 - 0.399912 * cg1 + 0.070257 * sg1 - 0.006758 * cg2 + 0.000907 * sg2
+                - 0.002697 * cg3
+                + 0.00148 * sg3;
+
+            let lat_rad = lat * (PI / 180.0);
+            let (slat, clat) = sin_cos_f64(lat_rad);
+            let (sdecl, cdecl) = sin_cos_f64(decl);
+            let (_, czen) = sin_cos_f64(90.833 * (PI / 180.0));
+            let denom = clat * cdecl;
+            if denom.abs() < 1e-9 {
+                self.state = 2;
+            } else {
+                let ha_arg = czen / denom - (slat / clat) * (sdecl / cdecl);
+                if ha_arg <= -1.0 {
+                    self.state = 2;
+                } else if ha_arg >= 1.0 {
+                    self.state = 3;
+                } else {
+                    let ha_deg = acos_f64(ha_arg) * (180.0 / PI);
+                    let solar_noon = 720.0 - 4.0 * lon_deg - eq_time;
+                    self.sunrise_min = wrap_minutes(solar_noon - 4.0 * ha_deg);
+                    self.sunset_min = wrap_minutes(solar_noon + 4.0 * ha_deg);
+                    self.state = 1;
+                }
+            }
+        }
+
+        match self.state {
+            2 => 0.0,
+            3 => 1.0,
+            _ => {
+                let now = (tod_secs as f64) / 60.0;
+                let half = if fade_mins > 0 { (fade_mins as f64) * 0.5 } else { 0.5 };
+                let past_sunset = signed_minute_diff(now, self.sunset_min);
+                if past_sunset.abs() <= half {
+                    return (0.5 + past_sunset / (2.0 * half)).clamp(0.0, 1.0) as f32;
+                }
+                let past_sunrise = signed_minute_diff(now, self.sunrise_min);
+                if past_sunrise.abs() <= half {
+                    return (0.5 - past_sunrise / (2.0 * half)).clamp(0.0, 1.0) as f32;
+                }
+                let day_len = wrap_minutes(self.sunset_min - self.sunrise_min);
+                let since_rise = wrap_minutes(now - self.sunrise_min);
+                if since_rise < day_len { 0.0 } else { 1.0 }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

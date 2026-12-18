@@ -2,7 +2,7 @@
 
 extern crate alloc;
 
-use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt::Write;
 use embassy_net::Stack;
 use embassy_net::dns::DnsQueryType;
@@ -45,10 +45,39 @@ pub struct ChainStats {
     pub btc_price: u32,
 }
 
+fn is_chunked(hdr: &[u8]) -> bool {
+    crate::find_http_header(hdr, "transfer-encoding")
+        .is_some_and(|v| v.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked")))
+}
+
+fn chunked_body_complete(body: &[u8]) -> bool {
+    let mut r = 0usize;
+    while r < body.len() {
+        let Some(crlf) = body[r..].windows(2).position(|x| x == b"\r\n") else {
+            return false;
+        };
+        let Ok(line) = core::str::from_utf8(&body[r..r + crlf]) else {
+            return false;
+        };
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let Ok(sz) = usize::from_str_radix(hex, 16) else {
+            return false;
+        };
+        r += crlf + 2;
+        if sz == 0 {
+            return body[r..].windows(2).any(|w| w == b"\r\n");
+        }
+        if r + sz + 2 > body.len() {
+            return false;
+        }
+        r += sz + 2;
+    }
+    false
+}
+
 async fn read_http_response(
     tls: &mut TlsConnection<'_, TcpSocket<'_>, Aes128GcmSha256>,
     out: &mut [u8],
-    close_on_eof: bool,
 ) -> Option<usize> {
     let mut total = 0usize;
     let mut hdr_end_pos: Option<usize> = None;
@@ -59,36 +88,28 @@ async fn read_http_response(
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(n)) => {
                 total += n;
-                if !close_on_eof {
-                    if hdr_end_pos.is_none() {
-                        if let Some(hdr_end) = crate::find_http_header_end(&out[..total]) {
-                            hdr_end_pos = Some(hdr_end);
-                            let cl = crate::parse_content_length(&out[..hdr_end]);
-                            if cl > 0 {
-                                let end = hdr_end.saturating_add(cl);
-                                if end > out.len() {
-                                    return None;
-                                }
-                                target_end = Some(end);
-                            } else if crate::find_http_header(&out[..hdr_end], "transfer-encoding")
-                                .is_some_and(|v| {
-                                    v.as_bytes()
-                                        .windows(7)
-                                        .any(|w| w.eq_ignore_ascii_case(b"chunked"))
-                                })
-                            {
-                                chunked = true;
+                if hdr_end_pos.is_none() {
+                    if let Some(hdr_end) = crate::find_http_header_end(&out[..total]) {
+                        hdr_end_pos = Some(hdr_end);
+                        let cl = crate::parse_content_length(&out[..hdr_end]);
+                        if cl > 0 {
+                            let end = hdr_end.saturating_add(cl);
+                            if end > out.len() {
+                                return None;
                             }
+                            target_end = Some(end);
+                        } else if is_chunked(&out[..hdr_end]) {
+                            chunked = true;
                         }
                     }
-                    if let Some(end) = target_end {
-                        if total >= end {
-                            break;
-                        }
-                    } else if let Some(he) = hdr_end_pos {
-                        if chunked && out[he..total].windows(5).any(|w| w == b"0\r\n\r\n") {
-                            break;
-                        }
+                }
+                if let Some(end) = target_end {
+                    if total >= end {
+                        break;
+                    }
+                } else if let Some(he) = hdr_end_pos {
+                    if chunked && chunked_body_complete(&out[he..total]) {
+                        break;
                     }
                 }
             }
@@ -157,7 +178,7 @@ async fn https_fetch<F: FnMut(usize, &str)>(
             return;
         }
         let _ = tls.flush().await;
-        if let Some(n) = read_http_response(&mut tls, out, is_last).await {
+        if let Some(n) = read_http_response(&mut tls, out).await {
             if let Some(body) = extract_body(&mut out[..n]) {
                 on_resp(idx, body);
             }
@@ -198,8 +219,7 @@ fn extract_body(raw: &mut [u8]) -> Option<&str> {
     if !is_200 {
         return None;
     }
-    let chunked = crate::find_http_header(&raw[..pos], "transfer-encoding")
-        .is_some_and(|v| v.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked")));
+    let chunked = is_chunked(&raw[..pos]);
     let end = if chunked {
         decode_chunked_in_place(raw, pos, raw.len())?
     } else {
@@ -244,7 +264,7 @@ where
     P: Fn() -> bool,
     G: FnMut(ChainStats),
 {
-    let mut resp_buf = [0u8; 2048];
+    let mut resp_buf = [0u8; 3072];
     let mut stats = ChainStats::default();
     let mut last_cur = get_currency();
     let mut last_coin = get_coin();
@@ -277,9 +297,19 @@ where
         };
         let coin_upper = if coin == "bch" { "BCH" } else { "BTC" };
 
+        if is_paused() {
+            continue;
+        }
         {
-            let mut tls_rx = vec![0u8; 16384];
-            let mut tls_tx = vec![0u8; 1024];
+            let mut tls_rx = Vec::new();
+            let mut tls_tx = Vec::new();
+            if tls_rx.try_reserve_exact(16384).is_err() || tls_tx.try_reserve_exact(1024).is_err() {
+                warn!("TLS chain: low heap, skipping poll");
+                Timer::after(Duration::from_secs(10)).await;
+                continue;
+            }
+            tls_rx.resize(16384, 0);
+            tls_tx.resize(1024, 0);
 
             if coin == "bch" {
                 https_fetch(

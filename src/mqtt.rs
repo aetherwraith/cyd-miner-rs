@@ -150,22 +150,32 @@ async fn publish_ha_discovery(
         topic_buf.clear();
         let _ = write!(topic_buf, "homeassistant/sensor/{}/{}/config", node_id, key);
         payload_buf.clear();
-        let _ = write!(
-            payload_buf,
-            "{{\"name\":\"{}\",\"uniq_id\":\"{}_{}\",\"stat_t\":\"{}/state\",\"avty_t\":\"{}/status\",\"val_tpl\":\"{}\",\"stat_cla\":\"{}\"",
-            label, node_id, key, base_topic, base_topic, tmpl, st_cls
-        );
+        let _ = write!(payload_buf, "{{\"name\":\"{}\",\"uniq_id\":", label);
+        let mut uid: String<64> = String::new();
+        let _ = write!(uid, "{}_{}", node_id, key);
+        crate::write_json_str(payload_buf, &uid);
+        let mut t_s: String<64> = String::new();
+        let _ = write!(t_s, "{}/state", base_topic);
+        let _ = write!(payload_buf, ",\"stat_t\":");
+        crate::write_json_str(payload_buf, &t_s);
+        t_s.clear();
+        let _ = write!(t_s, "{}/status", base_topic);
+        let _ = write!(payload_buf, ",\"avty_t\":");
+        crate::write_json_str(payload_buf, &t_s);
+        let _ = write!(payload_buf, ",\"val_tpl\":\"{}\",\"stat_cla\":\"{}\"", tmpl, st_cls);
         if !unit.is_empty() {
             let _ = write!(payload_buf, ",\"unit_of_meas\":\"{}\"", unit);
         }
         if !dev_cls.is_empty() {
             let _ = write!(payload_buf, ",\"dev_cla\":\"{}\"", dev_cls);
         }
+        let _ = write!(payload_buf, ",\"dev\":{{\"ids\":[");
+        crate::write_json_str(payload_buf, node_id);
+        let _ = write!(payload_buf, "],\"name\":");
+        crate::write_json_str(payload_buf, node_id);
         let _ = write!(
             payload_buf,
-            ",\"dev\":{{\"ids\":[\"{}\"],\"name\":\"{}\",\"mdl\":\"ESP32-2432S028R\",\"sw\":\"{}-rs\"}}}}",
-            node_id,
-            node_id,
+            ",\"mdl\":\"ESP32-2432S028R\",\"sw\":\"{}-rs\"}}}}",
             env!("CARGO_PKG_VERSION")
         );
         if let Some(len) = build_publish(topic_buf, payload_buf.as_bytes(), true, pkt_buf) {
@@ -297,6 +307,7 @@ where
         }
 
         let mut last_pub = Instant::now() - Duration::from_secs(30);
+        let mut drain_rem = 0usize;
         let mut last_ping = Instant::now();
         let mut last_rx = Instant::now();
 
@@ -351,9 +362,19 @@ where
             match embassy_time::with_timeout(Duration::from_millis(250), sock.read(&mut rx_stream[rx_len..])).await {
                 Ok(Ok(0)) | Ok(Err(_)) => break,
                 Ok(Ok(n)) => {
-                    rx_len += n;
                     last_rx = Instant::now();
+                    if drain_rem > 0 {
+                        let skip = drain_rem.min(n);
+                        drain_rem -= skip;
+                        if skip < n {
+                            rx_stream.copy_within(rx_len + skip..rx_len + n, rx_len);
+                            rx_len += n - skip;
+                        }
+                    } else {
+                        rx_len += n;
+                    }
                     let mut off = 0usize;
+                    let mut protocol_err = false;
                     while off + 2 <= rx_len {
                         let hdr = rx_stream[off];
                         let mut mul = 1usize;
@@ -371,14 +392,24 @@ where
                             mul *= 128;
                         }
                         if !ok_len {
+                            if hdr_bytes > 4 {
+                                protocol_err = true;
+                            }
                             break;
                         }
-                        if hdr_bytes + rem_len > rx_stream.len() {
-                            // Oversized incoming packet: discard buffer cleanly
-                            off = rx_len;
+                        let pkt_total = hdr_bytes + rem_len;
+                        if pkt_total > rx_stream.len() {
+                            // Oversized incoming packet: discard buffered prefix and drain tail
+                            let avail = rx_len - off;
+                            if pkt_total > avail {
+                                drain_rem = pkt_total - avail;
+                                off = rx_len;
+                            } else {
+                                off += pkt_total;
+                            }
                             break;
                         }
-                        if off + hdr_bytes + rem_len > rx_len {
+                        if off + pkt_total > rx_len {
                             break; // Wait for remainder in next TCP segment
                         }
                         let body = &rx_stream[off + hdr_bytes..off + hdr_bytes + rem_len];
@@ -402,7 +433,10 @@ where
                                 }
                             }
                         }
-                        off += hdr_bytes + rem_len;
+                        off += pkt_total;
+                    }
+                    if protocol_err {
+                        break;
                     }
                     if off > 0 {
                         rx_stream.copy_within(off..rx_len, 0);

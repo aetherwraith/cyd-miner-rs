@@ -7,7 +7,7 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -19,21 +19,22 @@ use cyd_miner_rs::mdns::run_mdns_responder;
 use cyd_miner_rs::mqtt::{MqttCmd, run_mqtt_client};
 use cyd_miner_rs::ota::{stream_ota_upload, validate_ota_on_boot};
 use cyd_miner_rs::sha256_miner::{
-    PlCtx, PreparedHeader, hash_to_difficulty, mine_chunk_hw, mine_chunk_hw_ctx, mine_chunk_sw,
-    sha256d,
+    PlCtx, PreparedHeader, abort_hw_mining, hash_to_difficulty, mine_chunk_hw, mine_chunk_hw_ctx,
+    mine_chunk_sw, sha256d,
 };
 use cyd_miner_rs::stratum::{
-    PreparedWork, StratumEvent, build_header, compact_nbits_to_diff, format_authorize,
-    format_configure, format_extranonce_subscribe, format_pong, format_submit, format_subscribe,
-    format_suggest_difficulty, hash_meets_nbits, parse_line,
+    PreparedWork, StratumEvent, StratumJob, build_header, compact_nbits_to_diff,
+    format_authorize, format_configure, format_extranonce_subscribe, format_pong, format_submit,
+    format_subscribe, format_suggest_difficulty, hash_meets_nbits, parse_line,
 };
-use cyd_miner_rs::time::{local_offset_secs, sun_night_fraction};
+use cyd_miner_rs::time::{SolarCache, local_offset_secs};
 use cyd_miner_rs::ui::{
     ScreenTab, UiSnapshot, dim_rgb565, draw_full, draw_ota_progress, draw_update_diff,
     rgb888_to_rgb565,
 };
 use cyd_miner_rs::web::{
-    PreviewPatch, WebAction, WebTelemetry, apply_config_patch, run_http_server,
+    ConfigPatch, PreviewPatch, WebAction, WebTelemetry, apply_config_patch,
+    last_http_activity_secs, run_http_server,
 };
 use embassy_executor::Spawner;
 use embassy_net::dns::DnsQueryType;
@@ -139,8 +140,7 @@ static THERMAL_THROTTLE: AtomicBool = AtomicBool::new(false);
 static POOL_PING_MS: AtomicU32 = AtomicU32::new(0);
 static USING_BACKUP: AtomicBool = AtomicBool::new(false);
 static SHARE_FLASH: AtomicBool = AtomicBool::new(false);
-static NTP_EPOCH_SECS: AtomicU32 = AtomicU32::new(0);
-static NTP_SYNC_UPTIME: AtomicU32 = AtomicU32::new(0);
+static BOOT_EPOCH_SECS: AtomicU32 = AtomicU32::new(0);
 static JOBS_RECV: AtomicU32 = AtomicU32::new(0);
 static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
 static POOL_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -177,29 +177,40 @@ static SHARED_FLASH: Mutex<CriticalSectionRawMutex, Option<Flash<'static, Blocki
 static mut FORCE_AP_MAGIC: u32 = 0;
 const FORCE_AP_TOKEN: u32 = 0xCAFE_A901;
 
-fn read_esp32_temp_c() -> f32 {
+fn start_tsens_sample() {
     let sens = esp_hal::peripherals::SENS::regs();
     sens.sar_tsens_ctrl().modify(|_, w| unsafe {
-        w.tsens_xpd_wait().bits(2);
-        w.tsens_clk_div().bits(6);
+        w.tsens_clk_div().bits(2);
+        w.tsens_clk_gated().set_bit();
         w.tsens_power_up_force().set_bit();
-        w.tsens_xpd_force().set_bit();
-        w.tsens_power_up().set_bit();
+        w.tsens_power_up().clear_bit();
         w.tsens_dump_out().clear_bit()
     });
     sens.sar_tsens_ctrl()
-        .modify(|_, w| w.tsens_dump_out().set_bit());
-    let mut raw = 128u8;
-    for _ in 0..512 {
-        let r = sens.sar_slave_addr3().read();
-        if r.tsens_rdy_out().bit() {
-            raw = r.tsens_out().bits();
-            break;
-        }
-    }
+        .modify(|_, w| w.tsens_power_up().set_bit());
+}
+
+fn finish_tsens_sample() -> Option<f32> {
+    let sens = esp_hal::peripherals::SENS::regs();
     sens.sar_tsens_ctrl()
-        .modify(|_, w| w.tsens_dump_out().clear_bit().tsens_power_up().clear_bit());
-    ((raw as f32) - 32.0) / 1.8
+        .modify(|_, w| w.tsens_dump_out().set_bit());
+    Delay::new().delay_micros(5);
+    let r = sens.sar_slave_addr3().read();
+    let raw = r.tsens_out().bits();
+    let out = if raw > 0 && raw < 255 {
+        Some(((raw as f32) - 32.0) / 1.8)
+    } else {
+        None
+    };
+    sens.sar_tsens_ctrl().modify(|_, w| {
+        w.tsens_dump_out()
+            .clear_bit()
+            .tsens_power_up()
+            .clear_bit()
+            .tsens_power_up_force()
+            .clear_bit()
+    });
+    out
 }
 
 #[esp_hal::ram]
@@ -211,7 +222,9 @@ fn park_core1_in_iram() {
 
 async fn with_flash_paused<R, F: core::future::Future<Output = R>>(f: F) -> R {
     FLASH_PAUSE.store(true, Ordering::Release);
+    abort_hw_mining();
     while !CORE1_PAUSED.load(Ordering::Acquire) {
+        abort_hw_mining();
         Timer::after(Duration::from_millis(1)).await;
     }
     let res = f.await;
@@ -222,14 +235,14 @@ async fn with_flash_paused<R, F: core::future::Future<Output = R>>(f: F) -> R {
     res
 }
 
-static SHARED_CFG: Mutex<CriticalSectionRawMutex, Option<MinerConfig>> = Mutex::new(None);
-static SHARED_TELEMETRY: Mutex<CriticalSectionRawMutex, Option<WebTelemetry>> = Mutex::new(None);
-static PENDING_WEB_PATCH: Channel<CriticalSectionRawMutex, String<2048>, 3> = Channel::new();
+static SHARED_CFG: CsMutex<RefCell<Option<MinerConfig>>> = CsMutex::new(RefCell::new(None));
+static SHARED_TELEMETRY: CsMutex<RefCell<Option<WebTelemetry>>> = CsMutex::new(RefCell::new(None));
+static PENDING_WEB_PATCH: Channel<CriticalSectionRawMutex, ConfigPatch, 2> = Channel::new();
 static PENDING_PREVIEW: Channel<CriticalSectionRawMutex, PreviewPatch, 4> = Channel::new();
 static RECONNECT_TARGET: Mutex<CriticalSectionRawMutex, Option<(String<64>, u16)>> =
     Mutex::new(None);
 static CURRENT_WORK: Mutex<CriticalSectionRawMutex, Option<PreparedWork>> = Mutex::new(None);
-static SHARE_QUEUE: Mutex<CriticalSectionRawMutex, Vec<ShareSubmit, 8>> = Mutex::new(Vec::new());
+static SHARE_QUEUE: CsMutex<RefCell<Vec<ShareSubmit, 8>>> = CsMutex::new(RefCell::new(Vec::new()));
 static SHARE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 static mut APP_CORE_STACK: CoreStack<8192> = CoreStack::new();
@@ -258,18 +271,21 @@ fn maybe_queue_share(work: &PreparedWork, nonce: u32, hash: &[u8; 32]) {
         UDP_CELEBRATE_TX.store(true, Ordering::Relaxed);
     }
     if POOL_CONNECTED.load(Ordering::Relaxed) && diff >= work.pool_diff {
-        if let Ok(mut q) = SHARE_QUEUE.try_lock() {
-            if q.push(ShareSubmit {
-                job_id: work.job_id.clone(),
-                en2_hex: work.extranonce2_hex.clone(),
-                ntime_hex: work.ntime_hex.clone(),
-                nonce,
-                version_bits: work.version_bits,
-            })
-            .is_ok()
-            {
-                SHARE_SIGNAL.signal(());
-            }
+        let pushed = critical_section::with(|cs| {
+            SHARE_QUEUE
+                .borrow(cs)
+                .borrow_mut()
+                .push(ShareSubmit {
+                    job_id: work.job_id.clone(),
+                    en2_hex: work.extranonce2_hex.clone(),
+                    ntime_hex: work.ntime_hex.clone(),
+                    nonce,
+                    version_bits: work.version_bits,
+                })
+                .is_ok()
+        });
+        if pushed {
+            SHARE_SIGNAL.signal(());
         }
     }
 }
@@ -366,9 +382,8 @@ async fn wifi_task(mut controller: WifiController<'static>) {
 
     loop {
         let (ssid, pw) = {
-            let guard = SHARED_CFG.lock().await;
-            let cfg = guard.as_ref().unwrap();
-            (cfg.ssid.clone(), cfg.wifi_pw.clone())
+            let cfg = read_config();
+            (cfg.ssid, cfg.wifi_pw)
         };
 
         if AP_MODE.load(Ordering::Relaxed) || ssid.is_empty() {
@@ -387,8 +402,11 @@ async fn wifi_task(mut controller: WifiController<'static>) {
             }
             let ap_started = Instant::now();
             while !WIFI_RECONNECT.load(Ordering::Relaxed) {
+                let now_s = Instant::now().as_secs() as u32;
+                let web_idle = now_s.saturating_sub(last_http_activity_secs());
                 if STA_FALLBACK_AP.load(Ordering::Relaxed)
                     && ap_started.elapsed() >= Duration::from_secs(600)
+                    && web_idle >= 120
                 {
                     info!("AP fallback idle 10m; retrying STA Wi-Fi...");
                     REBOOT_REQ.store(true, Ordering::Relaxed);
@@ -462,39 +480,17 @@ async fn wifi_task(mut controller: WifiController<'static>) {
 #[embassy_executor::task]
 async fn mdns_task(stack: Stack<'static>) {
     run_mdns_responder(stack, || {
-        SHARED_CFG
-            .try_lock()
-            .ok()
-            .and_then(|g| {
-                g.as_ref().map(|c| {
-                    let mut s = String::new();
-                    let _ = s.push_str(c.resolved_hostname());
-                    s
-                })
-            })
-            .unwrap_or_else(|| {
-                let mut s = String::new();
-                let _ = s.push_str("cyd-rs");
-                s
-            })
+        cyd_miner_rs::hstr(read_config().resolved_hostname())
     })
     .await
 }
 
 fn read_telemetry() -> WebTelemetry {
-    SHARED_TELEMETRY
-        .try_lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_default()
+    critical_section::with(|cs| SHARED_TELEMETRY.borrow(cs).borrow().clone()).unwrap_or_default()
 }
 
 fn read_config() -> MinerConfig {
-    SHARED_CFG
-        .try_lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_default()
+    critical_section::with(|cs| SHARED_CFG.borrow(cs).borrow().clone()).unwrap_or_default()
 }
 
 fn read_state() -> (WebTelemetry, MinerConfig) {
@@ -520,20 +516,10 @@ async fn mqtt_task(stack: Stack<'static>) {
 async fn chain_task(stack: Stack<'static>) {
     run_chain_task(
         stack,
-        || {
-            SHARED_CFG
-                .try_lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|c| c.currency.clone()))
-                .unwrap_or_default()
-        },
+        || read_config().currency,
         || {
             let bkup = USING_BACKUP.load(Ordering::Relaxed);
-            SHARED_CFG
-                .try_lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|c| c.resolved_coin(bkup)))
-                .unwrap_or("btc")
+            read_config().resolved_coin(bkup)
         },
         || OTA_ACTIVE.load(Ordering::Relaxed),
         |st: ChainStats| {
@@ -572,11 +558,7 @@ async fn udp_celebration_task(stack: Stack<'static>) {
                 break;
             }
             if UDP_CELEBRATE_TX.swap(false, Ordering::AcqRel) {
-                let host = SHARED_CFG
-                    .try_lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|c| c.worker.clone()))
-                    .unwrap_or_default();
+                let host = read_config().worker;
                 msg.clear();
                 let _ = msg.push_str("{\"event\":\"share\",\"host\":");
                 cyd_miner_rs::write_json_str(&mut msg, &host);
@@ -637,8 +619,8 @@ async fn http_task(stack: Stack<'static>) {
                 })
         },
         |action| match action {
-            WebAction::UpdateConfig { patch_json } => {
-                let _ = PENDING_WEB_PATCH.try_send(patch_json);
+            WebAction::UpdateConfig(patch) => {
+                let _ = PENDING_WEB_PATCH.try_send(patch);
             }
             WebAction::Preview(p) => {
                 let _ = PENDING_PREVIEW.try_send(p);
@@ -657,11 +639,12 @@ async fn http_task(stack: Stack<'static>) {
             }
         },
         async |sock, init_body, cl, boundary| {
+            OTA_ACTIVE.store(true, Ordering::Release);
             let mut fguard = SHARED_FLASH.lock().await;
             let Some(ref mut flash) = *fguard else {
+                OTA_ACTIVE.store(false, Ordering::Release);
                 return Err("flash busy");
             };
-            OTA_ACTIVE.store(true, Ordering::Release);
             OTA_PROGRESS_PCT.store(0, Ordering::Release);
             let res = stream_ota_upload(
                 sock,
@@ -671,7 +654,9 @@ async fn http_task(stack: Stack<'static>) {
                 boundary,
                 async || {
                     FLASH_PAUSE.store(true, Ordering::Release);
+                    abort_hw_mining();
                     while !CORE1_PAUSED.load(Ordering::Acquire) {
+                        abort_hw_mining();
                         Timer::after(Duration::from_millis(1)).await;
                     }
                 },
@@ -734,9 +719,8 @@ async fn sntp_task(stack: Stack<'static>) {
                     const NTP_UNIX_DELTA: u32 = 2_208_988_800;
                     if ntp_secs > NTP_UNIX_DELTA {
                         let unix = ntp_secs - NTP_UNIX_DELTA;
-                        NTP_EPOCH_SECS.store(unix, Ordering::Relaxed);
-                        NTP_SYNC_UPTIME
-                            .store(Instant::now().as_secs() as u32, Ordering::Relaxed);
+                        let boot_epoch = unix.saturating_sub(Instant::now().as_secs() as u32);
+                        BOOT_EPOCH_SECS.store(boot_epoch, Ordering::Relaxed);
                         info!("SNTP synced (unix={})", unix);
                         Timer::after(Duration::from_secs(6 * 3600)).await;
                         continue;
@@ -751,11 +735,11 @@ async fn sntp_task(stack: Stack<'static>) {
 #[embassy_executor::task]
 async fn stratum_task(stack: Stack<'static>) {
     let mut rx_buf = [0u8; 2048];
-    let mut tx_buf = [0u8; 1024];
+    let mut tx_buf = [0u8; 512];
     let mut read_buf = [0u8; 1024];
     let mut line_buf: String<2560> = String::new();
     let mut tx_msg: String<384> = String::new();
-    let mut en2_counter = 1u32;
+    let mut en2_counter = Rng::new().random().max(1);
     let mut primary_fails = 0u8;
     let mut use_backup = false;
     let mut backup_started_at = Instant::now();
@@ -773,10 +757,7 @@ async fn stratum_task(stack: Stack<'static>) {
             use_backup = false;
             primary_fails = 0;
         }
-        let cfg = {
-            let guard = SHARED_CFG.lock().await;
-            guard.as_ref().unwrap().clone()
-        };
+        let cfg = read_config();
 
         if use_backup && backup_started_at.elapsed() >= Duration::from_secs(600) {
             use_backup = false;
@@ -821,7 +802,7 @@ async fn stratum_task(stack: Stack<'static>) {
         };
 
         let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        socket.set_timeout(Some(Duration::from_secs(30)));
+        socket.set_timeout(Some(Duration::from_secs(190)));
         if let Err(e) = socket.connect((remote_ip, p.port)).await {
             warn!("Stratum TCP connect failed ({}): {:?}", p.host, e);
             record_fail(&mut use_backup, &mut primary_fails, &mut backup_started_at);
@@ -868,13 +849,63 @@ async fn stratum_task(stack: Stack<'static>) {
         let first_submit_id = msg_id;
 
         let mut sub_info = None;
+        let mut last_job: Option<StratumJob> = None;
         let mut version_mask = 0u32;
         let mut authorized = false;
         let mut got_job = false;
         let mut pool_diff = 1.0_f64;
         let mut share_sent_at: Option<Instant> = None;
         let mut last_rx = Instant::now();
+        let mut discard_line = false;
         line_buf.clear();
+
+        let publish_job = async |job: &StratumJob,
+                                 sub: &cyd_miner_rs::stratum::SubscribeInfo,
+                                 en2_counter: &mut u32,
+                                 version_mask: u32,
+                                 pool_diff: f64| {
+            let en2_val = *en2_counter;
+            *en2_counter = en2_val.wrapping_add(1);
+            let mut en2 = [0u8; 8];
+            let len = sub.extranonce2_size.min(8);
+            let raw = en2_val.to_le_bytes();
+            for i in 0..len.min(4) {
+                en2[i] = raw[i];
+            }
+            let mut en2_hex: String<16> = String::new();
+            for byte in &en2[..len] {
+                let _ = write!(en2_hex, "{:02x}", byte);
+            }
+            let nbits = job.nbits;
+            let ndiff = compact_nbits_to_diff(&nbits);
+            let (hdr, vbits) = build_header(job, &sub.extranonce1, &en2[..len], version_mask, en2_val);
+            let work = PreparedWork {
+                job_id: job.job_id.clone(),
+                ntime_hex: job.ntime_hex.clone(),
+                extranonce2_hex: en2_hex,
+                header: hdr,
+                nbits,
+                pool_diff,
+                version_bits: vbits,
+            };
+            critical_section::with(|cs| {
+                NET_DIFF.borrow(cs).set(ndiff);
+                if job.clean_jobs {
+                    let mut q = SHARE_QUEUE.borrow(cs).borrow_mut();
+                    if !q.is_empty() {
+                        SHARES_STALE.fetch_add(q.len() as u32, Ordering::Relaxed);
+                        q.clear();
+                    }
+                }
+            });
+            {
+                let mut cw = CURRENT_WORK.lock().await;
+                *cw = Some(work);
+            }
+            JOBS_RECV.fetch_add(1, Ordering::Relaxed);
+            WORK_GEN.fetch_add(1, Ordering::Release);
+            abort_hw_mining();
+        };
 
         'session: loop {
             if !WIFI_CONNECTED.load(Ordering::Relaxed)
@@ -886,10 +917,10 @@ async fn stratum_task(stack: Stack<'static>) {
             }
 
             // Flush any queued shares first (FIFO via remove(0) since len <= 8)
-            while let Some(sh) = {
-                let mut q = SHARE_QUEUE.lock().await;
+            while let Some(sh) = critical_section::with(|cs| {
+                let mut q = SHARE_QUEUE.borrow(cs).borrow_mut();
                 if q.is_empty() { None } else { Some(q.remove(0)) }
-            } {
+            }) {
                 format_submit(
                     msg_id,
                     &p.user,
@@ -924,6 +955,11 @@ async fn stratum_task(stack: Stack<'static>) {
                     last_rx = Instant::now();
                     for &b in &read_buf[..n] {
                         if b == b'\n' {
+                            if discard_line {
+                                discard_line = false;
+                                line_buf.clear();
+                                continue;
+                            }
                             match parse_line(&line_buf, conf_id, sub_id) {
                                 StratumEvent::ConfigureOk { version_mask: m } => {
                                     version_mask = m;
@@ -941,6 +977,9 @@ async fn stratum_task(stack: Stack<'static>) {
                                 StratumEvent::SetExtranonce(info) => {
                                     info!("Stratum extranonce updated (en2_size={})", info.extranonce2_size);
                                     sub_info = Some(info);
+                                    if let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_ref()) {
+                                        publish_job(job, sub, &mut en2_counter, version_mask, pool_diff).await;
+                                    }
                                 }
                                 StratumEvent::Ping { id } => {
                                     format_pong(id, &mut tx_msg);
@@ -950,8 +989,11 @@ async fn stratum_task(stack: Stack<'static>) {
                                 }
                                 StratumEvent::Reconnect { host, port, wait_s } => {
                                     warn!("Stratum client.reconnect requested (wait={}s)", wait_s);
-                                    if let Some(h) = host {
-                                        *RECONNECT_TARGET.lock().await = Some((h, port.unwrap_or(p.port)));
+                                    if host.is_some() || port.is_some() {
+                                        *RECONNECT_TARGET.lock().await = Some((
+                                            host.unwrap_or_default(),
+                                            port.unwrap_or(p.port),
+                                        ));
                                     }
                                     if wait_s > 0 {
                                         Timer::after(Duration::from_secs(wait_s.min(30) as u64)).await;
@@ -969,53 +1011,8 @@ async fn stratum_task(stack: Stack<'static>) {
                                     if let Some(ref sub) = sub_info {
                                         got_job = true;
                                         primary_fails = 0;
-                                        let en2_val = en2_counter;
-                                        en2_counter = en2_counter.wrapping_add(1);
-                                        let mut en2 = [0u8; 8];
-                                        let len = sub.extranonce2_size.min(8);
-                                        let raw = en2_val.to_le_bytes();
-                                        for i in 0..len.min(4) {
-                                            en2[i] = raw[i];
-                                        }
-                                        let mut en2_hex: String<16> = String::new();
-                                        for byte in &en2[..len] {
-                                            let _ = write!(en2_hex, "{:02x}", byte);
-                                        }
-                                        let clean = job.clean_jobs;
-                                        let nbits = job.nbits;
-                                        let ndiff = compact_nbits_to_diff(&nbits);
-                                        let (hdr, vbits) = build_header(
-                                            &job,
-                                            &sub.extranonce1,
-                                            &en2[..len],
-                                            version_mask,
-                                            en2_val,
-                                        );
-                                        let work = PreparedWork {
-                                            job_id: job.job_id,
-                                            ntime_hex: job.ntime_hex,
-                                            extranonce2_hex: en2_hex,
-                                            header: hdr,
-                                            nbits,
-                                            pool_diff,
-                                            version_bits: vbits,
-                                        };
-                                        critical_section::with(|cs| {
-                                            NET_DIFF.borrow(cs).set(ndiff);
-                                        });
-                                        {
-                                            let mut cw = CURRENT_WORK.lock().await;
-                                            *cw = Some(work);
-                                        }
-                                        JOBS_RECV.fetch_add(1, Ordering::Relaxed);
-                                        WORK_GEN.fetch_add(1, Ordering::Release);
-                                        if clean {
-                                            let mut q = SHARE_QUEUE.lock().await;
-                                            if !q.is_empty() {
-                                                SHARES_STALE.fetch_add(q.len() as u32, Ordering::Relaxed);
-                                                q.clear();
-                                            }
-                                        }
+                                        publish_job(&job, sub, &mut en2_counter, version_mask, pool_diff).await;
+                                        last_job = Some(job);
                                     }
                                 }
                                 StratumEvent::ShareReply { id, accepted, stale } => {
@@ -1052,7 +1049,8 @@ async fn stratum_task(stack: Stack<'static>) {
                                 StratumEvent::Unknown => {}
                             }
                             line_buf.clear();
-                        } else if b.is_ascii() && line_buf.push(b as char).is_err() {
+                        } else if !discard_line && b.is_ascii() && line_buf.push(b as char).is_err() {
+                            discard_line = true;
                             line_buf.clear();
                         }
                     }
@@ -1476,10 +1474,9 @@ async fn main(spawner: Spawner) -> ! {
     SHARES_REJ.store(cfg.shares_rej_total, Ordering::Relaxed);
     SHARES_STALE.store(cfg.shares_stale_total, Ordering::Relaxed);
     BRIGHTNESS_PCT.store(cfg.brightness.clamp(1, 100) as u32, Ordering::Relaxed);
-    {
-        let mut guard = SHARED_CFG.lock().await;
-        *guard = Some(cfg.clone());
-    }
+    critical_section::with(|cs| {
+        *SHARED_CFG.borrow(cs).borrow_mut() = Some(cfg.clone());
+    });
     info!(
         "Loaded config: ssid='{}' pw_set={} pool={}:{} worker={}",
         cfg.ssid,
@@ -1654,7 +1651,7 @@ async fn main(spawner: Spawner) -> ! {
                 let mut active_work: Option<PreparedWork> = None;
                 let mut hw_hdr = default_hdr;
                 let mut hw_ctx = PlCtx::from_header(&hw_hdr);
-                const HW_CHUNK: u32 = 65536;
+                const HW_CHUNK: u32 = 262_144;
 
                 loop {
                     if FLASH_PAUSE.load(Ordering::Acquire) {
@@ -1670,6 +1667,9 @@ async fn main(spawner: Spawner) -> ! {
                                 local_gen = g;
                             }
                         }
+                    }
+                    if FLASH_PAUSE.load(Ordering::Acquire) {
+                        continue;
                     }
 
                     let (hw_res, hw_done) =
@@ -1717,13 +1717,14 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_best_save = Instant::now();
     let mut screen_on = true;
     let mut last_rgb_pwm: (u8, u8, u8) = (255, 255, 255);
+    let mut last_rgb_tick = Instant::now();
     let mut ota_prev_pct: u32 = 255;
-    let mut temp_smooth: f32 = read_esp32_temp_c();
-    let mut preview_accent: Option<u32> = None;
-    let mut preview_bright: Option<u8> = None;
-    let mut preview_led_color: Option<u32> = None;
-    let mut preview_led_bright: Option<u8> = None;
-    let mut preview_led_mode: Option<String<12>> = None;
+    start_tsens_sample();
+    delay.delay_micros(250);
+    let mut temp_smooth: f32 = finish_tsens_sample().unwrap_or(45.0);
+    start_tsens_sample();
+    let mut solar_cache = SolarCache::new();
+    let mut preview = PreviewPatch::default();
     let mut last_stats_save = Instant::now();
     let mut share_flash_until: Option<Instant> = None;
     let mut block_alert_until: Option<Instant> = None;
@@ -1746,6 +1747,7 @@ async fn main(spawner: Spawner) -> ! {
 
     loop {
         wdt.feed();
+        let now = Instant::now();
 
         // Check for new Stratum job for Core 0 SW miner
         let g = WORK_GEN.load(Ordering::Acquire);
@@ -1765,7 +1767,7 @@ async fn main(spawner: Spawner) -> ! {
             Timer::after(Duration::from_millis(25)).await;
             SW_HASHES.load(Ordering::Relaxed)
         } else {
-            const SW_CHUNK: u32 = 256;
+            const SW_CHUNK: u32 = 128;
             let (sw_res, sw_done) = mine_chunk_sw(&sw_prep, sw_nonce, SW_CHUNK);
             if let Some((hit_nonce, hash)) = sw_res {
                 if let Some(ref w) = sw_work {
@@ -1797,16 +1799,18 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
 
-        // Ephemeral web live preview (no flash write)
+        // Ephemeral web live preview (no flash write; don't wake a sleeping backlight)
         while let Ok(p) = PENDING_PREVIEW.try_receive() {
             if let Some(b) = p.brightness {
                 let bp = b.clamp(1, 100);
-                preview_bright = Some(bp);
+                preview.brightness = Some(bp);
                 BRIGHTNESS_PCT.store(bp as u32, Ordering::Relaxed);
-                BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
+                if screen_on {
+                    BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
+                }
             }
             if let Some(ac) = p.accent_rgb {
-                preview_accent = Some(ac & 0x00FF_FFFF);
+                preview.accent_rgb = Some(ac & 0x00FF_FFFF);
                 let nc = rgb888_to_rgb565(ac);
                 if nc != snap.accent {
                     snap.accent = nc;
@@ -1818,55 +1822,52 @@ async fn main(spawner: Spawner) -> ! {
                 }
             }
             if let Some(lc) = p.led_color {
-                preview_led_color = Some(lc & 0x00FF_FFFF);
+                preview.led_color = Some(lc & 0x00FF_FFFF);
             }
             if let Some(lb) = p.led_brightness {
-                preview_led_bright = Some(lb.clamp(1, 100));
+                preview.led_brightness = Some(lb.clamp(1, 100));
             }
             if let Some(lm) = p.led_mode {
-                preview_led_mode = Some(lm);
+                preview.led_mode = Some(lm);
             }
         }
 
-        // Apply web config patch if received (queued via Channel so concurrent updates aren't dropped)
-        while let Ok(patch_json) = PENDING_WEB_PATCH.try_receive() {
+        // Apply web config patch if received (queued via Channel<ConfigPatch, 2>)
+        while let Ok(patch) = PENDING_WEB_PATCH.try_receive() {
             let prev_cur = cfg.currency.clone();
             let prev_auto = cfg.auto_brightness;
-            preview_accent = None;
-            preview_bright = None;
-            preview_led_color = None;
-            preview_led_bright = None;
-            preview_led_mode = None;
-            match apply_config_patch(&mut cfg, &patch_json) {
-                Ok((wifi_changed, pool_changed)) => {
-                    if !cfg.currency.as_str().eq_ignore_ascii_case(prev_cur.as_str()) {
-                        BTC_PRICE.store(0, Ordering::Relaxed);
-                    }
-                    if !cfg.auto_brightness
-                        && !cfg.night_dim
-                        && (prev_auto || BRIGHTNESS_PCT.load(Ordering::Relaxed) != cfg.brightness as u32)
-                    {
-                        BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
-                        BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
-                    }
-                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
-                    if wifi_changed {
-                        PENDING_WIFI_RECONNECT.store(true, Ordering::Relaxed);
-                    }
-                    if pool_changed {
-                        POOL_RECONNECT.store(true, Ordering::Relaxed);
-                    }
-                    info!(
-                        "Applied web config patch (wifi={}, pool={})",
-                        wifi_changed, pool_changed
-                    );
-                }
-                Err(_) => warn!("Invalid web config JSON"),
+            preview = PreviewPatch::default();
+            let (wifi_changed, pool_changed) = apply_config_patch(&mut cfg, &patch);
+            if !cfg.currency.as_str().eq_ignore_ascii_case(prev_cur.as_str()) {
+                BTC_PRICE.store(0, Ordering::Relaxed);
             }
+            if !cfg.auto_brightness
+                && !cfg.night_dim
+                && (prev_auto || BRIGHTNESS_PCT.load(Ordering::Relaxed) != cfg.brightness as u32)
+            {
+                BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
+                if screen_on {
+                    BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
+                }
+            }
+            CONFIG_DIRTY.store(true, Ordering::Relaxed);
+            if wifi_changed {
+                PENDING_WIFI_RECONNECT.store(true, Ordering::Relaxed);
+            }
+            if pool_changed {
+                POOL_RECONNECT.store(true, Ordering::Relaxed);
+            }
+            info!(
+                "Applied web config patch (wifi={}, pool={})",
+                wifi_changed, pool_changed
+            );
         }
 
+        // Never contend on SHARED_FLASH while OTA is streaming (prevents WDT starvation)
+        let ota_busy = OTA_ACTIVE.load(Ordering::Acquire);
+
         // Handle factory reset request from web API
-        if FACTORY_RESET_REQ.swap(false, Ordering::AcqRel) {
+        if !ota_busy && FACTORY_RESET_REQ.swap(false, Ordering::AcqRel) {
             cfg = MinerConfig::factory_blank();
             let mut fguard = SHARED_FLASH.lock().await;
             if let Some(ref mut flash) = *fguard {
@@ -1875,20 +1876,16 @@ async fn main(spawner: Spawner) -> ! {
             software_reset();
         }
 
-        // Persist config to flash if updated via CLI or Web
-        if CONFIG_DIRTY.swap(false, Ordering::AcqRel) {
-            {
-                let mut guard = SHARED_CFG.lock().await;
-                *guard = Some(cfg.clone());
-            }
+        // Persist config to flash if updated via CLI, Web, or stats flush
+        if !ota_busy && CONFIG_DIRTY.swap(false, Ordering::AcqRel) {
+            critical_section::with(|cs| {
+                *SHARED_CFG.borrow(cs).borrow_mut() = Some(cfg.clone());
+            });
             let mut fguard = SHARED_FLASH.lock().await;
             if let Some(ref mut flash) = *fguard {
                 let save_res = with_flash_paused(async { save_config(flash, &cfg) }).await;
                 if save_res.is_ok() {
-                    info!(
-                        "Saved config to flash (0x{:06X})",
-                        cyd_miner_rs::config::CONFIG_FLASH_OFFSET
-                    );
+                    info!("Saved config to flash (0x{:06X})", cfg.last_flash_offset());
                 } else {
                     warn!("Failed to save config to flash!");
                 }
@@ -1902,7 +1899,7 @@ async fn main(spawner: Spawner) -> ! {
             let _ = snap.hostname.push_str(cfg.resolved_hostname());
             snap.pool_host.clear();
             let _ = snap.pool_host.push_str(&cfg.pool_host);
-            let new_accent = rgb888_to_rgb565(preview_accent.unwrap_or(cfg.accent_rgb));
+            let new_accent = rgb888_to_rgb565(preview.accent_rgb.unwrap_or(cfg.accent_rgb));
             let mut full_redraw = false;
             if cfg.flip_display != snap.flip_display {
                 snap.flip_display = cfg.flip_display;
@@ -1934,9 +1931,27 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
 
-        // Clean synchronized reboot after any pending flash write settles
-        if REBOOT_REQ.swap(false, Ordering::AcqRel) {
-            let _fguard = SHARED_FLASH.lock().await;
+        // Flush unsaved share/best-diff stats and reboot cleanly
+        if !ota_busy && REBOOT_REQ.swap(false, Ordering::AcqRel) {
+            let cur_best = critical_section::with(|cs| BEST_DIFF.borrow(cs).get());
+            let cur_ok = SHARES_OK.load(Ordering::Relaxed);
+            let cur_rej = SHARES_REJ.load(Ordering::Relaxed);
+            let cur_stale = SHARES_STALE.load(Ordering::Relaxed);
+            if cur_best > cfg.best_diff
+                || cur_ok != cfg.shares_ok_total
+                || cur_rej != cfg.shares_rej_total
+                || cur_stale != cfg.shares_stale_total
+            {
+                cfg.best_diff = cfg.best_diff.max(cur_best);
+                cfg.best_diff_milli = (cfg.best_diff * 1000.0).min(u32::MAX as f64) as u32;
+                cfg.shares_ok_total = cur_ok;
+                cfg.shares_rej_total = cur_rej;
+                cfg.shares_stale_total = cur_stale;
+                let mut fguard = SHARED_FLASH.lock().await;
+                if let Some(ref mut flash) = *fguard {
+                    let _ = with_flash_paused(async { save_config(flash, &cfg) }).await;
+                }
+            }
             Timer::after(Duration::from_millis(50)).await;
             software_reset();
         }
@@ -2079,18 +2094,19 @@ async fn main(spawner: Spawner) -> ! {
                 set_screen(true, &mut screen_on, &mut last_activity, &snap, &mut prev_snap, &mut display);
             }
         }
-        if share_flash_until.is_some_and(|u| Instant::now() >= u) {
+        if share_flash_until.is_some_and(|u| now >= u) {
             share_flash_until = None;
         }
-        let eff_led_mode = preview_led_mode
+        let eff_led_mode = preview
+            .led_mode
             .as_deref()
             .unwrap_or(if cfg.led_enabled { cfg.led_mode.as_str() } else { "off" });
-        let eff_led_bright = preview_led_bright.unwrap_or(cfg.led_brightness).clamp(1, 100);
-        let eff_led_color = preview_led_color.unwrap_or(cfg.led_color);
+        let eff_led_bright = preview.led_brightness.unwrap_or(cfg.led_brightness).clamp(1, 100);
+        let eff_led_color = preview.led_color.unwrap_or(cfg.led_color);
 
         if let Some(until) = block_alert_until {
-            if Instant::now() < until {
-                let phase = (Instant::now().as_millis() / 120) % 3;
+            if now < until {
+                let phase = (now.as_millis() / 120) % 3;
                 match phase {
                     0 => set_rgb_pwm(255, 200, 0, 100),
                     1 => set_rgb_pwm(0, 255, 255, 100),
@@ -2100,8 +2116,8 @@ async fn main(spawner: Spawner) -> ! {
                 block_alert_until = None;
             }
         } else if let Some(until) = identify_until {
-            if Instant::now() < until {
-                let phase = (Instant::now().as_millis() / 150) % 2 == 0;
+            if now < until {
+                let phase = (now.as_millis() / 150) % 2 == 0;
                 if phase {
                     set_rgb_pwm(0, 255, 255, 100);
                 } else {
@@ -2116,12 +2132,13 @@ async fn main(spawner: Spawner) -> ! {
             set_rgb_pwm(0, 255, 110, eff_led_bright.max(60));
         } else if !POOL_CONNECTED.load(Ordering::Relaxed) && eff_led_mode == "status" {
             set_rgb_pwm(255, 32, 0, eff_led_bright);
-        } else {
+        } else if now.saturating_duration_since(last_rgb_tick) >= Duration::from_millis(40) {
+            last_rgb_tick = now;
             let lr = ((eff_led_color >> 16) & 0xFF) as u8;
             let lg = ((eff_led_color >> 8) & 0xFF) as u8;
             let lb = (eff_led_color & 0xFF) as u8;
             let br = if eff_led_mode == "status" {
-                let ph = (Instant::now().as_millis() % 2400) as u32;
+                let ph = (now.as_millis() % 2400) as u32;
                 let w = if ph < 1200 { (ph * 80) / 1200 } else { ((2400 - ph) * 80) / 1200 };
                 (((eff_led_bright as u32) * (20 + w)) / 100).max(2) as u8
             } else {
@@ -2134,6 +2151,7 @@ async fn main(spawner: Spawner) -> ! {
         let ota_pct = OTA_PROGRESS_PCT.load(Ordering::Acquire);
         if ota_pct != ota_prev_pct {
             if ota_pct <= 100 {
+                last_activity = now;
                 if !screen_on {
                     screen_on = true;
                     let _ = bl_ch.set_duty(BRIGHTNESS_PCT.load(Ordering::Relaxed).clamp(15, 100) as u8);
@@ -2147,27 +2165,28 @@ async fn main(spawner: Spawner) -> ! {
         }
 
         // 1-second UI & telemetry tick
-        let elapsed_ms = last_tick.elapsed().as_millis();
+        let elapsed_ms = now.saturating_duration_since(last_tick).as_millis();
         if elapsed_ms >= 1000 {
             let cur_hw = HW_HASHES.load(Ordering::Relaxed);
             let d_sw = cur_sw.wrapping_sub(last_sw);
             let d_hw = cur_hw.wrapping_sub(last_hw);
             last_sw = cur_sw;
             last_hw = cur_hw;
-            last_tick = Instant::now();
+            last_tick = now;
 
             let dt = (elapsed_ms as f32) / 1000.0;
             snap.hw_khs = (d_hw as f32) / 1000.0 / dt;
             snap.sw_khs = (d_sw as f32) / 1000.0 / dt;
             snap.total_khs = snap.hw_khs + snap.sw_khs;
-            snap.uptime_secs = start_time.elapsed().as_secs() as u32;
+            snap.uptime_secs = now.saturating_duration_since(start_time).as_secs() as u32;
             snap.wifi_connected = WIFI_CONNECTED.load(Ordering::Relaxed);
             snap.pool_connected = POOL_CONNECTED.load(Ordering::Relaxed);
             snap.shares_ok = SHARES_OK.load(Ordering::Relaxed);
             snap.shares_rej = SHARES_REJ.load(Ordering::Relaxed);
             snap.shares_stale = SHARES_STALE.load(Ordering::Relaxed);
-            let raw_temp = read_esp32_temp_c();
-            temp_smooth = temp_smooth * 0.7 + raw_temp * 0.3;
+            if let Some(raw_temp) = finish_tsens_sample() {
+                temp_smooth = temp_smooth * 0.7 + raw_temp * 0.3;
+            }
             snap.temp_c = temp_smooth;
             let was_hot = THERMAL_THROTTLE.load(Ordering::Relaxed);
             let now_hot = if cfg.temp_limit == 0 {
@@ -2207,11 +2226,9 @@ async fn main(spawner: Spawner) -> ! {
             snap.currency = cfg.currency.clone();
             snap.coin = cfg.resolved_coin(snap.using_backup);
 
-            let base_unix = NTP_EPOCH_SECS.load(Ordering::Relaxed);
-            let utc_now = if base_unix > 0 {
-                let sync_up = NTP_SYNC_UPTIME.load(Ordering::Relaxed);
-                let elapsed_since = snap.uptime_secs.saturating_sub(sync_up);
-                base_unix.saturating_add(elapsed_since)
+            let boot_epoch = BOOT_EPOCH_SECS.load(Ordering::Relaxed);
+            let utc_now = if boot_epoch > 0 {
+                boot_epoch.saturating_add(now.as_secs() as u32)
             } else {
                 0
             };
@@ -2224,38 +2241,38 @@ async fn main(spawner: Spawner) -> ! {
                 snap.clock_hhmm = None;
             }
 
-            // Persist new jackpot block immediately, new all-time best (<=300s), or periodic stats (<=900s)
+            // Persist new jackpot block immediately, new all-time best (<=300s), and periodic stats (<=900s)
             let cur_best = snap.best_diff;
             let stats_changed = snap.shares_ok != cfg.shares_ok_total
                 || snap.shares_rej != cfg.shares_rej_total
                 || snap.shares_stale != cfg.shares_stale_total;
+            let mut flush_stats = false;
             if snap.blocks_found > cfg.blocks_found {
                 cfg.blocks_found = snap.blocks_found;
+                flush_stats = true;
+            }
+            if cur_best > cfg.best_diff && now.saturating_duration_since(last_best_save).as_secs() >= 300 {
+                flush_stats = true;
+            }
+            if stats_changed && now.saturating_duration_since(last_stats_save).as_secs() >= 900 {
+                flush_stats = true;
+            }
+            if flush_stats {
                 cfg.best_diff = cfg.best_diff.max(cur_best);
                 cfg.best_diff_milli = (cfg.best_diff * 1000.0).min(u32::MAX as f64) as u32;
                 cfg.shares_ok_total = snap.shares_ok;
                 cfg.shares_rej_total = snap.shares_rej;
                 cfg.shares_stale_total = snap.shares_stale;
-                last_best_save = Instant::now();
-                last_stats_save = Instant::now();
-                CONFIG_DIRTY.store(true, Ordering::Relaxed);
-            } else if cur_best > cfg.best_diff && last_best_save.elapsed().as_secs() >= 300 {
-                cfg.best_diff = cur_best;
-                cfg.best_diff_milli = (cfg.best_diff * 1000.0).min(u32::MAX as f64) as u32;
-                last_best_save = Instant::now();
-                CONFIG_DIRTY.store(true, Ordering::Relaxed);
-            } else if stats_changed && last_stats_save.elapsed().as_secs() >= 900 {
-                cfg.shares_ok_total = snap.shares_ok;
-                cfg.shares_rej_total = snap.shares_rej;
-                cfg.shares_stale_total = snap.shares_stale;
-                last_stats_save = Instant::now();
+                last_best_save = now;
+                last_stats_save = now;
                 CONFIG_DIRTY.store(true, Ordering::Relaxed);
             }
 
             // Screen timeout check
             if screen_on
                 && cfg.screen_timeout_mins > 0
-                && last_activity.elapsed().as_secs() >= (cfg.screen_timeout_mins as u64) * 60
+                && now.saturating_duration_since(last_activity).as_secs()
+                    >= (cfg.screen_timeout_mins as u64) * 60
             {
                 screen_on = false;
                 let _ = bl_ch.set_duty(0);
@@ -2270,48 +2287,49 @@ async fn main(spawner: Spawner) -> ! {
             snap.history_khs.rotate_left(1);
             snap.history_khs[23] = snap.total_khs as u16;
 
-            if let Ok(mut tguard) = SHARED_TELEMETRY.try_lock() {
-                *tguard = Some(WebTelemetry {
-                    hostname: snap.hostname.clone(),
-                    worker: snap.worker.clone(),
-                    ip_str: snap.ip_str.clone(),
-                    pool_host: snap.pool_host.clone(),
-                    pool_port: snap.pool_port,
-                    wifi_connected: snap.wifi_connected,
-                    pool_connected: snap.pool_connected,
-                    using_backup: snap.using_backup,
-                    total_khs: snap.total_khs,
-                    hw_khs: snap.hw_khs,
-                    sw_khs: snap.sw_khs,
-                    shares_ok: snap.shares_ok,
-                    shares_rej: snap.shares_rej,
-                    shares_stale: snap.shares_stale,
-                    session_best: snap.session_best,
-                    best_diff: snap.best_diff,
-                    pool_diff: snap.pool_diff,
-                    pool_ping_ms: snap.pool_ping_ms,
-                    jobs_recv: snap.jobs_recv,
-                    uptime_secs: snap.uptime_secs,
-                    brightness: BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8,
-                    screen_on,
-                    block_height: BLOCK_HEIGHT.load(Ordering::Relaxed),
-                    fast_fee_sat: FAST_FEE_SAT.load(Ordering::Relaxed) as u16,
-                    btc_price: BTC_PRICE.load(Ordering::Relaxed),
-                    has_dual_ota: HAS_DUAL_OTA.load(Ordering::Relaxed),
-                    ota_slot: OTA_SLOT.try_lock().map(|g| *g).unwrap_or("factory"),
-                    accent_rgb: preview_accent.unwrap_or(cfg.accent_rgb),
-                    currency: cfg.currency.clone(),
-                    coin: snap.coin,
-                    net_diff: snap.net_diff,
-                    blocks_found: snap.blocks_found,
-                    night_dimming: snap.night_dimming,
-                    flip_display: cfg.flip_display,
-                    invert_colors: cfg.invert_colors,
-                    temp_c: snap.temp_c,
-                    thermal_throttle: snap.thermal_throttle,
-                    heap_free: esp_alloc::HEAP.free() as u32,
-                });
-            }
+            let tel_snap = WebTelemetry {
+                hostname: snap.hostname.clone(),
+                worker: snap.worker.clone(),
+                ip_str: snap.ip_str.clone(),
+                pool_host: snap.pool_host.clone(),
+                pool_port: snap.pool_port,
+                wifi_connected: snap.wifi_connected,
+                pool_connected: snap.pool_connected,
+                using_backup: snap.using_backup,
+                total_khs: snap.total_khs,
+                hw_khs: snap.hw_khs,
+                sw_khs: snap.sw_khs,
+                shares_ok: snap.shares_ok,
+                shares_rej: snap.shares_rej,
+                shares_stale: snap.shares_stale,
+                session_best: snap.session_best,
+                best_diff: snap.best_diff,
+                pool_diff: snap.pool_diff,
+                pool_ping_ms: snap.pool_ping_ms,
+                jobs_recv: snap.jobs_recv,
+                uptime_secs: snap.uptime_secs,
+                brightness: BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8,
+                screen_on,
+                block_height: BLOCK_HEIGHT.load(Ordering::Relaxed),
+                fast_fee_sat: FAST_FEE_SAT.load(Ordering::Relaxed) as u16,
+                btc_price: BTC_PRICE.load(Ordering::Relaxed),
+                has_dual_ota: HAS_DUAL_OTA.load(Ordering::Relaxed),
+                ota_slot: OTA_SLOT.try_lock().map(|g| *g).unwrap_or("factory"),
+                accent_rgb: preview.accent_rgb.unwrap_or(cfg.accent_rgb),
+                currency: cfg.currency.clone(),
+                coin: snap.coin,
+                net_diff: snap.net_diff,
+                blocks_found: snap.blocks_found,
+                night_dimming: snap.night_dimming,
+                flip_display: cfg.flip_display,
+                invert_colors: cfg.invert_colors,
+                temp_c: snap.temp_c,
+                thermal_throttle: snap.thermal_throttle,
+                heap_free: esp_alloc::HEAP.free() as u32,
+            };
+            critical_section::with(|cs| {
+                *SHARED_TELEMETRY.borrow(cs).borrow_mut() = Some(tel_snap);
+            });
 
             info!(
                 "Rate: {:.1} KH/s (HW {:.1} + SW {:.1}) | Temp={:.1}C | Shares={}/{}/{}",
@@ -2324,9 +2342,12 @@ async fn main(spawner: Spawner) -> ! {
                 snap.shares_stale
             );
 
-            if screen_on && ota_prev_pct == 255 && last_disp.elapsed().as_millis() >= 2000 {
-                last_disp = Instant::now();
-                if cfg.auto_brightness && preview_bright.is_none() {
+            if screen_on
+                && ota_prev_pct == 255
+                && now.saturating_duration_since(last_disp).as_millis() >= 2000
+            {
+                last_disp = now;
+                if cfg.auto_brightness && preview.brightness.is_none() {
                     for _ in 0..8 {
                         if let Ok(raw) = adc1.read_oneshot(&mut ldr_pin) {
                             ldr_smooth = (ldr_smooth * 3 + raw as u32) / 4;
@@ -2339,7 +2360,7 @@ async fn main(spawner: Spawner) -> ! {
                         }
                     }
                 }
-                let day_pct = preview_bright.unwrap_or_else(|| {
+                let day_pct = preview.brightness.unwrap_or_else(|| {
                     if cfg.auto_brightness {
                         ldr_pct
                     } else {
@@ -2347,7 +2368,7 @@ async fn main(spawner: Spawner) -> ! {
                     }
                 });
                 let night_frac = if cfg.night_dim && utc_now > 0 {
-                    sun_night_fraction(
+                    solar_cache.night_fraction(
                         utc_now,
                         cfg.latitude as f64,
                         cfg.longitude as f64,
@@ -2370,6 +2391,7 @@ async fn main(spawner: Spawner) -> ! {
                 let _ = draw_update_diff(&mut display, &snap, prev_snap.as_ref());
                 prev_snap = Some(snap.clone());
             }
+            start_tsens_sample();
         }
 
         embassy_futures::yield_now().await;

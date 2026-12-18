@@ -162,7 +162,8 @@ pub fn build_header(
     let mut hdr = [0u8; 80];
     let orig_ver = u32::from_be_bytes(job.version);
     let (rolled_ver, version_bits) = if version_mask != 0 {
-        let bits = (roll_val.wrapping_mul(0x2000)) & version_mask;
+        let shift = version_mask.trailing_zeros();
+        let bits = roll_val.wrapping_shl(shift) & version_mask;
         let v = (orig_ver & !version_mask) | bits;
         (v, Some(v & version_mask))
     } else {
@@ -319,21 +320,28 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
                 let mut port: Option<u16> = None;
                 let mut wait_s = 0u32;
                 if let Some(params) = find_array_after(trimmed, "\"params\"") {
-                    let mut cur = params.strip_prefix('[').unwrap_or("");
-                    if let Some(h) = next_quoted_str(&mut cur) {
+                    let mut cur = params.strip_prefix('[').unwrap_or("").trim_start();
+                    if let Some(after_null) = cur.strip_prefix("null") {
+                        cur = after_null;
+                    } else if let Some(h) = next_quoted_str(&mut cur) {
                         if !h.is_empty() {
                             let mut hs = String::new();
                             if hs.push_str(h).is_ok() {
                                 host = Some(hs);
                             }
                         }
-                        let mut nums = cur.trim_start_matches([',', ' ']).split([',', ']', ' ']);
-                        if let Some(p_s) = nums.next() {
-                            port = p_s.trim_matches('"').parse::<u16>().ok();
+                    }
+                    let mut toks = cur
+                        .split([',', ']', ' ', '\t'])
+                        .map(|t| t.trim_matches('"'))
+                        .filter(|t| !t.is_empty());
+                    if let Some(p_s) = toks.next() {
+                        if !p_s.eq_ignore_ascii_case("null") {
+                            port = p_s.parse::<u16>().ok();
                         }
-                        if let Some(w_s) = nums.next() {
-                            wait_s = w_s.trim_matches('"').parse::<u32>().unwrap_or(0);
-                        }
+                    }
+                    if let Some(w_s) = toks.next() {
+                        wait_s = w_s.parse::<u32>().unwrap_or(0);
                     }
                 }
                 return StratumEvent::Reconnect { host, port, wait_s };
@@ -349,7 +357,8 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
             let mut mask = 0u32;
             if find_json_bool(trimmed, "\"version-rolling\"") == Some(true) {
                 if let Some(m_hex) = find_json_str(trimmed, "\"version-rolling.mask\"") {
-                    mask = u32::from_str_radix(m_hex.trim_start_matches("0x"), 16).unwrap_or(0);
+                    let clean = m_hex.trim_start_matches("0x").trim_start_matches("0X");
+                    mask = u32::from_str_radix(clean, 16).unwrap_or(0);
                 }
             }
             return StratumEvent::ConfigureOk { version_mask: mask };
@@ -383,35 +392,61 @@ fn has_stale_error(s: &str) -> bool {
         || b.windows(7).any(|w| w.eq_ignore_ascii_case(b"expired"))
 }
 
+fn find_json_val<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let b = s.as_bytes();
+    let kb = key.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < b.len() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b[i] == b'\\' {
+                esc = true;
+            } else if b[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' {
+            if i + kb.len() <= b.len() && &b[i..i + kb.len()] == kb {
+                let after = s[i + kb.len()..].trim_start();
+                if let Some(val) = after.strip_prefix(':') {
+                    return Some(val.trim_start());
+                }
+            }
+            in_str = true;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn has_non_null_error(s: &str) -> bool {
-    let Some(idx) = s.find("\"error\"") else {
+    let Some(v) = find_json_val(s, "\"error\"") else {
         return false;
     };
-    let Some(colon) = s[idx + 7..].trim_start().strip_prefix(':') else {
-        return false;
-    };
-    let v = colon.trim_start();
     !(v.starts_with("null") || v.starts_with("false"))
 }
 
 fn find_json_str<'a>(s: &'a str, key: &str) -> Option<&'a str> {
-    let idx = s.find(key)?;
-    let mut rest = s[idx + key.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let mut rest = find_json_val(s, key)?;
+    if !rest.starts_with('"') {
+        return None;
+    }
     next_quoted_str(&mut rest)
 }
 
 fn find_json_u32(s: &str, key: &str) -> Option<u32> {
-    let idx = s.find(key)?;
-    let rest = s[idx + key.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let num: &str = rest.split([',', '}', ' ']).next()?;
+    let rest = find_json_val(s, key)?;
+    let num: &str = rest.split([',', '}', ']', ' ', '\t']).next()?;
     num.parse::<u32>().ok()
 }
 
 fn find_json_bool(s: &str, key: &str) -> Option<bool> {
-    let idx = s.find(key)?;
-    let rest = s[idx + key.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = find_json_val(s, key)?;
     if rest.starts_with("true") {
         Some(true)
     } else if rest.starts_with("false") {
@@ -455,9 +490,7 @@ fn find_balanced_array(s: &str) -> Option<&str> {
 }
 
 fn find_array_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
-    let idx = s.find(key)?;
-    let rest = s[idx + key.len()..].trim_start().strip_prefix(':')?.trim_start();
-    find_balanced_array(rest)
+    find_balanced_array(find_json_val(s, key)?)
 }
 
 fn next_quoted_str<'a>(s: &mut &'a str) -> Option<&'a str> {
@@ -479,24 +512,8 @@ fn next_quoted_str<'a>(s: &mut &'a str) -> Option<&'a str> {
 }
 
 fn parse_extranonce_pair(arr: &str) -> Option<SubscribeInfo> {
-    let mut cur = arr.strip_prefix('[')?.trim_start();
-    let en1_hex = next_quoted_str(&mut cur)?;
-    let mut en1: Vec<u8, 16> = Vec::new();
-    let mut tmp = [0u8; 16];
-    let len = hex_to_bytes(en1_hex, &mut tmp).ok()?;
-    let _ = en1.extend_from_slice(&tmp[..len]);
-
-    let num_str = cur
-        .trim_start_matches([',', ' '])
-        .split([',', ']', ' '])
-        .next()
-        .unwrap_or("4");
-    let en2_size = num_str.parse::<usize>().unwrap_or(4).clamp(1, 8);
-
-    Some(SubscribeInfo {
-        extranonce1: en1,
-        extranonce2_size: en2_size,
-    })
+    let cur = arr.strip_prefix('[')?.trim_start();
+    parse_extranonce_tail(cur)
 }
 
 fn parse_subscribe_result(arr: &str) -> Option<SubscribeInfo> {
@@ -507,13 +524,19 @@ fn parse_subscribe_result(arr: &str) -> Option<SubscribeInfo> {
     } else {
         inner
     };
+    parse_extranonce_tail(rest)
+}
 
-    let mut cur = rest;
+fn parse_extranonce_tail(mut cur: &str) -> Option<SubscribeInfo> {
     let en1_hex = next_quoted_str(&mut cur)?;
     let mut en1: Vec<u8, 16> = Vec::new();
-    let mut tmp = [0u8; 16];
-    let len = hex_to_bytes(en1_hex, &mut tmp).ok()?;
-    let _ = en1.extend_from_slice(&tmp[..len]);
+    let bytes = en1_hex.as_bytes();
+    if bytes.len() % 2 != 0 || bytes.len() / 2 > 16 {
+        return None;
+    }
+    for pair in bytes.chunks_exact(2) {
+        let _ = en1.push((hex_nibble(pair[0]).ok()? << 4) | hex_nibble(pair[1]).ok()?);
+    }
 
     let num_str = cur
         .trim_start_matches([',', ' '])
@@ -562,31 +585,31 @@ fn parse_notify_params(arr: &str) -> Option<StratumJob> {
         job.coinb1_state.update(&chunk[..ci]);
     }
 
-    let mut tmp = [0u8; 1024];
     let cb2 = next_quoted_str(&mut cur)?;
-    let l2 = hex_to_bytes(cb2, &mut tmp).ok()?;
-    if job.coinb2.extend_from_slice(&tmp[..l2]).is_err() {
+    let cb2_b = cb2.as_bytes();
+    if cb2_b.len() % 2 != 0 || cb2_b.len() / 2 > 1024 {
         return None;
+    }
+    for pair in cb2_b.chunks_exact(2) {
+        if job
+            .coinb2
+            .push((hex_nibble(pair[0]).ok()? << 4) | hex_nibble(pair[1]).ok()?)
+            .is_err()
+        {
+            return None;
+        }
     }
 
     // Merkle branch array `[...]`
     let br_start = cur.find('[')?;
-    let mut br_end = None;
-    for (i, b) in cur[br_start..].bytes().enumerate() {
-        if b == b']' {
-            br_end = Some(br_start + i);
-            break;
-        }
-    }
-    let br_end = br_end?;
-    let mut br_slice = &cur[br_start..=br_end];
+    let mut br_slice = find_balanced_array(&cur[br_start..])?;
+    cur = &cur[br_start + br_slice.len()..];
     while let Some(b_hex) = next_quoted_str(&mut br_slice) {
         let mut branch = [0u8; 32];
         if hex_to_bytes(b_hex, &mut branch).ok()? == 32 {
             let _ = job.merkle_branches.push(branch);
         }
     }
-    cur = &cur[br_end + 1..];
 
     let ver = next_quoted_str(&mut cur)?;
     if hex_to_bytes(ver, &mut job.version).ok()? != 4 {

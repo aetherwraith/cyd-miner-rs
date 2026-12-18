@@ -7,6 +7,18 @@
 
 use core::arch::global_asm;
 use core::ptr::read_volatile;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+static HW_RUN_PTR: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Signal any active Core 1 `cyd_hw_mine_v2` loop to stop on the very next nonce check.
+#[esp_hal::ram]
+pub fn abort_hw_mining() {
+    let ptr = HW_RUN_PTR.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        unsafe { core::ptr::write_volatile(ptr, 0) };
+    }
+}
 
 /// Standard SHA-256 initial hash values (H0..H7).
 pub const IV: [u32; 8] = [
@@ -153,16 +165,26 @@ impl Sha256State {
         }
     }
 
-    pub fn update(&mut self, data: &[u8]) {
-        for &byte in data {
-            self.buf[self.buf_len] = byte;
-            self.buf_len += 1;
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.buf_len > 0 {
+            let need = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + need].copy_from_slice(&data[..need]);
+            self.buf_len += need;
+            data = &data[need..];
             if self.buf_len == 64 {
                 compress_block_bytes(&mut self.state, &self.buf);
                 self.buf_len = 0;
             }
         }
-        self.total_len += data.len() as u64;
+        while data.len() >= 64 {
+            compress_block_bytes(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
     }
 
     pub fn finalize(mut self) -> [u8; 32] {
@@ -521,7 +543,9 @@ pub fn mine_chunk_hw_ctx(
 
     unsafe {
         while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
+        HW_RUN_PTR.store(&raw mut ctx.run, Ordering::Release);
         let hit = cyd_hw_mine_v2(SHA_TEXT_BASE as *mut u32, ctx as *mut PlCtx);
+        HW_RUN_PTR.store(core::ptr::null_mut(), Ordering::Release);
         let done = count.saturating_sub(ctx.budget);
         if hit != 0 {
             let hit_nonce = ctx.nonce.wrapping_sub(1).swap_bytes();

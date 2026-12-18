@@ -205,25 +205,14 @@ pub struct MinerConfig {
 
 impl Default for MinerConfig {
     fn default() -> Self {
-        let mut ssid = String::new();
-        let _ = ssid.push_str("bedrock");
-        let mut pool_host = String::new();
-        let _ = pool_host.push_str("bch.nexuspool.io");
-        let mut wallet = String::new();
-        let _ = wallet.push_str("qp97c55nspk0jgd6swf5h06lrygshflsvg6seeay6m");
-        let mut worker = String::new();
-        let _ = worker.push_str("nm2");
-        let mut pool_pw = String::new();
-        let _ = pool_pw.push_str("x");
-
         Self {
-            ssid,
+            ssid: String::new(),
             wifi_pw: String::new(),
-            pool_host,
-            pool_port: 3351,
-            wallet,
-            worker,
-            pool_pw,
+            pool_host: crate::hstr("public-pool.io"),
+            pool_port: 21496,
+            wallet: String::new(),
+            worker: crate::hstr("cyd-rs"),
+            pool_pw: default_pool_pw(),
             best_diff_milli: 0,
             brightness: 25,
             backup_pool_host: String::new(),
@@ -273,8 +262,13 @@ impl Default for MinerConfig {
 
 fn format_stratum_user(wallet: &str, worker: &str) -> String<128> {
     let mut user: String<128> = String::new();
-    let _ = user.push_str(wallet);
-    if !worker.is_empty() && !wallet.contains('.') {
+    let base = if !worker.is_empty() {
+        wallet.split('.').next().unwrap_or(wallet)
+    } else {
+        wallet
+    };
+    let _ = user.push_str(base);
+    if !worker.is_empty() {
         if !user.is_empty() {
             let _ = user.push('.');
         }
@@ -367,16 +361,15 @@ impl MinerConfig {
 
     /// Blank WiFi + cleared stats config used by `POST /api/reset` to enter AP setup mode.
     pub fn factory_blank() -> Self {
-        let mut cfg = Self::default();
-        cfg.ssid.clear();
-        cfg.wifi_pw.clear();
-        cfg.best_diff_milli = 0;
-        cfg.best_diff = 0.0;
-        cfg.blocks_found = 0;
-        cfg.shares_ok_total = 0;
-        cfg.shares_rej_total = 0;
-        cfg.shares_stale_total = 0;
-        cfg
+        Self::default()
+    }
+    pub fn last_flash_offset(&self) -> u32 {
+        let _ = self;
+        if ACTIVE_SLOT.load(Ordering::Relaxed) == 0 {
+            CONFIG_FLASH_OFFSET
+        } else {
+            CONFIG_FLASH_OFFSET_B
+        }
     }
 }
 
@@ -435,24 +428,24 @@ pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
     let slot_b = read_config_slot(flash, CONFIG_FLASH_OFFSET_B);
     match (slot_a, slot_b) {
         (Some((sa, ca)), Some((sb, cb))) => {
-            if sb >= sa {
+            if (sb.wrapping_sub(sa) as i32) >= 0 {
                 ACTIVE_SLOT.store(1, Ordering::Relaxed);
-                NEXT_SEQ.store(sb.saturating_add(1), Ordering::Relaxed);
+                NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
                 cb
             } else {
                 ACTIVE_SLOT.store(0, Ordering::Relaxed);
-                NEXT_SEQ.store(sa.saturating_add(1), Ordering::Relaxed);
+                NEXT_SEQ.store(sa.wrapping_add(1), Ordering::Relaxed);
                 ca
             }
         }
         (Some((sa, ca)), None) => {
             ACTIVE_SLOT.store(0, Ordering::Relaxed);
-            NEXT_SEQ.store(sa.saturating_add(1), Ordering::Relaxed);
+            NEXT_SEQ.store(sa.wrapping_add(1), Ordering::Relaxed);
             ca
         }
         (None, Some((sb, cb))) => {
             ACTIVE_SLOT.store(1, Ordering::Relaxed);
-            NEXT_SEQ.store(sb.saturating_add(1), Ordering::Relaxed);
+            NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
             cb
         }
         (None, None) => {

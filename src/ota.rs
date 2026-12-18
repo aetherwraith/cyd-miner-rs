@@ -86,14 +86,9 @@ where
     info!("OTA upload starting -> slot {:?}", next_slot);
 
     let mut stream_buf = vec![0u8; 2048];
-    let mut buf_len = 0usize;
-    let mut total_rx = 0usize;
-    let mut init_off = 0usize;
-    let init_copy = initial_body.len().min(stream_buf.len());
-    stream_buf[..init_copy].copy_from_slice(&initial_body[..init_copy]);
-    buf_len += init_copy;
-    total_rx += init_copy;
-    init_off += init_copy;
+    let mut buf_len = initial_body.len().min(stream_buf.len());
+    let mut total_rx = buf_len;
+    stream_buf[..buf_len].copy_from_slice(&initial_body[..buf_len]);
 
     // If multipart, strip the initial multipart headers up to `\r\n\r\n`
     if boundary.is_some() {
@@ -147,7 +142,7 @@ where
 
     loop {
         // Determine how many bytes in `stream_buf[..buf_len]` are safe to flush
-        let at_eof = total_rx >= content_length && init_off >= initial_body.len();
+        let at_eof = total_rx >= content_length;
         if at_eof && !tail_marker.is_empty() {
             if let Some(pos) = find_subslice(&stream_buf[..buf_len], tail_marker.as_bytes()) {
                 buf_len = pos;
@@ -173,15 +168,9 @@ where
                     if (flash_off as usize) + 4096 > part_cap {
                         return Err("image overflowed partition");
                     }
-                    enter_flash().await;
-                    let er = region.erase(flash_off, flash_off + 4096);
-                    let wr = if er.is_ok() {
-                        region.write(flash_off, &sector_buf)
-                    } else {
-                        er
-                    };
-                    exit_flash().await;
-                    wr.map_err(|_| "flash sector write failed")?;
+                    write_sector_paused(&mut region, flash_off, &sector_buf, &mut enter_flash, &mut exit_flash)
+                        .await?;
+                    embassy_futures::yield_now().await;
                     flash_off += 4096;
                     sector_fill = 0;
                     let pct = ((flash_off as u64 * 100) / (content_length as u64).max(1)).min(99) as u8;
@@ -204,15 +193,6 @@ where
             break;
         }
 
-        if init_off < initial_body.len() {
-            let take = (initial_body.len() - init_off).min(stream_buf.len() - buf_len);
-            stream_buf[buf_len..buf_len + take]
-                .copy_from_slice(&initial_body[init_off..init_off + take]);
-            buf_len += take;
-            total_rx += take;
-            init_off += take;
-            continue;
-        }
         let want = (content_length - total_rx).min(stream_buf.len() - buf_len);
         match embassy_time::with_timeout(
             Duration::from_secs(5),
@@ -241,15 +221,8 @@ where
         if (flash_off as usize) + 4096 > part_cap {
             return Err("image overflowed partition");
         }
-        enter_flash().await;
-        let er = region.erase(flash_off, flash_off + 4096);
-        let wr = if er.is_ok() {
-            region.write(flash_off, &sector_buf)
-        } else {
-            er
-        };
-        exit_flash().await;
-        wr.map_err(|_| "flash sector write failed")?;
+        write_sector_paused(&mut region, flash_off, &sector_buf, &mut enter_flash, &mut exit_flash)
+            .await?;
         flash_off += sector_fill as u32;
     }
 
@@ -271,4 +244,22 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn write_sector_paused<E: AsyncFnMut(), X: AsyncFnMut()>(
+    region: &mut esp_bootloader_esp_idf::partitions::AutoFlashRegion<'_, '_>,
+    offset: u32,
+    sector: &[u8],
+    enter_flash: &mut E,
+    exit_flash: &mut X,
+) -> Result<(), &'static str> {
+    enter_flash().await;
+    let er = region.erase(offset, offset + 4096);
+    let wr = if er.is_ok() {
+        region.write(offset, sector)
+    } else {
+        er
+    };
+    exit_flash().await;
+    wr.map_err(|_| "flash sector write failed")
 }

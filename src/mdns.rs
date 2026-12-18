@@ -191,6 +191,7 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> (bool, bool) {
         if first_len == hostname.len()
             && first_lbl[..first_len].eq_ignore_ascii_case(hostname)
             && second_lbl[..second_len].eq_ignore_ascii_case(b"local")
+            && third_len == 0
         {
             want_a = true;
         } else if (first_lbl[..first_len].eq_ignore_ascii_case(b"_nerdminer")
