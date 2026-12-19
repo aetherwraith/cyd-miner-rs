@@ -81,8 +81,8 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
     }
     diff == 0
 }
@@ -771,6 +771,30 @@ pub fn check_http_auth(hdr_bytes: &[u8], expected_pass: &str) -> bool {
     false
 }
 
+/// Pure parser for Open-Meteo `current=pressure_msl` JSON (skips `"current_units"`, tolerates whitespace).
+pub fn parse_open_meteo_qnh(body: &str) -> Option<f32> {
+    let mut rest = body;
+    let tail = loop {
+        let idx = rest.find("\"current\"")?;
+        let after_key = rest[idx + 9..].trim_ascii_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let after_ws = after_colon.trim_ascii_start();
+            if after_ws.starts_with('{') {
+                break after_ws;
+            }
+        }
+        rest = &rest[idx + 9..];
+    };
+    let p_idx = tail.find("\"pressure_msl\"")?;
+    let after = tail[p_idx + 14..].trim_start_matches(|c: char| c == ':' || c.is_ascii_whitespace());
+    let end = after
+        .bytes()
+        .position(|b| !(b.is_ascii_digit() || b == b'.' || b == b'-'))
+        .unwrap_or(after.len());
+    let val = parse_f64_ascii(&after[..end])? as f32;
+    (val.is_finite() && (850.0..=1100.0).contains(&val)).then_some(val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,5 +898,20 @@ mod tests {
         bad_dns[12] = 0xC0;
         bad_dns[13] = 0x0C;
         assert!(dns_skip_qname(&bad_dns, 12).is_none());
+    }
+
+    #[test]
+    fn test_parse_open_meteo_qnh() {
+        let normal = r#"{"latitude":54.6,"current_units":{"time":"iso8601","pressure_msl":"hPa"},"current":{"time":"2026-04-12T10:00","pressure_msl":1018.4}}"#;
+        assert!((parse_open_meteo_qnh(normal).unwrap() - 1018.4).abs() < 0.01);
+
+        let spaced = r#"{ "current_units" : { "pressure_msl" : "hPa" }, "current" : { "pressure_msl" : 992.75 } }"#;
+        assert!((parse_open_meteo_qnh(spaced).unwrap() - 992.75).abs() < 0.01);
+
+        let out_of_range = r#"{"current":{"pressure_msl":1250.0}}"#;
+        assert!(parse_open_meteo_qnh(out_of_range).is_none());
+
+        let missing = r#"{"current_units":{"pressure_msl":"hPa"}}"#;
+        assert!(parse_open_meteo_qnh(missing).is_none());
     }
 }

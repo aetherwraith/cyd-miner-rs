@@ -82,6 +82,7 @@ pub struct WebTelemetry {
     pub mac_id: String<12>,
     pub use_fahrenheit: bool,
     pub mining_enabled: bool,
+    pub auto_brightness: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -324,28 +325,7 @@ impl Drop for PoolTestGuard {
     }
 }
 
-struct ByteFmt<'a> {
-    buf: &'a mut [u8],
-    len: usize,
-}
-
-impl<'a> ByteFmt<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, len: 0 }
-    }
-}
-
-impl Write for ByteFmt<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let b = s.as_bytes();
-        if self.len + b.len() > self.buf.len() {
-            return Err(core::fmt::Error);
-        }
-        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
-        self.len += b.len();
-        Ok(())
-    }
-}
+use crate::SliceWriter;
 
 pub fn last_http_activity_secs() -> u32 {
     LAST_HTTP_SECS.load(Ordering::Relaxed)
@@ -421,6 +401,19 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut dyn Write) {
     let _ = write_json_str(out, t.coin);
     let _ = out.write_str(",\"reset_reason\":");
     let _ = write_json_str(out, t.reset_reason);
+    let _ = write!(
+        out,
+        ",\"mining_enabled\":{},\"has_env\":{}",
+        t.mining_enabled, t.env.connected
+    );
+    if t.env.connected {
+        let _ = write!(
+            out,
+            ",\"env_sensor\":\"{}\",\"env_temp_c\":{:.2}",
+            t.env.sensor.as_str(),
+            t.env.temp_c
+        );
+    }
     let _ = out.write_char('}');
 }
 
@@ -965,11 +958,12 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> PatchAp
 
 fn prepare_config_patch<C: Fn() -> MinerConfig>(
     req_buf: &[u8],
+    body_start: usize,
     total: usize,
     cl_hdr: usize,
     get_cfg: &C,
 ) -> Result<(Box<ConfigPatch>, bool), (bool, &'static str)> {
-    let body = extract_body_or_err(req_buf, total, cl_hdr)?;
+    let body = extract_body_or_err(req_buf, body_start, total, cl_hdr)?;
     let patch = ConfigPatch::from_json(body).map_err(|e| (false, e))?;
     let cur_cfg = get_cfg();
     if let Err(msg) = validate_config_patch(&patch, &cur_cfg) {
@@ -979,12 +973,13 @@ fn prepare_config_patch<C: Fn() -> MinerConfig>(
     Ok((patch, net_chg))
 }
 
-fn extract_body_or_err<'a>(
-    req_buf: &'a [u8],
+fn extract_body_or_err(
+    req_buf: &[u8],
+    body_start: usize,
     total: usize,
     cl_hdr: usize,
-) -> Result<&'a str, (bool, &'static str)> {
-    extract_req_body(req_buf, total, cl_hdr).map_err(|trunc| {
+) -> Result<&str, (bool, &'static str)> {
+    extract_req_body(req_buf, body_start, total, cl_hdr).map_err(|trunc| {
         if trunc {
             (true, "body truncated or oversized")
         } else {
@@ -993,19 +988,24 @@ fn extract_body_or_err<'a>(
     })
 }
 
-fn extract_req_body<'a>(req_buf: &'a [u8], total: usize, cl_hdr: usize) -> Result<&'a str, bool> {
-    let Some(hdr_end) = crate::find_http_header_end(&req_buf[..total]) else {
+fn extract_req_body(
+    req_buf: &[u8],
+    body_start: usize,
+    total: usize,
+    cl_hdr: usize,
+) -> Result<&str, bool> {
+    if body_start > total {
         return Err(false);
-    };
-    if cl_hdr > 0 && total < hdr_end.saturating_add(cl_hdr) {
+    }
+    if cl_hdr > 0 && total < body_start.saturating_add(cl_hdr) {
         return Err(true); // Truncated / 413
     }
     let body_end = if cl_hdr > 0 {
-        hdr_end + cl_hdr
+        body_start + cl_hdr
     } else {
         total
     };
-    core::str::from_utf8(&req_buf[hdr_end..body_end]).map_err(|_| false)
+    core::str::from_utf8(&req_buf[body_start..body_end]).map_err(|_| false)
 }
 
 fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
@@ -1014,7 +1014,7 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
         "# TYPE cyd_hashrate_khs gauge\ncyd_hashrate_khs {:.1}\ncyd_hashrate_1m_khs {:.1}\ncyd_hashrate_15m_khs {:.1}\ncyd_hashrate_1h_khs {:.1}\n\
          # TYPE cyd_shares_total counter\ncyd_shares_total{{result=\"accepted\"}} {}\ncyd_shares_total{{result=\"rejected\"}} {}\ncyd_shares_total{{result=\"stale\"}} {}\n\
          # TYPE cyd_best_diff gauge\ncyd_best_diff {:.3}\ncyd_pool_diff {:.1}\ncyd_pool_ping_ms {}\ncyd_tts_seconds {}\ncyd_pool_luck_pct {}\n\
-         # TYPE cyd_temp_celsius gauge\ncyd_temp_celsius {:.1}\ncyd_thermal_throttle {}\ncyd_hw_false_hits {}\n\
+         # TYPE cyd_temp_celsius gauge\ncyd_temp_celsius {:.1}\ncyd_thermal_throttle {}\ncyd_hw_false_hits {}\ncyd_mining_enabled {}\n\
          # TYPE cyd_heap_free_bytes gauge\ncyd_heap_free_bytes {}\ncyd_heap_min_free_bytes {}\n\
          # TYPE cyd_wifi_rssi_dbm gauge\ncyd_wifi_rssi_dbm {}\ncyd_pool_connected {}\n\
          # TYPE cyd_blocks_found counter\ncyd_blocks_found {}\ncyd_uptime_seconds {}\n",
@@ -1033,6 +1033,7 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
         t.temp_c,
         u8::from(t.thermal_throttle),
         t.hw_false_hits,
+        u8::from(t.mining_enabled),
         t.heap_free,
         t.heap_min_free,
         t.wifi_rssi,
@@ -1044,25 +1045,33 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
         let _ = write!(
             out,
             "# TYPE cyd_env_temp_c gauge\ncyd_env_temp_c {:.2}\n\
-             # TYPE cyd_env_humidity_pct gauge\ncyd_env_humidity_pct {:.1}\n\
              # TYPE cyd_env_pressure_hpa gauge\ncyd_env_pressure_hpa {:.2}\n\
-             # TYPE cyd_env_altitude_m gauge\ncyd_env_altitude_m {:.1}\n\
-             # TYPE cyd_env_gas_kohm gauge\ncyd_env_gas_kohm {:.1}\n\
-             # TYPE cyd_env_iaq gauge\ncyd_env_iaq {}\n",
+             # TYPE cyd_env_pressure_delta_3h_hpa gauge\ncyd_env_pressure_delta_3h_hpa {:.2}\n\
+             # TYPE cyd_env_qnh_hpa gauge\ncyd_env_qnh_hpa {:.2}\n\
+             # TYPE cyd_env_altitude_m gauge\ncyd_env_altitude_m {:.1}\n",
             t.env.temp_c,
-            t.env.humidity_pct,
             t.env.pressure_hpa,
-            t.env.altitude_m,
-            t.env.gas_kohm,
-            t.env.iaq_score
+            t.env.pressure_delta_3h,
+            t.env.qnh_hpa,
+            t.env.altitude_m
         );
+        if t.env.sensor.has_humidity_gas() {
+            let _ = write!(
+                out,
+                "# TYPE cyd_env_humidity_pct gauge\ncyd_env_humidity_pct {:.1}\n\
+                 # TYPE cyd_env_dew_point_c gauge\ncyd_env_dew_point_c {:.1}\n\
+                 # TYPE cyd_env_gas_kohm gauge\ncyd_env_gas_kohm {:.1}\n\
+                 # TYPE cyd_env_iaq gauge\ncyd_env_iaq {}\n",
+                t.env.humidity_pct, t.env.dew_point_c, t.env.gas_kohm, t.env.iaq_score
+            );
+        }
     }
 }
 
 #[inline(never)]
 fn build_env_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usize {
     let tel = get_tel();
-    let mut f = ByteFmt::new(buf);
+    let mut f = SliceWriter::new(buf);
     crate::env::write_env_json(&mut f, &tel.env);
     f.len
 }
@@ -1075,32 +1084,36 @@ fn build_ambient_sensor_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]
         return None;
     }
     let e = &tel.env;
-    let mut f = ByteFmt::new(buf);
+    let mut f = SliceWriter::new(buf);
     let _ = f.write_str("{\"device_id\":");
     let _ = write_json_str(&mut f, &tel.mac_id);
     let _ = f.write_str(",\"name\":");
     let _ = write_json_str(&mut f, &tel.hostname);
     let _ = write!(
         f,
-        ",\"location\":\"Mining Rig Area\",\"sensor_type\":\"{}\",\"connected\":true,\"temp_c\":{:.2},\"humidity\":{:.1},\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"qnh_synced\":{},\"gas_kohm\":{:.1},\"iaq\":{},\"dew_point_c\":{:.1}}}",
+        ",\"location\":\"Mining Rig Area\",\"sensor_type\":\"{}\",\"connected\":true,\"temp_c\":{:.2},\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"qnh_synced\":{}",
         e.sensor.as_str(),
         e.temp_c,
-        e.humidity_pct,
         e.pressure_hpa,
         e.altitude_m,
         e.qnh_hpa,
-        e.qnh_synced,
-        e.gas_kohm,
-        e.iaq_score,
-        e.dew_point_c
+        e.qnh_synced
     );
+    if e.sensor.has_humidity_gas() {
+        let _ = write!(
+            f,
+            ",\"humidity\":{:.1},\"gas_kohm\":{:.1},\"iaq\":{},\"dew_point_c\":{:.1}",
+            e.humidity_pct, e.gas_kohm, e.iaq_score, e.dew_point_c
+        );
+    }
+    let _ = f.write_char('}');
     Some(f.len)
 }
 
 #[inline(never)]
 fn build_probe_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usize {
     let tel = get_tel();
-    let mut f = ByteFmt::new(buf);
+    let mut f = SliceWriter::new(buf);
     format_probe_json(&tel, &mut f);
     f.len
 }
@@ -1108,7 +1121,7 @@ fn build_probe_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usiz
 #[inline(never)]
 fn build_status_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usize {
     let tel = get_tel();
-    let mut f = ByteFmt::new(buf);
+    let mut f = SliceWriter::new(buf);
     format_status_json(&tel, &mut f);
     f.len
 }
@@ -1116,7 +1129,7 @@ fn build_status_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usi
 #[inline(never)]
 fn build_config_buf<C: Fn() -> MinerConfig>(get_cfg: &C, buf: &mut [u8]) -> usize {
     let cfg = get_cfg();
-    let mut f = ByteFmt::new(buf);
+    let mut f = SliceWriter::new(buf);
     format_config_json(&cfg, &mut f);
     f.len
 }
@@ -1124,7 +1137,7 @@ fn build_config_buf<C: Fn() -> MinerConfig>(get_cfg: &C, buf: &mut [u8]) -> usiz
 #[inline(never)]
 fn build_metrics_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usize {
     let tel = get_tel();
-    let mut f = ByteFmt::new(buf);
+    let mut f = SliceWriter::new(buf);
     format_metrics_prom(&tel, &mut f);
     f.len
 }
@@ -1132,7 +1145,7 @@ fn build_metrics_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> us
 #[inline(never)]
 fn build_history_buf<M: Fn() -> HistorySnapshot>(get_hist: &M, buf: &mut [u8]) -> usize {
     let h = get_hist();
-    let mut f = ByteFmt::new(buf);
+    let mut f = SliceWriter::new(buf);
     format_history_json(&h, Instant::now().as_secs() as u32, &mut f);
     f.len
 }
@@ -1140,9 +1153,32 @@ fn build_history_buf<M: Fn() -> HistorySnapshot>(get_hist: &M, buf: &mut [u8]) -
 #[inline(never)]
 fn copy_str_buf<S: Fn() -> String<512>>(get_s: &S, buf: &mut [u8]) -> usize {
     let s = get_s();
-    let mut f = ByteFmt::new(buf);
+    let mut f = SliceWriter::new(buf);
     let _ = f.write_str(s.as_str());
     f.len
+}
+
+/// Heap-boxed pool TCP connectivity probe so its socket buffers never bloat 4× `http_task` `.bss`.
+#[inline(never)]
+async fn probe_pool_tcp(stack: Stack<'static>, host: String<64>, port: u16) -> Result<u64, &'static str> {
+    let ip = crate::resolve_host(stack, host.as_str())
+        .await
+        .ok_or("dns failed")?;
+    let mut trx = [0u8; 64];
+    let mut ttx = [0u8; 64];
+    let mut tsock = TcpSocket::new(stack, &mut trx, &mut ttx);
+    tsock.set_timeout(Some(Duration::from_secs(4)));
+    let t0 = Instant::now();
+    if matches!(
+        embassy_time::with_timeout(Duration::from_secs(4), tsock.connect((ip, port))).await,
+        Ok(Ok(()))
+    ) {
+        let ms = t0.elapsed().as_millis();
+        tsock.abort();
+        Ok(ms)
+    } else {
+        Err("connect failed")
+    }
 }
 
 async fn write_http_response_inner(
@@ -1154,7 +1190,7 @@ async fn write_http_response_inner(
     extra_hdr: &str,
     body: &[u8],
 ) {
-    let mut hdr: String<288> = String::new();
+    let mut hdr: String<384> = String::new();
     let enc = if gzip { "Content-Encoding: gzip\r\n" } else { "" };
     let cc = if cacheable {
         "Cache-Control: public, max-age=300\r\n"
@@ -1193,7 +1229,7 @@ async fn reply_json_err(
     io_buf: &mut [u8],
 ) {
     let n = {
-        let mut f = ByteFmt::new(io_buf);
+        let mut f = SliceWriter::new(io_buf);
         let _ = f.write_str(if with_ok_false {
             "{\"ok\":false,\"error\":"
         } else {
@@ -1259,7 +1295,7 @@ async fn finish_ota_reply<G: FnMut(WebAction) -> bool>(
     match res {
         Ok(written) => {
             let n = {
-                let mut f = ByteFmt::new(io_buf);
+                let mut f = SliceWriter::new(io_buf);
                 let _ = write!(f, "{{\"ok\":true,\"written\":{}}}", written);
                 f.len
             };
@@ -1270,7 +1306,7 @@ async fn finish_ota_reply<G: FnMut(WebAction) -> bool>(
         }
         Err(msg) => {
             let n = {
-                let mut f = ByteFmt::new(io_buf);
+                let mut f = SliceWriter::new(io_buf);
                 let _ = f.write_str("{\"ok\":false,\"error\":");
                 let _ = write_json_str(&mut f, msg);
                 let _ = f.write_char('}');
@@ -1419,6 +1455,9 @@ where
 
             let expects_100 = crate::find_http_header(&io_buf[..hdr_end], "expect")
                 .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+            let host_is_ap = crate::find_http_header(&io_buf[..hdr_end], "host")
+                .is_none_or(|h| h.is_empty() || h.starts_with("192.168.4.1"));
+            let mut body_start = hdr_end;
 
             if (method, path) == ("POST", "/update") {
                 if cl_hdr < 1024 {
@@ -1457,7 +1496,7 @@ where
                     send_100_continue(&mut sock).await;
                 }
             } else if method == "POST" && cl_hdr > 0 {
-                if hdr_end.saturating_add(cl_hdr) > io_buf.len() {
+                if cl_hdr > io_buf.len() {
                     reply_json_err(
                         &mut sock,
                         true,
@@ -1469,13 +1508,20 @@ where
                     sock.close();
                     continue;
                 }
-                if expects_100 && total < hdr_end + cl_hdr {
+                // Compact already-parsed headers out of `io_buf` so JSON POST bodies get all 2560 B.
+                let tail = total.saturating_sub(hdr_end);
+                if tail > 0 {
+                    io_buf.copy_within(hdr_end..total, 0);
+                }
+                total = tail;
+                body_start = 0;
+                if expects_100 && total < cl_hdr {
                     send_100_continue(&mut sock).await;
                 }
-                while total < hdr_end + cl_hdr {
+                while total < cl_hdr {
                     match embassy_time::with_timeout(
                         Duration::from_millis(1000),
-                        sock.read(&mut io_buf[total..hdr_end + cl_hdr]),
+                        sock.read(&mut io_buf[total..cl_hdr]),
                     )
                     .await
                     {
@@ -1485,8 +1531,6 @@ where
                 }
             }
 
-            let host_is_ap = crate::find_http_header(&io_buf[..hdr_end], "host")
-                .is_none_or(|h| h.is_empty() || h.starts_with("192.168.4.1"));
             match (method, path) {
                 ("GET", "/") => {
                     if ap_mode_now && !host_is_ap {
@@ -1531,14 +1575,34 @@ where
                     }
                 }
                 ("POST", "/api/env/qnh") => {
-                    let _ = on_action(WebAction::SyncQnh);
-                    write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
+                    if !get_tel().env.connected {
+                        write_http_response(
+                            &mut sock,
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"no env sensor\"}",
+                        )
                         .await;
+                    } else {
+                        let _ = on_action(WebAction::SyncQnh);
+                        write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
+                            .await;
+                    }
                 }
                 ("POST", "/api/env/reset_extremes") => {
-                    let _ = on_action(WebAction::ResetEnvExtremes);
-                    write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
+                    if !get_tel().env.connected {
+                        write_http_response(
+                            &mut sock,
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"no env sensor\"}",
+                        )
                         .await;
+                    } else {
+                        let _ = on_action(WebAction::ResetEnvExtremes);
+                        write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
+                            .await;
+                    }
                 }
                 ("GET", "/api/config") => {
                     let n = build_config_buf(&get_cfg, &mut io_buf);
@@ -1568,7 +1632,7 @@ where
                 }
                 ("GET", "/api/logs") => {
                     let n = {
-                        let mut f = ByteFmt::new(&mut io_buf);
+                        let mut f = SliceWriter::new(&mut io_buf);
                         crate::logs::read_logs(&mut f);
                         f.len
                     };
@@ -1593,7 +1657,7 @@ where
                     .await;
                 }
                 ("POST", "/api/config") => {
-                    match prepare_config_patch(&io_buf, total, cl_hdr, &get_cfg) {
+                    match prepare_config_patch(&io_buf, body_start, total, cl_hdr, &get_cfg) {
                         Ok((patch, net_chg)) => {
                             let gen0 = get_cfg_gen();
                             if !on_action(WebAction::UpdateConfig(patch)) {
@@ -1642,7 +1706,7 @@ where
                 ("GET", "/api/system/update") => {
                     let n = {
                         let tel = get_tel();
-                        let mut f = ByteFmt::new(&mut io_buf);
+                        let mut f = SliceWriter::new(&mut io_buf);
                         let _ = write!(
                             f,
                             concat!(
@@ -1657,21 +1721,37 @@ where
                     write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
                 }
                 ("POST", "/update") => {
-                    let mut b_buf: String<72> = String::new();
-                    if let Some(b) = parse_boundary(&io_buf[..hdr_end]) {
-                        let _ = b_buf.push_str(b);
+                    let mut b_buf: String<128> = String::new();
+                    let mut bad_boundary = false;
+                    if let Some(b) = parse_boundary(&io_buf[..hdr_end])
+                        && b_buf.push_str(b).is_err()
+                    {
+                        bad_boundary = true;
                     }
-                    let b_opt = if b_buf.is_empty() { None } else { Some(b_buf.as_str()) };
-                    let sha_opt = crate::find_http_header(&io_buf[..hdr_end], "x-firmware-sha256")
-                        .and_then(parse_sha256_hex);
-                    let res =
-                        on_ota(&mut sock, &io_buf[hdr_end..total], cl_hdr, b_opt, sha_opt).await;
-                    finish_ota_reply(&mut sock, res, &mut io_buf, &mut on_action).await;
+                    if bad_boundary {
+                        reply_json_err(
+                            &mut sock,
+                            false,
+                            "multipart boundary too long",
+                            true,
+                            &mut io_buf,
+                        )
+                        .await;
+                    } else {
+                        let b_opt = if b_buf.is_empty() { None } else { Some(b_buf.as_str()) };
+                        let sha_opt =
+                            crate::find_http_header(&io_buf[..hdr_end], "x-firmware-sha256")
+                                .and_then(parse_sha256_hex);
+                        let res =
+                            on_ota(&mut sock, &io_buf[hdr_end..total], cl_hdr, b_opt, sha_opt)
+                                .await;
+                        finish_ota_reply(&mut sock, res, &mut io_buf, &mut on_action).await;
+                    }
                 }
                 ("POST", "/api/ota_url") => {
                     // Heap-allocate unescaped URL on demand so `String<768>` never sits in 4× http_task `.bss`.
                     let parse_res: Result<(alloc::string::String, Option<[u8; 32]>), (bool, &'static str)> =
-                        extract_body_or_err(&io_buf, total, cl_hdr).and_then(|body| {
+                        extract_body_or_err(&io_buf, body_start, total, cl_hdr).and_then(|body| {
                             let u_raw = crate::json_str(body, &["url"])
                                 .ok_or((false, "invalid json: missing url"))?;
                             let mut url_bytes = [0u8; 768];
@@ -1706,21 +1786,23 @@ where
                 ("POST", "/api/pools/test") => {
                     let mut host_s: String<64> = String::new();
                     let mut port_v = 0u16;
-                    let parse_res = extract_body_or_err(&io_buf, total, cl_hdr).and_then(|body| {
-                        let h_raw = crate::json_str(body, &["host"]).ok_or((false, "invalid json"))?;
-                        let mut h_bytes = [0u8; 64];
-                        let h_len = crate::unescape_json_bytes(h_raw, &mut h_bytes, true)
-                            .map_err(|_| (false, "valid host and port required"))?;
-                        let h = core::str::from_utf8(&h_bytes[..h_len])
-                            .map_err(|_| (false, "valid host and port required"))?
-                            .trim_ascii();
-                        let p = crate::json_u32(body, &["port"]).unwrap_or(0);
-                        if p == 0 || p > 65535 || h.is_empty() || host_s.push_str(h).is_err() {
-                            return Err((false, "valid host and port required"));
-                        }
-                        port_v = p as u16;
-                        Ok(())
-                    });
+                    let parse_res = extract_body_or_err(&io_buf, body_start, total, cl_hdr)
+                        .and_then(|body| {
+                            let h_raw =
+                                crate::json_str(body, &["host"]).ok_or((false, "invalid json"))?;
+                            let mut h_bytes = [0u8; 64];
+                            let h_len = crate::unescape_json_bytes(h_raw, &mut h_bytes, true)
+                                .map_err(|_| (false, "valid host and port required"))?;
+                            let h = core::str::from_utf8(&h_bytes[..h_len])
+                                .map_err(|_| (false, "valid host and port required"))?
+                                .trim_ascii();
+                            let p = crate::json_u32(body, &["port"]).unwrap_or(0);
+                            if p == 0 || p > 65535 || h.is_empty() || host_s.push_str(h).is_err() {
+                                return Err((false, "valid host and port required"));
+                            }
+                            port_v = p as u16;
+                            Ok(())
+                        });
                     match parse_res {
                         Ok(()) => {
                             if POOL_TEST_BUSY.swap(true, Ordering::AcqRel) {
@@ -1733,34 +1815,18 @@ where
                                 .await;
                             } else {
                                 let _pt_guard = PoolTestGuard;
-                                let ip_opt = crate::resolve_host(stack, host_s.as_str()).await;
-                                let n = if let Some(ip) = ip_opt {
-                                    let mut trx = [0u8; 64];
-                                    let mut ttx = [0u8; 64];
-                                    let mut tsock = TcpSocket::new(stack, &mut trx, &mut ttx);
-                                    tsock.set_timeout(Some(Duration::from_secs(4)));
-                                    let t0 = Instant::now();
-                                    if matches!(
-                                        embassy_time::with_timeout(
-                                            Duration::from_secs(4),
-                                            tsock.connect((ip, port_v)),
-                                        )
-                                        .await,
-                                        Ok(Ok(()))
-                                    ) {
-                                        let ms = t0.elapsed().as_millis();
-                                        tsock.abort();
-                                        let mut f = ByteFmt::new(&mut io_buf);
-                                        let _ = write!(f, "{{\"ok\":true,\"latency_ms\":{}}}", ms);
-                                        f.len
-                                    } else {
-                                        let mut f = ByteFmt::new(&mut io_buf);
-                                        let _ = f.write_str("{\"ok\":false,\"error\":\"connect failed\"}");
-                                        f.len
+                                let probe_res =
+                                    Box::pin(probe_pool_tcp(stack, host_s, port_v)).await;
+                                let n = {
+                                    let mut f = SliceWriter::new(&mut io_buf);
+                                    match probe_res {
+                                        Ok(ms) => {
+                                            let _ = write!(f, "{{\"ok\":true,\"latency_ms\":{}}}", ms);
+                                        }
+                                        Err(e) => {
+                                            let _ = write!(f, "{{\"ok\":false,\"error\":\"{}\"}}", e);
+                                        }
                                     }
-                                } else {
-                                    let mut f = ByteFmt::new(&mut io_buf);
-                                    let _ = f.write_str("{\"ok\":false,\"error\":\"dns failed\"}");
                                     f.len
                                 };
                                 write_http_response(
@@ -1796,7 +1862,7 @@ where
                     )
                     .await;
                 }
-                ("POST", "/api/preview") => match extract_body_or_err(&io_buf, total, cl_hdr) {
+                ("POST", "/api/preview") => match extract_body_or_err(&io_buf, body_start, total, cl_hdr) {
                     Ok(body) => {
                         if let Some(p) = parse_preview_patch(body) {
                             let _ = on_action(WebAction::Preview(p));
@@ -1816,13 +1882,13 @@ where
                         reply_json_err(&mut sock, is_413, msg, true, &mut io_buf).await;
                     }
                 },
-                ("POST", "/api/screen") => match extract_body_or_err(&io_buf, total, cl_hdr) {
+                ("POST", "/api/screen") => match extract_body_or_err(&io_buf, body_start, total, cl_hdr) {
                     Ok(body) => {
                         let next =
                             crate::json_bool(body, &["on"]).unwrap_or_else(|| !get_tel().screen_on);
                         let _ = on_action(WebAction::SetScreen(next));
                         let n = {
-                            let mut f = ByteFmt::new(&mut io_buf);
+                            let mut f = SliceWriter::new(&mut io_buf);
                             let _ = write!(f, "{{\"ok\":true,\"screen_on\":{}}}", next);
                             f.len
                         };
@@ -1870,9 +1936,9 @@ where
                             let mut sse_rx = [0u8; 64];
                             'sse: loop {
                                 // Single telemetry snapshot -> single SSE frame write + flush.
-                                let n = {
+                                let (n, overflowed) = {
                                     let tel = get_tel();
-                                    let mut f = ByteFmt::new(&mut io_buf);
+                                    let mut f = SliceWriter::new(&mut io_buf);
                                     if tel.shares_ok > prev_ok {
                                         prev_ok = tel.shares_ok;
                                         let _ = write!(
@@ -1892,16 +1958,20 @@ where
                                     let _ = f.write_str("event: state\ndata: ");
                                     append_status_json(&tel, &mut f);
                                     let _ = f.write_str("\n\n");
-                                    f.len
+                                    (f.len, f.overflowed)
                                 };
-                                let sent = matches!(
-                                    embassy_time::with_timeout(Duration::from_secs(5), async {
-                                        sock.write_all(&io_buf[..n]).await?;
-                                        sock.flush().await
-                                    })
-                                    .await,
-                                    Ok(Ok(()))
-                                );
+                                let sent = if overflowed {
+                                    true
+                                } else {
+                                    matches!(
+                                        embassy_time::with_timeout(Duration::from_secs(5), async {
+                                            sock.write_all(&io_buf[..n]).await?;
+                                            sock.flush().await
+                                        })
+                                        .await,
+                                        Ok(Ok(()))
+                                    )
+                                };
                                 if !sent
                                     || sock.state() != embassy_net::tcp::State::Established
                                     || !stack.is_link_up()

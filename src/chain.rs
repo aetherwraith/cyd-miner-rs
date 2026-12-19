@@ -37,6 +37,27 @@ fn parse_bch_fee_sat(s: &str) -> Option<u16> {
     Some(sat)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn gated_https_get_many<P: Fn() -> bool>(
+    stack: Stack<'static>,
+    host: &str,
+    paths: &[&str],
+    tls_rx: &mut [u8],
+    tls_tx: &mut [u8],
+    resp_buf: &mut [u8],
+    is_paused: &P,
+    on_resp: &mut dyn FnMut(usize, &str),
+) {
+    if is_paused() {
+        return;
+    }
+    let _gate = crate::TLS_GATE.lock().await;
+    if is_paused() {
+        return;
+    }
+    https_get_many(stack, host, paths, tls_rx, tls_tx, resp_buf, on_resp).await;
+}
+
 #[inline(never)]
 async fn poll_chain_once<P: Fn() -> bool>(
     stack: Stack<'static>,
@@ -46,22 +67,29 @@ async fn poll_chain_once<P: Fn() -> bool>(
     stats: &mut ChainStats,
     is_paused: &P,
 ) -> Option<bool> {
-    let _gate = crate::TLS_GATE.lock().await;
     if is_paused() {
         return Some(false);
     }
-    let (mut tls_rx, mut tls_tx) = alloc_tls_bufs()?;
+    // Allocate TLS buffers once while checking TLS_GATE per-host so OTA/QNH/WiFi scan never starve.
+    let (mut tls_rx, mut tls_tx) = {
+        let _gate = crate::TLS_GATE.lock().await;
+        if is_paused() {
+            return Some(false);
+        }
+        alloc_tls_bufs()?
+    };
     let mut resp_buf = [0u8; 1024];
     let mut round_ok = false;
 
     if coin == "bch" {
-        https_get_many(
+        gated_https_get_many(
             stack,
             "api.bitcore.io",
             &["/api/BCH/mainnet/block/tip", "/api/BCH/mainnet/fee/2"],
             &mut tls_rx,
             &mut tls_tx,
             &mut resp_buf,
+            is_paused,
             &mut |idx, body| {
                 if idx == 0 {
                     if let Some(h) = parse_u32_field(body, "height") {
@@ -77,13 +105,14 @@ async fn poll_chain_once<P: Fn() -> bool>(
     } else {
         let mut got_h = false;
         let mut got_fee = false;
-        https_get_many(
+        gated_https_get_many(
             stack,
             "blockstream.info",
             &["/api/blocks/tip/height", "/api/fee-estimates"],
             &mut tls_rx,
             &mut tls_tx,
             &mut resp_buf,
+            is_paused,
             &mut |idx, body| {
                 if idx == 0 {
                     if let Ok(h) = body.trim_ascii().parse::<u32>() {
@@ -105,13 +134,14 @@ async fn poll_chain_once<P: Fn() -> bool>(
                 (true, false) => &["/api/v1/fees/recommended"],
                 (true, true) => &[],
             };
-            https_get_many(
+            gated_https_get_many(
                 stack,
                 "mempool.space",
                 mempool_paths,
                 &mut tls_rx,
                 &mut tls_tx,
                 &mut resp_buf,
+                is_paused,
                 &mut |idx, body| {
                     let path = mempool_paths[idx];
                     if path.ends_with("height") {
@@ -132,13 +162,14 @@ async fn poll_chain_once<P: Fn() -> bool>(
     if !is_paused() {
         let mut path: String<48> = String::new();
         let _ = write!(path, "/v2/prices/{}-{}/spot", coin_upper, cur_upper);
-        https_get_many(
+        gated_https_get_many(
             stack,
             "api.coinbase.com",
             &[&path],
             &mut tls_rx,
             &mut tls_tx,
             &mut resp_buf,
+            is_paused,
             &mut |_, body| {
                 if let Some(p) = parse_u32_field(body, "amount") {
                     stats.btc_price = p;
@@ -164,13 +195,14 @@ async fn poll_chain_once<P: Fn() -> bool>(
             "/api/v3/simple/price?ids={}&vs_currencies={}",
             cg_id, cg_cur
         );
-        https_get_many(
+        gated_https_get_many(
             stack,
             "api.coingecko.com",
             &[&cg_path],
             &mut tls_rx,
             &mut tls_tx,
             &mut resp_buf,
+            is_paused,
             &mut |_, body| {
                 if let Some(p) = parse_u32_field(body, cg_cur) {
                     stats.btc_price = p;
@@ -200,6 +232,7 @@ where
     let mut stats = ChainStats::default();
     let mut last_cur = get_currency();
     let mut last_coin = get_coin();
+    let mut fail_streak: u8 = 0;
 
     loop {
         if !stack.is_link_up() || is_paused() {
@@ -254,6 +287,7 @@ where
             continue;
         }
         if round_ok && (stats.block_height > 0 || stats.btc_price > 0) {
+            fail_streak = 0;
             info!(
                 "Chain stats ({}): height={} fee={} sat/vB price={}",
                 coin_upper, stats.block_height, stats.fast_fee_sat, stats.btc_price
@@ -271,7 +305,24 @@ where
                 }
             }
         } else {
-            Timer::after(Duration::from_secs(10)).await;
+            fail_streak = fail_streak.saturating_add(1);
+            let wait_s = match fail_streak {
+                1 => 10,
+                2 => 20,
+                3 => 60,
+                _ => 120,
+            };
+            for _ in 0..(wait_s / 2) {
+                Timer::after(Duration::from_secs(2)).await;
+                let now_cur = get_currency();
+                let now_coin = get_coin();
+                if !now_cur.as_str().eq_ignore_ascii_case(last_cur.as_str())
+                    || now_coin != last_coin
+                {
+                    fail_streak = 0;
+                    break;
+                }
+            }
         }
     }
 }

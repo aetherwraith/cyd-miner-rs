@@ -76,6 +76,39 @@ pub fn write_json_escaped(out: &mut dyn core::fmt::Write, s: &str) -> core::fmt:
     Ok(())
 }
 
+/// Shared `&mut [u8]` `core::fmt::Write` adapter with an overflow latch (never emits partial tail bytes).
+pub struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    pub len: usize,
+    pub overflowed: bool,
+}
+
+impl<'a> SliceWriter<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self {
+            buf,
+            len: 0,
+            overflowed: false,
+        }
+    }
+}
+
+impl core::fmt::Write for SliceWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        if self.overflowed {
+            return Err(core::fmt::Error);
+        }
+        let b = s.as_bytes();
+        if self.len.saturating_add(b.len()) > self.buf.len() {
+            self.overflowed = true;
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+        self.len += b.len();
+        Ok(())
+    }
+}
+
 /// Write a quoted JSON-escaped string into any `core::fmt::Write`.
 pub fn write_json_str(out: &mut dyn core::fmt::Write, s: &str) -> core::fmt::Result {
     out.write_char('"')?;

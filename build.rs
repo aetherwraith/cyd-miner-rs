@@ -2,10 +2,13 @@ fn main() {
     gzip_asset("src/assets/index.html", "index.html.gz");
     gzip_asset("src/assets/update.html", "update.html.gz");
     build_cities_gz("src/time.rs", "cities.json.gz");
-    linker_be_nice();
-    check_xtensa_linker_available();
-    // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
-    println!("cargo:rustc-link-arg=-Tlinkall.x");
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if target.starts_with("xtensa-") {
+        linker_be_nice();
+        check_xtensa_linker_available();
+        // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
+        println!("cargo:rustc-link-arg=-Tlinkall.x");
+    }
 }
 
 fn build_cities_gz(src: &str, out_name: &str) {

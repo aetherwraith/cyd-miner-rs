@@ -151,10 +151,10 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                                 {
                                     break;
                                 }
-                                if ticks % 20 == 0 {
-                                    if let Ok(r) = controller.rssi() {
-                                        WIFI_RSSI.store(r.clamp(-127, 0) as i8, Ordering::Relaxed);
-                                    }
+                                if ticks.is_multiple_of(20)
+                                    && let Ok(r) = controller.rssi()
+                                {
+                                    WIFI_RSSI.store(r.clamp(-127, 0) as i8, Ordering::Relaxed);
                                 }
                                 ticks = ticks.wrapping_add(1);
                                 Timer::after(Duration::from_millis(250)).await;
@@ -234,6 +234,11 @@ pub async fn env_task(
             let day = local_secs.div_euclid(86_400) as i32;
             let tod = local_secs.rem_euclid(86_400);
             Some((day, (tod / 3600) as u8, ((tod % 3600) / 60) as u8))
+        },
+        || {
+            OTA_ACTIVE.load(Ordering::Acquire)
+                || REBOOT_REQ.load(Ordering::Acquire)
+                || FACTORY_RESET_REQ.load(Ordering::Acquire)
         },
         || ENV_QNH_SYNC_REQ.swap(false, Ordering::AcqRel),
         || ENV_RESET_EXT_REQ.swap(false, Ordering::AcqRel),
@@ -400,7 +405,9 @@ async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<u
         ))
         .await,
     };
-    OTA_PROGRESS_PCT.store(255, Ordering::Release);
+    if res.is_err() {
+        OTA_PROGRESS_PCT.store(255, Ordering::Release);
+    }
     OTA_ACTIVE.store(false, Ordering::Release);
     res
 }
@@ -500,23 +507,23 @@ pub async fn sntp_task(stack: Stack<'static>) {
 
         let mut pkt = [0u8; 48];
         pkt[0] = 0x1B; // LI=0, VN=3, Mode=3 (client)
-        if sock.send_to(&pkt, (addr, 123)).await.is_ok() {
-            if let Ok(Ok((n, _))) =
+        if sock.send_to(&pkt, (addr, 123)).await.is_ok()
+            && let Ok(Ok((n, _))) =
                 embassy_time::with_timeout(Duration::from_secs(4), sock.recv_from(&mut pkt)).await
-            {
-                if n >= 48 && (pkt[0] >> 6) != 3 && (1..=15).contains(&pkt[1]) {
-                    let ntp_secs = u32::from_be_bytes([pkt[40], pkt[41], pkt[42], pkt[43]]);
-                    const NTP_UNIX_DELTA: u32 = 2_208_988_800;
-                    // Wrapping delta handles NTP Era 0 (2023..2036) and Era 1 (2036..2106)
-                    let unix = ntp_secs.wrapping_sub(NTP_UNIX_DELTA);
-                    if ntp_secs != 0 && unix >= 1_700_000_000 {
-                        let boot_epoch = unix.saturating_sub(Instant::now().as_secs() as u32);
-                        BOOT_EPOCH_SECS.store(boot_epoch, Ordering::Relaxed);
-                        info!("SNTP synced (unix={})", unix);
-                        Timer::after(Duration::from_secs(6 * 3600)).await;
-                        continue;
-                    }
-                }
+            && n >= 48
+            && (pkt[0] >> 6) != 3
+            && (1..=15).contains(&pkt[1])
+        {
+            let ntp_secs = u32::from_be_bytes([pkt[40], pkt[41], pkt[42], pkt[43]]);
+            const NTP_UNIX_DELTA: u32 = 2_208_988_800;
+            // Wrapping delta handles NTP Era 0 (2023..2036) and Era 1 (2036..2106)
+            let unix = ntp_secs.wrapping_sub(NTP_UNIX_DELTA);
+            if ntp_secs != 0 && unix >= 1_700_000_000 {
+                let boot_epoch = unix.saturating_sub(Instant::now().as_secs() as u32);
+                BOOT_EPOCH_SECS.store(boot_epoch, Ordering::Relaxed);
+                info!("SNTP synced (unix={})", unix);
+                Timer::after(Duration::from_secs(6 * 3600)).await;
+                continue;
             }
         }
         Timer::after(Duration::from_secs(30)).await;
@@ -536,9 +543,8 @@ fn publish_stratum_job(
     let mut en2 = [0u8; 8];
     let len = sub.extranonce2_size.min(8);
     let raw = en2_val.to_le_bytes();
-    for i in 0..len.min(4) {
-        en2[i] = raw[i];
-    }
+    let copy_n = len.min(4);
+    en2[..copy_n].copy_from_slice(&raw[..copy_n]);
     let mut en2_hex: String<16> = String::new();
     for byte in &en2[..len] {
         let _ = write!(en2_hex, "{:02x}", byte);
@@ -636,7 +642,10 @@ pub async fn stratum_task(stack: Stack<'static>) {
     let mut reconnect_backoff_s: u64 = 3;
 
     loop {
-        if !WIFI_CONNECTED.load(Ordering::Relaxed) || !stack.is_link_up() {
+        if !WIFI_CONNECTED.load(Ordering::Relaxed)
+            || !stack.is_link_up()
+            || !MINING_ENABLED.load(Ordering::Relaxed)
+        {
             POOL_CONNECTED.store(false, Ordering::Relaxed);
             USING_BACKUP.store(false, Ordering::Relaxed);
             FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
@@ -662,6 +671,7 @@ pub async fn stratum_task(stack: Stack<'static>) {
                 use_backup = false;
                 primary_fails = 0;
                 FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
+                let _ = RECONNECT_TARGET.lock().await.take();
                 critical_section::with(|cs| {
                     FAILOVER_REASON.borrow(cs).borrow_mut().clear();
                 });
@@ -762,6 +772,7 @@ pub async fn stratum_task(stack: Stack<'static>) {
             if !WIFI_CONNECTED.load(Ordering::Relaxed)
                 || WIFI_RECONNECT.load(Ordering::Relaxed)
                 || POOL_RECONNECT.load(Ordering::Relaxed)
+                || !MINING_ENABLED.load(Ordering::Relaxed)
             {
                 intentional_break = true;
                 break;
@@ -772,6 +783,7 @@ pub async fn stratum_task(stack: Stack<'static>) {
                     use_backup = false;
                     primary_fails = 0;
                     FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
+                    let _ = RECONNECT_TARGET.lock().await.take();
                     critical_section::with(|cs| {
                         FAILOVER_REASON.borrow(cs).borrow_mut().clear();
                     });
@@ -785,11 +797,11 @@ pub async fn stratum_task(stack: Stack<'static>) {
                 fail_tag = "silence_180s";
                 break;
             }
-            if ROLL_EN2_REQ.swap(false, Ordering::AcqRel) {
-                if let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_deref()) {
-                    info!("Rolling extranonce2 (nonce/version window exhausted)");
-                    publish_stratum_job(job, sub, &mut en2_counter, version_mask, pool_diff, false);
-                }
+            if ROLL_EN2_REQ.swap(false, Ordering::AcqRel)
+                && let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_deref())
+            {
+                info!("Rolling extranonce2 (nonce/version window exhausted)");
+                publish_stratum_job(job, sub, &mut en2_counter, version_mask, pool_diff, false);
             }
 
             // Flush any queued shares first (FIFO via remove(0) since len <= 8)

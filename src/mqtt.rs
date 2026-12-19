@@ -27,6 +27,7 @@ pub enum MqttCmd {
     NightDim(bool),
     AutoBrightness(bool),
     Brightness(u8),
+    Mining(bool),
 }
 
 fn encode_rem_len(mut len: usize, out: &mut [u8], pos: &mut usize) {
@@ -174,68 +175,79 @@ const HA_ENTITIES: &[HaEntity] = &[
     ("binary_sensor", "thermal", "Thermal Throttle", "{{ 'ON' if value_json.thermal_throttle else 'OFF' }}", "", "problem", "", ""),
     ("switch", "screen", "Screen", "{{ 'ON' if value_json.screen_on else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"screen_on\",\"pl_off\":\"screen_off\""),
     ("switch", "night_dim", "Night Dimming", "{{ 'ON' if value_json.night_dim else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"night_dim:true\",\"pl_off\":\"night_dim:false\""),
+    ("switch", "auto_brightness", "Auto Brightness", "{{ 'ON' if value_json.auto_brightness else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"auto_brightness:true\",\"pl_off\":\"auto_brightness:false\""),
+    ("switch", "mining", "Mining", "{{ 'ON' if value_json.mining_enabled else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"mining:true\",\"pl_off\":\"mining:false\""),
     ("number", "brightness", "Brightness", "{{ value_json.brightness }}", "%", "", "", ",\"cmd_t\":\"~/cmd\",\"cmd_tpl\":\"brightness:{{ value | int }}\",\"min\":1,\"max\":100"),
     ("button", "identify", "Identify LED", "", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"identify\""),
     ("button", "reboot", "Reboot", "", "", "restart", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"reboot\""),
 ];
 
-const HA_ENV_ENTITIES: &[HaEntity] = &[
+const HA_ENV_BASIC_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_temp_c", "Room Temperature", "{{ value_json.env_temp_c }}", "°C", "temperature", "measurement", ""),
-    ("sensor", "env_humidity", "Room Humidity", "{{ value_json.env_humidity }}", "%", "humidity", "measurement", ""),
     ("sensor", "env_pressure", "Barometric Pressure", "{{ value_json.env_pressure_hpa }}", "hPa", "atmospheric_pressure", "measurement", ""),
     ("sensor", "env_altitude", "Pressure Altitude", "{{ value_json.env_altitude_m }}", "m", "", "measurement", ""),
+];
+
+const HA_ENV_BME68X_ENTITIES: &[HaEntity] = &[
+    ("sensor", "env_humidity", "Room Humidity", "{{ value_json.env_humidity }}", "%", "humidity", "measurement", ""),
     ("sensor", "env_gas", "VOC Gas Resistance", "{{ value_json.env_gas_kohm }}", "kOhm", "", "measurement", ""),
     ("sensor", "env_iaq", "Air Quality Score", "{{ value_json.env_iaq }}", "", "", "measurement", ""),
 ];
 
-async fn publish_ha_discovery(
+async fn publish_ha_entities(
     sock: &mut TcpSocket<'_>,
     node_id: &str,
     base_topic: &str,
-    has_env: bool,
+    entities: &[HaEntity],
     topic_buf: &mut String<80>,
-    payload_buf: &mut String<640>,
+    payload_buf: &mut String<704>,
 ) -> bool {
-    let groups: [&[HaEntity]; 2] = [HA_ENTITIES, if has_env { HA_ENV_ENTITIES } else { &[] }];
-    for group in groups {
-        for &(comp, key, label, tmpl, unit, dev_cls, st_cls, extra) in group {
-            topic_buf.clear();
-            let _ = write!(topic_buf, "homeassistant/{}/{}/{}/config", comp, node_id, key);
-            payload_buf.clear();
-            let _ = write!(payload_buf, "{{\"~\":");
-            let _ = crate::write_json_str(payload_buf, base_topic);
-            let _ = write!(payload_buf, ",\"name\":\"{}\",\"uniq_id\":", label);
-            let mut uid: String<64> = String::new();
-            let _ = write!(uid, "{}_{}", node_id, key);
-            let _ = crate::write_json_str(payload_buf, &uid);
-            let _ = write!(payload_buf, ",\"avty_t\":\"~/status\"");
-            if !tmpl.is_empty() {
-                let _ = write!(payload_buf, ",\"stat_t\":\"~/state\",\"val_tpl\":\"{}\"", tmpl);
-            }
-            if !st_cls.is_empty() {
-                let _ = write!(payload_buf, ",\"stat_cla\":\"{}\"", st_cls);
-            }
-            if !unit.is_empty() {
-                let _ = write!(payload_buf, ",\"unit_of_meas\":\"{}\"", unit);
-            }
-            if !dev_cls.is_empty() {
-                let _ = write!(payload_buf, ",\"dev_cla\":\"{}\"", dev_cls);
-            }
-            if !extra.is_empty() {
-                let _ = payload_buf.push_str(extra);
-            }
-            let _ = write!(payload_buf, ",\"dev\":{{\"ids\":[");
-            let _ = crate::write_json_str(payload_buf, node_id);
-            let _ = write!(payload_buf, "],\"name\":");
-            let _ = crate::write_json_str(payload_buf, node_id);
-            let _ = write!(
+    for &(comp, key, label, tmpl, unit, dev_cls, st_cls, extra) in entities {
+        topic_buf.clear();
+        if write!(topic_buf, "homeassistant/{}/{}/{}/config", comp, node_id, key).is_err() {
+            warn!("MQTT HA topic overflow for {}", key);
+            continue;
+        }
+        payload_buf.clear();
+        let mut uid: String<64> = String::new();
+        let mut ok = write!(uid, "{}_{}", node_id, key).is_ok();
+        ok = ok && write!(payload_buf, "{{\"~\":").is_ok();
+        ok = ok && crate::write_json_str(payload_buf, base_topic).is_ok();
+        ok = ok && write!(payload_buf, ",\"name\":\"{}\",\"uniq_id\":", label).is_ok();
+        ok = ok && crate::write_json_str(payload_buf, &uid).is_ok();
+        ok = ok && write!(payload_buf, ",\"avty_t\":\"~/status\"").is_ok();
+        if ok && !tmpl.is_empty() {
+            ok = write!(payload_buf, ",\"stat_t\":\"~/state\",\"val_tpl\":\"{}\"", tmpl).is_ok();
+        }
+        if ok && !st_cls.is_empty() {
+            ok = write!(payload_buf, ",\"stat_cla\":\"{}\"", st_cls).is_ok();
+        }
+        if ok && !unit.is_empty() {
+            ok = write!(payload_buf, ",\"unit_of_meas\":\"{}\"", unit).is_ok();
+        }
+        if ok && !dev_cls.is_empty() {
+            ok = write!(payload_buf, ",\"dev_cla\":\"{}\"", dev_cls).is_ok();
+        }
+        if ok && !extra.is_empty() {
+            ok = payload_buf.push_str(extra).is_ok();
+        }
+        ok = ok && write!(payload_buf, ",\"dev\":{{\"ids\":[").is_ok();
+        ok = ok && crate::write_json_str(payload_buf, node_id).is_ok();
+        ok = ok && write!(payload_buf, "],\"name\":").is_ok();
+        ok = ok && crate::write_json_str(payload_buf, node_id).is_ok();
+        ok = ok
+            && write!(
                 payload_buf,
                 ",\"mdl\":\"ESP32-2432S028R\",\"sw\":\"{}-rs\"}}}}",
                 env!("CARGO_PKG_VERSION")
-            );
-            if !stream_publish(sock, topic_buf, payload_buf.as_bytes(), true).await {
-                return false;
-            }
+            )
+            .is_ok();
+        if !ok {
+            warn!("MQTT HA discovery payload overflow for {}", key);
+            continue;
+        }
+        if !stream_publish(sock, topic_buf, payload_buf.as_bytes(), true).await {
+            return false;
         }
     }
     true
@@ -307,7 +319,7 @@ where
     let mut tx_buf = [0u8; 512];
     let mut rx_stream = [0u8; 256];
     let mut topic_buf: String<80> = String::new();
-    let mut payload_buf: String<640> = String::new();
+    let mut payload_buf: String<704> = String::new();
 
     let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
     sock.set_timeout(Some(Duration::from_secs(30)));
@@ -378,12 +390,11 @@ where
     if !stream_publish(&mut sock, &topic_buf, b"online", true).await {
         return 5;
     }
-    let has_env = get_tel().env.connected;
-    if !publish_ha_discovery(
+    if !publish_ha_entities(
         &mut sock,
         host_name,
         base_topic,
-        has_env,
+        HA_ENTITIES,
         &mut topic_buf,
         &mut payload_buf,
     )
@@ -391,6 +402,7 @@ where
     {
         return 5;
     }
+    let mut published_env_kind = crate::env::SensorKind::None;
 
     topic_buf.clear();
     let _ = write!(topic_buf, "{}/cmd", base_topic);
@@ -425,6 +437,44 @@ where
 
         if last_pub.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
             last_pub = Some(Instant::now());
+            // Dynamically publish HA env discovery as soon as an I2C sensor reports connected
+            // (prevents boot-race omission on fast static-IP LANs).
+            let cur_env_kind = {
+                let t = get_tel();
+                if t.env.connected {
+                    t.env.sensor
+                } else {
+                    crate::env::SensorKind::None
+                }
+            };
+            if cur_env_kind != crate::env::SensorKind::None && cur_env_kind != published_env_kind {
+                if !publish_ha_entities(
+                    &mut sock,
+                    host_name,
+                    base_topic,
+                    HA_ENV_BASIC_ENTITIES,
+                    &mut topic_buf,
+                    &mut payload_buf,
+                )
+                .await
+                {
+                    break;
+                }
+                if cur_env_kind.has_humidity_gas()
+                    && !publish_ha_entities(
+                        &mut sock,
+                        host_name,
+                        base_topic,
+                        HA_ENV_BME68X_ENTITIES,
+                        &mut topic_buf,
+                        &mut payload_buf,
+                    )
+                    .await
+                {
+                    break;
+                }
+                published_env_kind = cur_env_kind;
+            }
             topic_buf.clear();
             let _ = write!(topic_buf, "{}/state", base_topic);
             // Scope WebTelemetry snapshot so it drops before stream_publish().await (-416 B frame).
@@ -433,7 +483,7 @@ where
                 payload_buf.clear();
                 let mut ok = write!(
                     payload_buf,
-                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"brightness\":{}",
+                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"auto_brightness\":{},\"mining_enabled\":{},\"brightness\":{}",
                     tel.total_khs,
                     tel.shares_ok,
                     tel.shares_rej,
@@ -450,26 +500,32 @@ where
                     tel.pool_connected,
                     tel.screen_on,
                     tel.night_dim_cfg,
+                    tel.auto_brightness,
+                    tel.mining_enabled,
                     tel.brightness
                 )
                 .is_ok();
                 if ok && tel.env.connected {
                     ok = write!(
                         payload_buf,
-                        ",\"env_temp_c\":{:.2},\"env_humidity\":{:.1},\"env_pressure_hpa\":{:.2},\"env_altitude_m\":{:.1},\"env_gas_kohm\":{:.1},\"env_iaq\":{}",
-                        tel.env.temp_c,
-                        tel.env.humidity_pct,
-                        tel.env.pressure_hpa,
-                        tel.env.altitude_m,
-                        tel.env.gas_kohm,
-                        tel.env.iaq_score
+                        ",\"env_temp_c\":{:.2},\"env_pressure_hpa\":{:.2},\"env_altitude_m\":{:.1}",
+                        tel.env.temp_c, tel.env.pressure_hpa, tel.env.altitude_m
                     )
                     .is_ok();
+                    if ok && tel.env.sensor.has_humidity_gas() {
+                        ok = write!(
+                            payload_buf,
+                            ",\"env_humidity\":{:.1},\"env_gas_kohm\":{:.1},\"env_iaq\":{}",
+                            tel.env.humidity_pct, tel.env.gas_kohm, tel.env.iaq_score
+                        )
+                        .is_ok();
+                    }
                 }
                 ok && payload_buf.push('}').is_ok()
             };
-            if fmt_ok && !stream_publish(&mut sock, &topic_buf, payload_buf.as_bytes(), false).await
-            {
+            if !fmt_ok {
+                warn!("MQTT state payload overflow (> {} B)", payload_buf.capacity());
+            } else if !stream_publish(&mut sock, &topic_buf, payload_buf.as_bytes(), false).await {
                 break;
             }
         }
@@ -533,12 +589,8 @@ where
                     let pkt_total = hdr_bytes + rem_len;
                     if pkt_total > rx_stream.len() {
                         let avail = rx_len - off;
-                        if pkt_total > avail {
-                            drain_rem = pkt_total - avail;
-                            off = rx_len;
-                        } else {
-                            off += pkt_total;
-                        }
+                        drain_rem = pkt_total - avail;
+                        off = rx_len;
                         break;
                     }
                     if off + pkt_total > rx_len {
@@ -582,6 +634,11 @@ where
                                     && let Some(b) = crate::parse_bool_flag(val)
                                 {
                                     on_cmd(MqttCmd::AutoBrightness(b));
+                                } else if let Some(val) =
+                                    crate::strip_prefix_ascii_case(cmd, "mining:")
+                                    && let Some(b) = crate::parse_bool_flag(val)
+                                {
+                                    on_cmd(MqttCmd::Mining(b));
                                 } else if let Some(val) =
                                     crate::strip_prefix_ascii_case(cmd, "brightness:")
                                     && let Ok(b) = val.trim_ascii().parse::<u8>()

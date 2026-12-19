@@ -515,4 +515,19 @@ mod tests {
         assert_eq!(lookup_city("new_york").map(|c| c.0), Some("New York"));
         assert!(lookup_city("atlantis").is_none());
     }
+
+    #[test]
+    fn test_local_datetime_known_epochs() {
+        // 1970-01-01 00:00:00 UTC -> Thursday (dow=4)
+        assert_eq!(local_datetime(0), (1970, 1, 1, 4, 0, 0, 0));
+        // 2024-02-29 12:34:56 UTC (leap day, Thursday dow=4)
+        let leap_day = 1_709_210_096i64;
+        assert_eq!(local_datetime(leap_day), (2024, 2, 29, 4, 12, 34, 56));
+        // 2025-03-01 00:00:00 UTC (Saturday dow=6)
+        let mar1_2025 = 1_740_787_200i64;
+        assert_eq!(local_datetime(mar1_2025), (2025, 3, 1, 6, 0, 0, 0));
+        // 2026-07-04 23:59:59 UTC (Saturday dow=6)
+        let jul4_2026 = 1_783_209_599i64;
+        assert_eq!(local_datetime(jul4_2026), (2026, 7, 4, 6, 23, 59, 59));
+    }
 }

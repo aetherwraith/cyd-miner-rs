@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![feature(asm_experimental_arch)]
 #![deny(
     clippy::mem_forget,
     reason = "mem::forget is generally not safe to do with esp_hal types, especially those \
@@ -343,10 +344,105 @@ fn publish_telemetry(
         mac_id: mac_id.clone(),
         use_fahrenheit: snap.use_fahrenheit,
         mining_enabled: snap.mining_enabled,
+        auto_brightness: cfg.auto_brightness,
     };
     critical_section::with(|cs| {
         *SHARED_TELEMETRY.borrow(cs).borrow_mut() = Some(tel_snap);
     });
+}
+
+#[inline(always)]
+fn xtensa_nop_pause() {
+    for _ in 0..2000 {
+        unsafe { core::arch::asm!("nop") };
+    }
+}
+
+/// Wait briefly for any in-flight `env_task` I2C transaction to finish before `software_reset()`,
+/// preventing a mid-transfer reset from stranding BME688/BMP280 SDA low.
+#[inline(never)]
+async fn quiesce_env_i2c() {
+    for _ in 0..25 {
+        if !cyd_miner_rs::env::ENV_I2C_BUSY.load(Ordering::Acquire) {
+            break;
+        }
+        Timer::after(Duration::from_millis(1)).await;
+    }
+}
+
+#[allow(clippy::large_stack_frames)]
+#[inline(never)]
+fn redraw_active_ui<DI>(
+    display: &mut mipidsi::Display<DI, ILI9341Rgb565, mipidsi::NoResetPin>,
+    snap: &UiSnapshot,
+    prev_snap: &mut Option<UiSnapshot>,
+    screen_on: bool,
+    cal_step: u8,
+    ota_prev_pct: u32,
+) where
+    DI: mipidsi::interface::Interface<Word = u8>,
+{
+    if screen_on && !display.is_sleeping() && cal_step == 0 && ota_prev_pct == 255 {
+        let eh = read_env_history();
+        let _ = draw_full(display, snap, &eh);
+        match prev_snap {
+            Some(p) => p.clone_from(snap),
+            None => *prev_snap = Some(snap.clone()),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn ensure_screen_awake<'a, DI, CH>(
+    display: &mut mipidsi::Display<DI, ILI9341Rgb565, mipidsi::NoResetPin>,
+    delay: &mut Delay,
+    bl_ch: &mut CH,
+    cfg: &MinerConfig,
+    snap: &UiSnapshot,
+    prev_snap: &mut Option<UiSnapshot>,
+    screen_on: &mut bool,
+    last_activity: &mut Instant,
+    last_cycle: &mut Instant,
+    night_wake_until: &mut Option<Instant>,
+    last_night_frac: f32,
+    cal_step: u8,
+    ota_prev_pct: u32,
+    now: Instant,
+) where
+    DI: mipidsi::interface::Interface<Word = u8>,
+    CH: ChannelIFace<'a, LowSpeed>,
+{
+    *screen_on = true;
+    *last_activity = now;
+    *last_cycle = now;
+    let wake_floor = cfg.brightness.clamp(1, 25);
+    if (cfg.night_dim && last_night_frac >= 0.95) || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+        *night_wake_until = Some(now + Duration::from_secs(60));
+        BRIGHTNESS_PCT.store(wake_floor as u32, Ordering::Relaxed);
+    }
+    if display.is_sleeping() {
+        let _ = display.wake(delay);
+    }
+    redraw_active_ui(display, snap, prev_snap, *screen_on, cal_step, ota_prev_pct);
+    let _ = bl_ch.set_duty(BRIGHTNESS_PCT.load(Ordering::Relaxed).clamp(1, 100) as u8);
+}
+
+#[inline(never)]
+fn sleep_screen<'a, DI, CH>(
+    display: &mut mipidsi::Display<DI, ILI9341Rgb565, mipidsi::NoResetPin>,
+    delay: &mut Delay,
+    bl_ch: &mut CH,
+    screen_on: &mut bool,
+) where
+    DI: mipidsi::interface::Interface<Word = u8>,
+    CH: ChannelIFace<'a, LowSpeed>,
+{
+    *screen_on = false;
+    let _ = bl_ch.set_duty(0);
+    if !display.is_sleeping() {
+        let _ = display.sleep(delay);
+    }
 }
 
 #[allow(
@@ -623,7 +719,7 @@ async fn main(spawner: Spawner) -> ! {
                                 if MINING_ENABLED.load(Ordering::Acquire) {
                                     break;
                                 }
-                                core::hint::spin_loop();
+                                xtensa_nop_pause();
                             }
                             continue;
                         }
@@ -698,7 +794,7 @@ async fn main(spawner: Spawner) -> ! {
                                 if WORK_GEN.load(Ordering::Acquire) != local_gen {
                                     break;
                                 }
-                                core::hint::spin_loop();
+                                xtensa_nop_pause();
                             }
                         }
                         if let Some(ref w) = active_work
@@ -830,7 +926,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut touch_save_at: Option<Instant> = None;
     let mut last_rate_log = Instant::now();
     let mut last_cycle = Instant::now();
-    let mut last_manual_nav: Option<Instant> = None;
+    let mut manual_nav = false;
 
     esp_println::println!("CYD-RS CLI ready (type 'help')");
     wdt.feed();
@@ -859,7 +955,7 @@ async fn main(spawner: Spawner) -> ! {
             || !MINING_ENABLED.load(Ordering::Relaxed)
             || THERMAL_THROTTLE.load(Ordering::Relaxed)
         {
-            Timer::after(Duration::from_millis(25)).await;
+            Timer::after(Duration::from_millis(8)).await;
             SW_HASHES.load(Ordering::Relaxed)
         } else {
             const SW_CHUNK: u32 = 128;
@@ -906,6 +1002,12 @@ async fn main(spawner: Spawner) -> ! {
                             {
                                 abort_hw_mining();
                             }
+                            snap.use_fahrenheit = cfg.use_fahrenheit;
+                            snap.mining_enabled = cfg.mining_enabled;
+                            snap.env_auto_cycle = cfg.env_auto_cycle;
+                            snap.env_cycle_secs = cfg.env_cycle_secs;
+                            snap.env_temp_offset = cfg.env_temp_offset;
+                            last_cycle = now;
                             CONFIG_DIRTY.store(true, Ordering::Relaxed);
                         }
                         if fx.wifi_reconnect {
@@ -925,6 +1027,12 @@ async fn main(spawner: Spawner) -> ! {
                         }
                         if fx.touch_cal {
                             TOUCH_CAL_REQ.store(true, Ordering::Relaxed);
+                        }
+                        if fx.qnh_sync {
+                            ENV_QNH_SYNC_REQ.store(true, Ordering::Release);
+                        }
+                        if fx.env_reset {
+                            ENV_RESET_EXT_REQ.store(true, Ordering::Release);
                         }
                         if fx.reboot {
                             REBOOT_REQ.store(true, Ordering::Relaxed);
@@ -965,47 +1073,15 @@ async fn main(spawner: Spawner) -> ! {
                     }
                     CONFIG_DIRTY.store(true, Ordering::Relaxed);
                 }
+                MqttCmd::Mining(b) => {
+                    cfg.mining_enabled = b;
+                    snap.mining_enabled = b;
+                    if MINING_ENABLED.swap(b, Ordering::AcqRel) && !b {
+                        abort_hw_mining();
+                    }
+                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                }
             }
-        }
-
-        macro_rules! redraw_active_ui {
-            () => {{
-                if screen_on && !display.is_sleeping() && cal_step == 0 && ota_prev_pct == 255 {
-                    let eh = read_env_history();
-                    let _ = draw_full(&mut display, &snap, &eh);
-                    prev_snap = Some(snap.clone());
-                }
-            }};
-        }
-
-        // Unified screen wake / sleep (handles both user screen_on=false and 0% night-dimmed sleep)
-        macro_rules! ensure_screen_awake {
-            () => {{
-                screen_on = true;
-                last_activity = now;
-                let wake_floor = cfg.brightness.clamp(1, 25);
-                if (cfg.night_dim && last_night_frac >= 0.95)
-                    || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0
-                {
-                    night_wake_until = Some(now + Duration::from_secs(60));
-                    BRIGHTNESS_PCT.store(wake_floor as u32, Ordering::Relaxed);
-                }
-                if display.is_sleeping() {
-                    let _ = display.wake(&mut delay);
-                }
-                redraw_active_ui!();
-                let _ = bl_ch.set_duty(BRIGHTNESS_PCT.load(Ordering::Relaxed).clamp(1, 100) as u8);
-            }};
-        }
-
-        macro_rules! sleep_screen {
-            () => {{
-                screen_on = false;
-                let _ = bl_ch.set_duty(0);
-                if !display.is_sleeping() {
-                    let _ = display.sleep(&mut delay);
-                }
-            }};
         }
 
         // Ephemeral web live preview (no flash write; don't wake a sleeping backlight)
@@ -1024,7 +1100,7 @@ async fn main(spawner: Spawner) -> ! {
                 if nc != snap.accent {
                     snap.accent = nc;
                     snap.accent_dim = dim_rgb565(nc);
-                    redraw_active_ui!();
+                    redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                 }
             }
             if let Some(lc) = p.led_color {
@@ -1043,6 +1119,9 @@ async fn main(spawner: Spawner) -> ! {
             let prev_cur = cfg.currency.clone();
             let prev_coin = cfg.resolved_coin(USING_BACKUP.load(Ordering::Relaxed));
             let prev_auto = cfg.auto_brightness;
+            let prev_auto_qnh = cfg.auto_qnh;
+            let prev_lat = cfg.latitude;
+            let prev_lon = cfg.longitude;
             preview = PreviewPatch::default();
             let applied = apply_config_patch(&mut cfg, &patch);
             if !cfg.currency.as_str().eq_ignore_ascii_case(prev_cur.as_str()) {
@@ -1052,6 +1131,13 @@ async fn main(spawner: Spawner) -> ! {
                 BTC_PRICE.store(0, Ordering::Relaxed);
                 BLOCK_HEIGHT.store(0, Ordering::Relaxed);
                 FAST_FEE_SAT.store(0, Ordering::Relaxed);
+            }
+            if cfg.auto_qnh
+                && (!prev_auto_qnh
+                    || (cfg.latitude - prev_lat).abs() > 1e-4
+                    || (cfg.longitude - prev_lon).abs() > 1e-4)
+            {
+                ENV_QNH_SYNC_REQ.store(true, Ordering::Release);
             }
             if !cfg.auto_brightness
                 && !(cfg.night_dim && last_night_frac > 0.0)
@@ -1099,14 +1185,15 @@ async fn main(spawner: Spawner) -> ! {
             CONFIG_DIRTY.store(true, Ordering::Relaxed);
         }
 
-        // Handle factory reset request from web API
-        if !ota_busy && FACTORY_RESET_REQ.swap(false, Ordering::AcqRel) {
+        // Handle factory reset request from web API (keep FACTORY_RESET_REQ set so env_task stays quiesced)
+        if !ota_busy && FACTORY_RESET_REQ.load(Ordering::Acquire) {
             clear_boot_loop_guard();
             cfg = MinerConfig::default();
             let mut fguard = SHARED_FLASH.lock().await;
             if let Some(ref mut flash) = *fguard {
                 let _ = with_flash_paused(|| cyd_miner_rs::config::wipe_and_save_config(flash, &cfg)).await;
             }
+            quiesce_env_i2c().await;
             software_reset();
         }
 
@@ -1178,12 +1265,13 @@ async fn main(spawner: Spawner) -> ! {
                 full_redraw = true;
             }
             if full_redraw {
-                redraw_active_ui!();
+                redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
             }
         }
 
         // Flush unsaved share/best-diff/blocks/touch config and reboot cleanly
-        if !ota_busy && REBOOT_REQ.swap(false, Ordering::AcqRel) {
+        // (keep REBOOT_REQ set so env_task stays quiesced through software_reset)
+        if !ota_busy && REBOOT_REQ.load(Ordering::Acquire) {
             let touch_pending = touch_save_at.take().is_some();
             let cfg_pending = CONFIG_DIRTY.swap(false, Ordering::AcqRel);
             let cur_best = critical_section::with(|cs| BEST_DIFF.borrow(cs).get());
@@ -1207,7 +1295,9 @@ async fn main(spawner: Spawner) -> ! {
                 }
             }
             clear_boot_loop_guard();
+            quiesce_env_i2c().await;
             Timer::after(Duration::from_millis(50)).await;
+            quiesce_env_i2c().await;
             software_reset();
         }
 
@@ -1223,9 +1313,26 @@ async fn main(spawner: Spawner) -> ! {
         // MQTT / Web remote screen command
         match SCREEN_CMD.swap(0, Ordering::AcqRel) {
             1 if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 => {
-                ensure_screen_awake!();
+                ensure_screen_awake(
+                    &mut display,
+                    &mut delay,
+                    &mut bl_ch,
+                    &cfg,
+                    &snap,
+                    &mut prev_snap,
+                    &mut screen_on,
+                    &mut last_activity,
+                    &mut last_cycle,
+                    &mut night_wake_until,
+                    last_night_frac,
+                    cal_step,
+                    ota_prev_pct,
+                    now,
+                );
             }
-            2 if screen_on || !display.is_sleeping() => sleep_screen!(),
+            2 if screen_on || !display.is_sleeping() => {
+                sleep_screen(&mut display, &mut delay, &mut bl_ch, &mut screen_on);
+            }
             _ => {}
         }
 
@@ -1235,7 +1342,22 @@ async fn main(spawner: Spawner) -> ! {
             cal_raw_cur = None;
             cal_started = now;
             if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
-                ensure_screen_awake!();
+                ensure_screen_awake(
+                    &mut display,
+                    &mut delay,
+                    &mut bl_ch,
+                    &cfg,
+                    &snap,
+                    &mut prev_snap,
+                    &mut screen_on,
+                    &mut last_activity,
+                    &mut last_cycle,
+                    &mut night_wake_until,
+                    last_night_frac,
+                    cal_step,
+                    ota_prev_pct,
+                    now,
+                );
             } else {
                 last_activity = now;
             }
@@ -1263,9 +1385,24 @@ async fn main(spawner: Spawner) -> ! {
             {
                 last_btn_press = now;
                 if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
-                    ensure_screen_awake!();
+                    ensure_screen_awake(
+                        &mut display,
+                        &mut delay,
+                        &mut bl_ch,
+                        &cfg,
+                        &snap,
+                        &mut prev_snap,
+                        &mut screen_on,
+                        &mut last_activity,
+                        &mut last_cycle,
+                        &mut night_wake_until,
+                        last_night_frac,
+                        cal_step,
+                        ota_prev_pct,
+                        now,
+                    );
                 } else {
-                    sleep_screen!();
+                    sleep_screen(&mut display, &mut delay, &mut bl_ch, &mut screen_on);
                 }
             }
             boot_was_low = boot_low;
@@ -1274,7 +1411,7 @@ async fn main(spawner: Spawner) -> ! {
                 if now.saturating_duration_since(cal_started) >= Duration::from_secs(15) {
                     cal_step = 0;
                     cal_raw_cur = None;
-                    redraw_active_ui!();
+                    redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                 } else if let Some(raw) = touch.poll_raw() {
                     cal_raw_cur = Some(raw);
                     touch_last_seen = now;
@@ -1309,7 +1446,7 @@ async fn main(spawner: Spawner) -> ! {
                                 warn!("Touch calibration rejected (points too close)");
                             }
                             cal_step = 0;
-                            redraw_active_ui!();
+                            redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                         }
                     } else {
                         cal_raw_cur = Some(pt);
@@ -1319,7 +1456,22 @@ async fn main(spawner: Spawner) -> ! {
                 touch_last_seen = now;
                 last_activity = now;
                 if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
-                    ensure_screen_awake!();
+                    ensure_screen_awake(
+                        &mut display,
+                        &mut delay,
+                        &mut bl_ch,
+                        &cfg,
+                        &snap,
+                        &mut prev_snap,
+                        &mut screen_on,
+                        &mut last_activity,
+                        &mut last_cycle,
+                        &mut night_wake_until,
+                        last_night_frac,
+                        cal_step,
+                        ota_prev_pct,
+                        now,
+                    );
                     touch_down_at = Some(now);
                     touch_down_pos = (tx, ty);
                     touch_long_fired = true;
@@ -1332,7 +1484,7 @@ async fn main(spawner: Spawner) -> ! {
                 {
                     touch_long_fired = true;
                     last_tap_info = None;
-                    sleep_screen!();
+                    sleep_screen(&mut display, &mut delay, &mut bl_ch, &mut screen_on);
                 }
             } else if touch_down_at.is_some()
                 && now.saturating_duration_since(touch_last_seen) >= Duration::from_millis(60)
@@ -1360,13 +1512,13 @@ async fn main(spawner: Spawner) -> ! {
                             ScreenTab::Info
                         };
                         last_cycle = now;
-                        last_manual_nav = Some(now);
+                        manual_nav = true;
                         if new_tab == ScreenTab::Env && snap.tab == ScreenTab::Env {
                             snap.env_page = snap.env_page.next();
-                            redraw_active_ui!();
+                            redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                         } else if new_tab != snap.tab {
                             snap.tab = new_tab;
-                            redraw_active_ui!();
+                            redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                         }
                     } else if snap.tab == ScreenTab::Env && ty >= 32 {
                         last_tap_info = None;
@@ -1376,8 +1528,8 @@ async fn main(spawner: Spawner) -> ! {
                             snap.env_page.next()
                         };
                         last_cycle = now;
-                        last_manual_nav = Some(now);
-                        redraw_active_ui!();
+                        manual_nav = true;
+                        redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                     } else if snap.tab == ScreenTab::Info && (164..=190).contains(&ty) {
                         last_tap_info = None;
                         if tx < 85 {
@@ -1385,7 +1537,7 @@ async fn main(spawner: Spawner) -> ! {
                             snap.flip_display = cfg.flip_display;
                             let _ = display
                                 .set_orientation(Orientation::new().rotate(disp_rotation(cfg.flip_display)));
-                            redraw_active_ui!();
+                            redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                         } else if tx < 159 {
                             cfg.night_dim = !cfg.night_dim;
                             snap.night_dim = cfg.night_dim;
@@ -1424,7 +1576,9 @@ async fn main(spawner: Spawner) -> ! {
                                     ScreenTab::Bench => ScreenTab::Info,
                                     ScreenTab::Info => ScreenTab::Dash,
                                 };
-                                redraw_active_ui!();
+                                last_cycle = now;
+                                manual_nav = true;
+                                redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                             }
                         } else {
                             last_tap_info = Some((now, in_header));
@@ -1437,7 +1591,22 @@ async fn main(spawner: Spawner) -> ! {
         if IDENTIFY_REQ.swap(false, Ordering::AcqRel) {
             identify_until = Some(now + Duration::from_secs(10));
             if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
-                ensure_screen_awake!();
+                ensure_screen_awake(
+                    &mut display,
+                    &mut delay,
+                    &mut bl_ch,
+                    &cfg,
+                    &snap,
+                    &mut prev_snap,
+                    &mut screen_on,
+                    &mut last_activity,
+                    &mut last_cycle,
+                    &mut night_wake_until,
+                    last_night_frac,
+                    cal_step,
+                    ota_prev_pct,
+                    now,
+                );
             } else {
                 last_activity = now;
             }
@@ -1448,7 +1617,22 @@ async fn main(spawner: Spawner) -> ! {
         if BLOCK_FOUND_FLASH.swap(false, Ordering::AcqRel) {
             block_alert_until = Some(now + Duration::from_secs(30));
             if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
-                ensure_screen_awake!();
+                ensure_screen_awake(
+                    &mut display,
+                    &mut delay,
+                    &mut bl_ch,
+                    &cfg,
+                    &snap,
+                    &mut prev_snap,
+                    &mut screen_on,
+                    &mut last_activity,
+                    &mut last_cycle,
+                    &mut night_wake_until,
+                    last_night_frac,
+                    cal_step,
+                    ota_prev_pct,
+                    now,
+                );
             } else {
                 last_activity = now;
             }
@@ -1507,7 +1691,7 @@ async fn main(spawner: Spawner) -> ! {
                 if display.is_sleeping() {
                     let _ = display.wake(&mut delay);
                 }
-                redraw_active_ui!();
+                redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                 let _ = bl_ch.set_duty(BRIGHTNESS_PCT.load(Ordering::Relaxed).clamp(1, 100) as u8);
             }
         }
@@ -1641,7 +1825,7 @@ async fn main(spawner: Spawner) -> ! {
                 && now.saturating_duration_since(last_activity).as_secs()
                     >= (cfg.screen_timeout_mins as u64) * 60
             {
-                sleep_screen!();
+                sleep_screen(&mut display, &mut delay, &mut bl_ch, &mut screen_on);
             }
 
             snap.ip_str.clear();
@@ -1720,7 +1904,7 @@ async fn main(spawner: Spawner) -> ! {
                 }
             }
 
-            // Optional screen auto-cycle (Dash -> Env sub-pages -> Dash)
+            // Optional screen auto-cycle (Dash -> Env 1..5 -> Dash, or Env 1..5 continuously when mining is paused)
             let mut cycled_full = false;
             if cfg.env_auto_cycle
                 && snap.env.connected
@@ -1732,21 +1916,25 @@ async fn main(spawner: Spawner) -> ! {
                 && matches!(snap.tab, ScreenTab::Dash | ScreenTab::Env)
             {
                 let base_s = (cfg.env_cycle_secs.clamp(3, 300)) as u64;
-                let wait_s = if last_manual_nav.is_some() {
+                let wait_s = if manual_nav {
                     base_s.saturating_mul(2)
                 } else {
                     base_s
                 };
                 if now.saturating_duration_since(last_cycle).as_secs() >= wait_s {
                     last_cycle = now;
-                    last_manual_nav = None;
+                    manual_nav = false;
                     match (snap.tab, snap.env_page) {
                         (ScreenTab::Dash, _) => {
                             snap.tab = ScreenTab::Env;
                             snap.env_page = EnvPage::Overview;
                         }
                         (ScreenTab::Env, EnvPage::Clock) => {
-                            snap.tab = ScreenTab::Dash;
+                            if cfg.mining_enabled {
+                                snap.tab = ScreenTab::Dash;
+                            } else {
+                                snap.env_page = EnvPage::Overview;
+                            }
                         }
                         (ScreenTab::Env, page) => {
                             snap.env_page = page.next();

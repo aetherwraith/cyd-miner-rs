@@ -558,7 +558,7 @@ struct ChunkAccum {
     ver_bit: u8,
     next_idx: u8,
     total_len: u8,
-    buf: [u8; 64],
+    buf: [u8; 68],
 }
 
 impl ChunkAccum {
@@ -567,7 +567,36 @@ impl ChunkAccum {
             ver_bit: 0,
             next_idx: 0,
             total_len: 0,
-            buf: [0u8; 64],
+            buf: [0u8; 68],
+        }
+    }
+
+    fn feed(&mut self, chunk_index: u8, payload: &[u8]) -> Option<&[u8]> {
+        let idx = chunk_index & 0x7F;
+        let ver_bit = chunk_index & 0x80;
+        if idx == 0 {
+            if payload.is_empty() || payload.len() > self.buf.len() {
+                self.next_idx = 0;
+                self.total_len = 0;
+                return None;
+            }
+            self.ver_bit = ver_bit;
+            self.next_idx = 1;
+            self.total_len = payload.len() as u8;
+            self.buf[..payload.len()].copy_from_slice(payload);
+            Some(&self.buf[..payload.len()])
+        } else if idx == self.next_idx
+            && ver_bit == self.ver_bit
+            && (self.total_len as usize) + payload.len() <= self.buf.len()
+        {
+            let start = self.total_len as usize;
+            let end = start + payload.len();
+            self.buf[start..end].copy_from_slice(payload);
+            self.total_len = end as u8;
+            self.next_idx = idx.saturating_add(1);
+            Some(&self.buf[..end])
+        } else {
+            None
         }
     }
 }
@@ -687,34 +716,11 @@ fn feed_stat_chunk(
     payload: &[u8],
     best: &mut Option<MigratedStats>,
 ) {
-    let idx = chunk_index & 0x7F;
-    let ver_bit = chunk_index & 0x80;
-    if idx == 0 && (payload.len() == 48 || payload.len() == 56) {
-        if let Some(st) = decode_stats_record(payload) {
-            update_newer_stat(best, st);
-        }
-        return;
-    }
-    if idx == 0 && !payload.is_empty() && payload.len() < 56 {
-        acc.ver_bit = ver_bit;
-        acc.next_idx = 1;
-        acc.total_len = payload.len() as u8;
-        acc.buf[..payload.len()].copy_from_slice(payload);
-    } else if idx > 0
-        && idx == acc.next_idx
-        && ver_bit == acc.ver_bit
-        && (acc.total_len as usize) + payload.len() <= acc.buf.len()
+    if let Some(assembled) = acc.feed(chunk_index, payload)
+        && (assembled.len() == 48 || assembled.len() == 56)
+        && let Some(st) = decode_stats_record(assembled)
     {
-        let start = acc.total_len as usize;
-        let end = start + payload.len();
-        acc.buf[start..end].copy_from_slice(payload);
-        acc.total_len = end as u8;
-        acc.next_idx = idx.saturating_add(1);
-        if (end == 48 || end == 56)
-            && let Some(st) = decode_stats_record(&acc.buf[..end])
-        {
-            update_newer_stat(best, st);
-        }
+        update_newer_stat(best, st);
     }
 }
 
@@ -733,9 +739,14 @@ fn walk_nvs_written_items(page: &[u8], mut on_item: impl FnMut(&[u8], usize)) {
         }
         let off = NVS_ENTRIES_OFFSET + slot * 32;
         let item = &page[off..off + 32];
+        if !nvs_item_crc_valid(item) {
+            slot += 1;
+            continue;
+        }
         let span = item[2].max(1) as usize;
         if slot + span > NVS_ENTRIES_PER_PAGE {
-            break;
+            slot += 1;
+            continue;
         }
         on_item(item, off);
         slot += span;
@@ -946,6 +957,10 @@ pub fn scan_nvs_altitemp_and_wifi<F: FlashRead>(
     let mut net_pw: String<64> = String::new();
     let mut alti_ssid: String<32> = String::new();
     let mut alti_pw: String<64> = String::new();
+    let mut ssid_chunks = ChunkAccum::new();
+    let mut pswd_chunks = ChunkAccum::new();
+    let mut qnh_lat: Option<f32> = None;
+    let mut qnh_lon: Option<f32> = None;
     let mut found_any = false;
 
     for &(_, p_idx) in &pages[..valid_count] {
@@ -959,11 +974,9 @@ pub fn scan_nvs_altitemp_and_wifi<F: FlashRead>(
             if Some(ns) != wifi_ns && Some(ns) != alti_ns {
                 return;
             }
-            if !nvs_item_crc_valid(item) {
-                return;
-            }
             let dtype = item[1];
             let span = item[2].max(1) as usize;
+            let chunk_idx = item[3];
             let key = cstr_bytes(&item[8..24]);
 
             // Extract validated variable-length payload for STR/BLOB/BLOB_DATA
@@ -985,17 +998,24 @@ pub fn scan_nvs_altitemp_and_wifi<F: FlashRead>(
 
             if Some(ns) == wifi_ns {
                 if let Some(payload) = var_payload {
-                    if key == b"sta.ssid" && payload.len() >= 4 {
-                        let slen = (u32_le(&payload[0..4]) as usize).min(payload.len() - 4).min(32);
-                        if slen > 0
-                            && let Ok(s) = core::str::from_utf8(&payload[4..4 + slen])
-                            && !s.trim_ascii().is_empty()
+                    let eff_chunk = if dtype == NVS_TYPE_BLOB_DATA { chunk_idx } else { 0 };
+                    if key == b"sta.ssid" {
+                        if let Some(buf) = ssid_chunks.feed(eff_chunk, payload)
+                            && buf.len() >= 4
                         {
-                            net_ssid = crate::hstr(s);
-                            found_any = true;
+                            let slen = (u32_le(&buf[0..4]) as usize).min(32);
+                            if slen > 0
+                                && 4 + slen <= buf.len()
+                                && let Ok(s) = core::str::from_utf8(&buf[4..4 + slen])
+                                && !s.trim_ascii().is_empty()
+                            {
+                                net_ssid = crate::hstr(s);
+                                found_any = true;
+                            }
                         }
                     } else if key == b"sta.pswd"
-                        && let Ok(s) = core::str::from_utf8(cstr_bytes(payload))
+                        && let Some(buf) = pswd_chunks.feed(eff_chunk, payload)
+                        && let Ok(s) = core::str::from_utf8(cstr_bytes(buf))
                     {
                         net_pw = crate::hstr(s);
                     }
@@ -1019,11 +1039,17 @@ pub fn scan_nvs_altitemp_and_wifi<F: FlashRead>(
                                     }
                                 }
                                 b"tz" if !s.trim_ascii().is_empty() => {
-                                    cfg.timezone = crate::hstr(s.trim_ascii());
-                                    cfg.tz_offset_mins = 0;
+                                    cfg.set_tz(s, true);
                                     found_any = true;
                                 }
-                                b"mqtt_host" => cfg.mqtt_host = crate::hstr(s.trim_ascii()),
+                                b"mqtt_host" => {
+                                    let (host, embedded_port) =
+                                        strip_scheme_and_port(s, &["mqtt://", "tcp://"], true);
+                                    cfg.mqtt_host = crate::hstr(host);
+                                    if let Some(p) = embedded_port {
+                                        cfg.mqtt_port = p;
+                                    }
+                                }
                                 b"mqtt_user" => cfg.mqtt_user = crate::hstr(s),
                                 b"mqtt_pass" => cfg.mqtt_pass = crate::hstr(s),
                                 _ => {}
@@ -1037,8 +1063,8 @@ pub fn scan_nvs_altitemp_and_wifi<F: FlashRead>(
                             match key {
                                 b"t_offset" if (-20.0..=20.0).contains(&v) => cfg.env_temp_offset = v,
                                 b"sealevel" if (850.0..=1100.0).contains(&v) => cfg.qnh_hpa = v,
-                                b"qnh_lat" if (-90.0..=90.0).contains(&v) && v != 0.0 => cfg.latitude = v,
-                                b"qnh_lon" if (-180.0..=180.0).contains(&v) && v != 0.0 => cfg.longitude = v,
+                                b"qnh_lat" if (-90.0..=90.0).contains(&v) => qnh_lat = Some(v),
+                                b"qnh_lon" if (-180.0..=180.0).contains(&v) => qnh_lon = Some(v),
                                 _ => {}
                             }
                         }
@@ -1066,6 +1092,13 @@ pub fn scan_nvs_altitemp_and_wifi<F: FlashRead>(
                 }
             }
         });
+    }
+
+    if let (Some(lat), Some(lon)) = (qnh_lat, qnh_lon)
+        && !(lat == 0.0 && lon == 0.0)
+    {
+        cfg.latitude = lat;
+        cfg.longitude = lon;
     }
 
     if !alti_ssid.is_empty() {
@@ -1097,6 +1130,12 @@ pub fn try_migrate_legacy_from<F: FlashRead>(flash: &mut F) -> Option<MinerConfi
         if save_stats && let Some(stats) = scan_nvs_stats(flash, nvs_off, nvs_len) {
             cfg.sync_stats(stats.best_diff, stats.shares_ok, stats.shares_rej, 0);
             cfg.blocks_found = stats.blocks_found;
+        }
+        if cfg.ssid.is_empty()
+            && let Some(nvs_cfg) = scan_nvs_altitemp_and_wifi(flash, nvs_off, nvs_len)
+        {
+            cfg.ssid = nvs_cfg.ssid;
+            cfg.wifi_pw = nvs_cfg.wifi_pw;
         }
         info!(
             "Migrated legacy NerdMiner config from SPIFFS@{:#x}: ssid='{}' worker='{}' accent=#{:06x} best_diff={:.4} shares={} blocks={}",
@@ -1462,5 +1501,177 @@ mod tests {
         assert_eq!(st.best_diff, 4.25);
         assert_eq!(st.shares_ok, 77);
         assert_eq!(st.blocks_found, 1);
+    }
+
+    #[test]
+    fn test_nvs_altitemp_and_split_wifi_pswd() {
+        let mut raw = [0xFFu8; NVS_PAGE_SIZE * 2];
+
+        // Page 0 (seq=1): namespaces nvs.net80211=2, altitemp=3 + chunk 0 of split sta.ssid & sta.pswd + altitemp keys
+        let mut p0 = [0xFFu8; NVS_PAGE_SIZE];
+        nvs_finalize_page(&mut p0, NVS_PAGE_STATE_FULL, 1);
+
+        let mut ns_wifi = [0xFFu8; 32];
+        ns_wifi[0] = 0;
+        ns_wifi[1] = NVS_TYPE_U8;
+        ns_wifi[3] = 0xFF;
+        ns_wifi[8..24].copy_from_slice(&make_key16("nvs.net80211"));
+        ns_wifi[24] = 2;
+        nvs_write_item(&mut p0, 0, 1, ns_wifi, &[]);
+
+        let mut ns_alti = [0xFFu8; 32];
+        ns_alti[0] = 0;
+        ns_alti[1] = NVS_TYPE_U8;
+        ns_alti[3] = 0xFF;
+        ns_alti[8..24].copy_from_slice(&make_key16("altitemp"));
+        ns_alti[24] = 3;
+        nvs_write_item(&mut p0, 1, 1, ns_alti, &[]);
+
+        // Build 36-byte sta.ssid blob ("SplitNetWiFi") split across 16 + 20 bytes
+        let mut ssid_blob = [0u8; 36];
+        let ssid_s = b"SplitNetWiFi";
+        ssid_blob[0..4].copy_from_slice(&(ssid_s.len() as u32).to_le_bytes());
+        ssid_blob[4..4 + ssid_s.len()].copy_from_slice(ssid_s);
+
+        let mut s0 = [0xFFu8; 32];
+        s0[0] = 2;
+        s0[1] = NVS_TYPE_BLOB_DATA;
+        s0[3] = 0x80; // ver 0x80, chunk 0
+        s0[8..24].copy_from_slice(&make_key16("sta.ssid"));
+        s0[24..26].copy_from_slice(&(16u16).to_le_bytes());
+        s0[28..32].copy_from_slice(&esp_rom_crc32_le(0xFFFF_FFFF, &ssid_blob[..16]).to_le_bytes());
+        nvs_write_item(&mut p0, 2, 2, s0, &ssid_blob[..16]);
+
+        // Build 65-byte sta.pswd blob (40-char password split across 32 + 33 bytes)
+        let mut pswd_blob = [0u8; 65];
+        let pw_s = b"0123456789abcdef0123456789ABCDEFlongpass";
+        pswd_blob[..pw_s.len()].copy_from_slice(pw_s);
+
+        let mut pw0 = [0xFFu8; 32];
+        pw0[0] = 2;
+        pw0[1] = NVS_TYPE_BLOB_DATA;
+        pw0[3] = 0x00; // ver 0x00, chunk 0
+        pw0[8..24].copy_from_slice(&make_key16("sta.pswd"));
+        pw0[24..26].copy_from_slice(&(32u16).to_le_bytes());
+        pw0[28..32].copy_from_slice(&esp_rom_crc32_le(0xFFFF_FFFF, &pswd_blob[..32]).to_le_bytes());
+        nvs_write_item(&mut p0, 4, 2, pw0, &pswd_blob[..32]);
+
+        // AltiTemp keys: name, mqtt_host (with scheme+port), qnh_lat=51.48, qnh_lon=0.0 (Greenwich!)
+        let name_b = b"BobSensor\0";
+        let mut nm = [0xFFu8; 32];
+        nm[0] = 3;
+        nm[1] = NVS_TYPE_STR;
+        nm[3] = 0xFF;
+        nm[8..24].copy_from_slice(&make_key16("name"));
+        nm[24..26].copy_from_slice(&(name_b.len() as u16).to_le_bytes());
+        nm[28..32].copy_from_slice(&esp_rom_crc32_le(0xFFFF_FFFF, name_b).to_le_bytes());
+        nvs_write_item(&mut p0, 6, 2, nm, name_b);
+
+        let mq_b = b"mqtt://192.168.4.5:1884\0";
+        let mut mq = [0xFFu8; 32];
+        mq[0] = 3;
+        mq[1] = NVS_TYPE_STR;
+        mq[3] = 0xFF;
+        mq[8..24].copy_from_slice(&make_key16("mqtt_host"));
+        mq[24..26].copy_from_slice(&(mq_b.len() as u16).to_le_bytes());
+        mq[28..32].copy_from_slice(&esp_rom_crc32_le(0xFFFF_FFFF, mq_b).to_le_bytes());
+        nvs_write_item(&mut p0, 8, 2, mq, mq_b);
+
+        let lat_b = 51.48f32.to_le_bytes();
+        let mut lat_it = [0xFFu8; 32];
+        lat_it[0] = 3;
+        lat_it[1] = NVS_TYPE_BLOB;
+        lat_it[3] = 0xFF;
+        lat_it[8..24].copy_from_slice(&make_key16("qnh_lat"));
+        lat_it[24..26].copy_from_slice(&(4u16).to_le_bytes());
+        lat_it[28..32].copy_from_slice(&esp_rom_crc32_le(0xFFFF_FFFF, &lat_b).to_le_bytes());
+        nvs_write_item(&mut p0, 10, 2, lat_it, &lat_b);
+
+        let lon_b = 0.0f32.to_le_bytes();
+        let mut lon_it = [0xFFu8; 32];
+        lon_it[0] = 3;
+        lon_it[1] = NVS_TYPE_BLOB;
+        lon_it[3] = 0xFF;
+        lon_it[8..24].copy_from_slice(&make_key16("qnh_lon"));
+        lon_it[24..26].copy_from_slice(&(4u16).to_le_bytes());
+        lon_it[28..32].copy_from_slice(&esp_rom_crc32_le(0xFFFF_FFFF, &lon_b).to_le_bytes());
+        nvs_write_item(&mut p0, 12, 2, lon_it, &lon_b);
+
+        raw[..NVS_PAGE_SIZE].copy_from_slice(&p0);
+
+        // Page 1 (seq=2): chunk 1 of split sta.ssid and sta.pswd
+        let mut p1 = [0xFFu8; NVS_PAGE_SIZE];
+        nvs_finalize_page(&mut p1, NVS_PAGE_STATE_ACTIVE, 2);
+
+        let mut s1 = [0xFFu8; 32];
+        s1[0] = 2;
+        s1[1] = NVS_TYPE_BLOB_DATA;
+        s1[3] = 0x81; // ver 0x80, chunk 1
+        s1[8..24].copy_from_slice(&make_key16("sta.ssid"));
+        s1[24..26].copy_from_slice(&(20u16).to_le_bytes());
+        s1[28..32].copy_from_slice(&esp_rom_crc32_le(0xFFFF_FFFF, &ssid_blob[16..36]).to_le_bytes());
+        nvs_write_item(&mut p1, 0, 2, s1, &ssid_blob[16..36]);
+
+        let mut pw1 = [0xFFu8; 32];
+        pw1[0] = 2;
+        pw1[1] = NVS_TYPE_BLOB_DATA;
+        pw1[3] = 0x01; // ver 0x00, chunk 1
+        pw1[8..24].copy_from_slice(&make_key16("sta.pswd"));
+        pw1[24..26].copy_from_slice(&(33u16).to_le_bytes());
+        pw1[28..32].copy_from_slice(&esp_rom_crc32_le(0xFFFF_FFFF, &pswd_blob[32..65]).to_le_bytes());
+        nvs_write_item(&mut p1, 2, 3, pw1, &pswd_blob[32..65]);
+
+        raw[NVS_PAGE_SIZE..NVS_PAGE_SIZE * 2].copy_from_slice(&p1);
+
+        let mut mem = MemFlash(&raw);
+        let cfg = scan_nvs_altitemp_and_wifi(&mut mem, 0, (NVS_PAGE_SIZE * 2) as u32)
+            .expect("scan split wifi + altitemp");
+        assert_eq!(cfg.ssid.as_str(), "SplitNetWiFi");
+        assert_eq!(cfg.wifi_pw.as_str(), "0123456789abcdef0123456789ABCDEFlongpass");
+        assert_eq!(cfg.hostname.as_str(), "BobSensor");
+        assert_eq!(cfg.mqtt_host.as_str(), "192.168.4.5");
+        assert_eq!(cfg.mqtt_port, 1884);
+        assert!((cfg.latitude - 51.48).abs() < 0.001);
+        assert_eq!(cfg.longitude, 0.0);
+    }
+
+    #[test]
+    fn test_nvs_corrupted_crc_slot_does_not_abort_page() {
+        let mut p0 = [0xFFu8; NVS_PAGE_SIZE];
+        nvs_finalize_page(&mut p0, NVS_PAGE_STATE_ACTIVE, 1);
+
+        // Slot 0: deliberately corrupted CRC with bogus span=200 (would previously break loop!)
+        let off0 = NVS_ENTRIES_OFFSET;
+        p0[off0] = 0;
+        p0[off0 + 1] = NVS_TYPE_U8;
+        p0[off0 + 2] = 200; // bogus huge span
+        p0[off0 + 4..off0 + 8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        nvs_mark_written(&mut p0, 0, 1);
+
+        // Slot 1: valid namespace "state" = 5
+        let mut ns_item = [0xFFu8; 32];
+        ns_item[0] = 0;
+        ns_item[1] = NVS_TYPE_U8;
+        ns_item[3] = 0xFF;
+        ns_item[8..24].copy_from_slice(&make_key16("state"));
+        ns_item[24] = 5;
+        nvs_write_item(&mut p0, 1, 1, ns_item, &[]);
+
+        // Slot 2: valid statA record
+        let st = build_stats_v2(7, 15.5, 12, 0, 1);
+        let mut a_item = [0xFFu8; 32];
+        a_item[0] = 5;
+        a_item[1] = NVS_TYPE_BLOB_DATA;
+        a_item[3] = 0x00;
+        a_item[8..24].copy_from_slice(&make_key16("statA"));
+        a_item[24..26].copy_from_slice(&(56u16).to_le_bytes());
+        a_item[28..32].copy_from_slice(&esp_rom_crc32_le(0xFFFF_FFFF, &st).to_le_bytes());
+        nvs_write_item(&mut p0, 2, 3, a_item, &st);
+
+        let mut mem = MemFlash(&p0);
+        let got = scan_nvs_stats(&mut mem, 0, NVS_PAGE_SIZE as u32)
+            .expect("should recover valid items after corrupt slot");
+        assert_eq!(got.seq, 7);
+        assert_eq!(got.shares_ok, 12);
     }
 }

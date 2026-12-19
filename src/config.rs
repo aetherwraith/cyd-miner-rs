@@ -15,7 +15,7 @@ const MAGIC_V1: [u8; 4] = *b"CYDR";
 const MAGIC_V2: [u8; 4] = *b"CYD2";
 const SCHEMA_VERSION: u16 = 1;
 const SECTOR_SIZE: usize = 4096;
-const CONFIG_BUF_WORDS: usize = 640; // 2560 B stack buffer (covers worst-case serialized MinerConfig)
+const CONFIG_BUF_WORDS: usize = 768; // 3072 B stack buffer (covers worst-case serialized MinerConfig with headroom)
 const CONFIG_BUF_BYTES: usize = CONFIG_BUF_WORDS * 4;
 
 static ACTIVE_SLOT: AtomicU8 = AtomicU8::new(0);
@@ -365,13 +365,16 @@ impl MinerConfig {
 
     pub fn set_city(&mut self, city: &str, reset_offset: bool) -> bool {
         if let Some((_, lat, lon, tz)) = crate::time::lookup_city(city) {
+            let mut changed =
+                (self.latitude - lat).abs() > 1e-5 || (self.longitude - lon).abs() > 1e-5;
             self.latitude = lat;
             self.longitude = lon;
-            self.timezone = crate::hstr(tz);
-            if reset_offset {
+            changed |= set_str_bounded(&mut self.timezone, tz);
+            if reset_offset && self.tz_offset_mins != 0 {
                 self.tz_offset_mins = 0;
+                changed = true;
             }
-            true
+            changed
         } else {
             false
         }
@@ -522,7 +525,7 @@ impl MinerConfig {
                 "static_dns" => cfg.static_dns = json_val_str(raw, false)?,
                 "auth_enabled" => cfg.auth_enabled = json_val_bool(raw)?,
                 "auth_pass" => cfg.auth_pass = json_val_str(raw, false)?,
-                "env_temp_offset" => cfg.env_temp_offset = json_val_f32(raw)?.clamp(-25.0, 25.0),
+                "env_temp_offset" => cfg.env_temp_offset = json_val_f32(raw)?.clamp(-20.0, 20.0),
                 "qnh_hpa" | "sealevel_hpa" => cfg.qnh_hpa = json_val_f32(raw)?.clamp(850.0, 1100.0),
                 "auto_qnh" => cfg.auto_qnh = json_val_bool(raw)?,
                 "use_fahrenheit" => cfg.use_fahrenheit = json_val_bool(raw)?,
@@ -644,7 +647,7 @@ impl MinerConfig {
         write!(out, ",\"auth_enabled\":{}", self.auth_enabled)?;
         w_str(out, false, "auth_pass", mask_or(masked_web, &self.auth_pass))?;
         let env_off = if self.env_temp_offset.is_finite() {
-            self.env_temp_offset.clamp(-25.0, 25.0)
+            self.env_temp_offset.clamp(-20.0, 20.0)
         } else {
             0.0
         };
@@ -662,10 +665,13 @@ impl MinerConfig {
             self.use_fahrenheit,
             self.mining_enabled,
             self.env_auto_cycle,
-            self.env_cycle_secs
+            self.env_cycle_secs.clamp(3, 300)
         )?;
         if !masked_web {
-            let bd = if self.best_diff.is_finite() && self.best_diff >= 0.0 {
+            let bd = if self.best_diff.is_finite()
+                && self.best_diff >= 0.0
+                && self.best_diff < 1e24
+            {
                 self.best_diff
             } else {
                 0.0
@@ -761,14 +767,17 @@ pub(crate) fn json_val_u16_4(raw: &str) -> Result<[u16; 4], &'static str> {
     }
 }
 
-/// Validate header + CRC32 of a config slot and return its sequence number without allocating `MinerConfig`.
-fn probe_config_slot(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<u32> {
-    let mut hdr_words = [0u32; 3];
-    if flash.read(offset, &mut hdr_words).is_err() {
+/// Read and verify header + CRC32 + UTF-8 payload of a config flash slot into `words`.
+fn read_verified_slot<'a>(
+    flash: &mut Flash<'_, Blocking>,
+    offset: u32,
+    words: &'a mut [u32; CONFIG_BUF_WORDS],
+) -> Option<(u32, &'a str)> {
+    if flash.read(offset, &mut words[..3]).is_err() {
         return None;
     }
     let mut hdr = [0u8; 12];
-    for (dst, &w) in hdr.as_chunks_mut::<4>().0.iter_mut().zip(hdr_words.iter()) {
+    for (dst, &w) in hdr.as_chunks_mut::<4>().0.iter_mut().zip(words[..3].iter()) {
         *dst = w.to_le_bytes();
     }
     let (seq, hdr_len) = if hdr[0..4] == MAGIC_V2 {
@@ -785,45 +794,6 @@ fn probe_config_slot(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<u32
         return None;
     }
     let total_words = total_bytes.div_ceil(4);
-    let mut words = [0u32; CONFIG_BUF_WORDS];
-    if flash.read(offset, &mut words[..total_words]).is_err() {
-        return None;
-    }
-    let buf = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, total_bytes) };
-    let payload = &buf[hdr_len..hdr_len + len];
-    let stored_crc = u32::from_le_bytes([
-        buf[hdr_len + len],
-        buf[hdr_len + len + 1],
-        buf[hdr_len + len + 2],
-        buf[hdr_len + len + 3],
-    ]);
-    (crc32(payload) == stored_crc).then_some(seq)
-}
-
-fn read_config_slot(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32, MinerConfig)> {
-    let mut hdr_words = [0u32; 3];
-    if flash.read(offset, &mut hdr_words).is_err() {
-        return None;
-    }
-    let mut hdr = [0u8; 12];
-    for (dst, &w) in hdr.as_chunks_mut::<4>().0.iter_mut().zip(hdr_words.iter()) {
-        *dst = w.to_le_bytes();
-    }
-    let (seq, hdr_len) = if hdr[0..4] == MAGIC_V2 {
-        (u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 12usize)
-    } else if hdr[0..4] == MAGIC_V1 {
-        (1u32, 8usize)
-    } else {
-        return None;
-    };
-    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
-    let len = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
-    let total_bytes = hdr_len + len + 4;
-    if ver != SCHEMA_VERSION || len == 0 || total_bytes > CONFIG_BUF_BYTES {
-        return None;
-    }
-    let total_words = total_bytes.div_ceil(4);
-    let mut words = [0u32; CONFIG_BUF_WORDS];
     if flash.read(offset, &mut words[..total_words]).is_err() {
         return None;
     }
@@ -839,27 +809,44 @@ fn read_config_slot(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32
         return None;
     }
     let s = core::str::from_utf8(payload).ok()?;
-    let cfg = MinerConfig::from_json(s).ok()?;
-    Some((seq, cfg))
+    Some((seq, s))
 }
 
 pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
-    // Two-pass slot selection avoids holding two 1.1 KB MinerConfig structs on stack simultaneously.
-    let seq_a = probe_config_slot(flash, CONFIG_FLASH_OFFSET);
-    let seq_b = probe_config_slot(flash, CONFIG_FLASH_OFFSET_B);
-    let order: [(u8, u32); 2] = match (seq_a, seq_b) {
-        (Some(sa), Some(sb)) if (sb.wrapping_sub(sa) as i32) >= 0 => {
-            [(1, CONFIG_FLASH_OFFSET_B), (0, CONFIG_FLASH_OFFSET)]
+    let mut words = [0u32; CONFIG_BUF_WORDS];
+    let seq_a = read_verified_slot(flash, CONFIG_FLASH_OFFSET, &mut words).map(|(s, _)| s);
+    let mut tried_b = false;
+    let b_wins = if let Some((sb, s_b)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET_B, &mut words)
+    {
+        let prefer_b = seq_a.is_none_or(|sa| (sb.wrapping_sub(sa) as i32) >= 0);
+        if prefer_b {
+            tried_b = true;
+            if let Ok(cfg) = MinerConfig::from_json(s_b) {
+                ACTIVE_SLOT.store(1, Ordering::Relaxed);
+                NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
+                return cfg;
+            }
         }
-        (None, Some(_)) => [(1, CONFIG_FLASH_OFFSET_B), (0, CONFIG_FLASH_OFFSET)],
-        _ => [(0, CONFIG_FLASH_OFFSET), (1, CONFIG_FLASH_OFFSET_B)],
+        true
+    } else {
+        false
     };
-    for (slot_idx, off) in order {
-        if let Some((seq, cfg)) = read_config_slot(flash, off) {
-            ACTIVE_SLOT.store(slot_idx, Ordering::Relaxed);
-            NEXT_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
-            return cfg;
-        }
+    if seq_a.is_some()
+        && let Some((sa, s_a)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET, &mut words)
+        && let Ok(cfg) = MinerConfig::from_json(s_a)
+    {
+        ACTIVE_SLOT.store(0, Ordering::Relaxed);
+        NEXT_SEQ.store(sa.wrapping_add(1), Ordering::Relaxed);
+        return cfg;
+    }
+    if b_wins
+        && !tried_b
+        && let Some((sb, s_b)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET_B, &mut words)
+        && let Ok(cfg) = MinerConfig::from_json(s_b)
+    {
+        ACTIVE_SLOT.store(1, Ordering::Relaxed);
+        NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
+        return cfg;
     }
     if let Some(cfg) = crate::migrate::try_migrate_legacy(flash) {
         ACTIVE_SLOT.store(1, Ordering::Relaxed);
@@ -872,23 +859,7 @@ pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
     MinerConfig::default()
 }
 
-struct SliceWrite<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl fmt::Write for SliceWrite<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let b = s.as_bytes();
-        if self.pos + b.len() > self.buf.len() {
-            return Err(fmt::Error);
-        }
-        self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
-        self.pos += b.len();
-        Ok(())
-    }
-}
-
+#[allow(clippy::result_unit_err)]
 pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
     let next_slot = 1 - ACTIVE_SLOT.load(Ordering::Relaxed);
     let offset = if next_slot == 0 {
@@ -908,12 +879,9 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
         buf[8..12].copy_from_slice(&seq.to_le_bytes());
 
         let len = {
-            let mut sw = SliceWrite {
-                buf: &mut buf[12..CONFIG_BUF_BYTES - 4],
-                pos: 0,
-            };
+            let mut sw = crate::SliceWriter::new(&mut buf[12..CONFIG_BUF_BYTES - 4]);
             cfg.write_json(false, &mut sw).map_err(|_| ())?;
-            sw.pos
+            sw.len
         };
         buf[6..8].copy_from_slice(&(len as u16).to_le_bytes());
         let sum = crc32(&buf[12..12 + len]);
@@ -927,6 +895,7 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
 }
 
 /// Erase both alternating flash config sectors and write `cfg` into Slot 0 (`factory_reset`).
+#[allow(clippy::result_unit_err)]
 pub fn wipe_and_save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
     unsafe {
         flash

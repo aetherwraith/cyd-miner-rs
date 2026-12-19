@@ -116,9 +116,10 @@ pub enum StratumEvent {
     Unknown,
 }
 
+#[allow(clippy::result_unit_err)]
 pub fn hex_to_bytes(hex: &str, out: &mut [u8]) -> Result<usize, ()> {
     let bytes = hex.as_bytes();
-    if bytes.len() % 2 != 0 || bytes.len() / 2 > out.len() {
+    if !bytes.len().is_multiple_of(2) || bytes.len() / 2 > out.len() {
         return Err(());
     }
     for (i, pair) in bytes.chunks_exact(2).enumerate() {
@@ -302,10 +303,10 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
                 }
             }
             "mining.notify" => {
-                if let Some(params) = find_array_after(trimmed, "params") {
-                    if let Some(job) = parse_notify_params(params) {
-                        return StratumEvent::Notify(job);
-                    }
+                if let Some(params) = find_array_after(trimmed, "params")
+                    && let Some(job) = parse_notify_params(params)
+                {
+                    return StratumEvent::Notify(job);
                 }
             }
             "mining.ping" => {
@@ -314,10 +315,10 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
                 };
             }
             "mining.set_extranonce" => {
-                if let Some(params) = find_array_after(trimmed, "params") {
-                    if let Some(info) = parse_extranonce_pair(params) {
-                        return StratumEvent::SetExtranonce(info);
-                    }
+                if let Some(params) = find_array_after(trimmed, "params")
+                    && let Some(info) = parse_extranonce_pair(params)
+                {
+                    return StratumEvent::SetExtranonce(info);
                 }
             }
             "client.reconnect" => {
@@ -418,17 +419,17 @@ fn extract_error_msg(s: &str) -> Option<String<64>> {
     }
     if v.starts_with('"') {
         let mut cur = v;
-        if let Some(msg) = next_quoted_str(&mut cur) {
-            if !msg.is_empty() {
-                return Some(crate::hstr(msg));
-            }
+        if let Some(msg) = next_quoted_str(&mut cur)
+            && !msg.is_empty()
+        {
+            return Some(crate::hstr(msg));
         }
     } else if let Some(arr) = find_balanced_array(v) {
         let mut cur = arr;
-        if let Some(msg) = next_quoted_str(&mut cur) {
-            if !msg.is_empty() {
-                return Some(crate::hstr(msg));
-            }
+        if let Some(msg) = next_quoted_str(&mut cur)
+            && !msg.is_empty()
+        {
+            return Some(crate::hstr(msg));
         }
         let compact = arr.trim_matches(['[', ']', ' ']);
         if !compact.is_empty() {

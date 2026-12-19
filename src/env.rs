@@ -3,6 +3,7 @@
 //! 3-hour barometric pressure trend + forecast, IAQ/VOC rating, dew point, altitude, and Open-Meteo QNH sync.
 
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Instant, Timer};
@@ -40,6 +41,25 @@ impl SensorKind {
     }
 }
 
+/// Sentinel `(hour, minute)` indicating no valid NTP timestamp was recorded for an extreme.
+pub const NO_HHMM: (u8, u8) = (0xFF, 0);
+
+/// Set while an async `I2C0` transfer is in flight so `software_reset()` can wait for it to finish.
+pub static ENV_I2C_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct I2cBusyGuard;
+impl I2cBusyGuard {
+    fn enter() -> Self {
+        ENV_I2C_BUSY.store(true, Ordering::Release);
+        Self
+    }
+}
+impl Drop for I2cBusyGuard {
+    fn drop(&mut self) {
+        ENV_I2C_BUSY.store(false, Ordering::Release);
+    }
+}
+
 /// Live environmental telemetry snapshot shared across CYD UI, HTTP/SSE, Prometheus, and MQTT HA.
 #[derive(Clone, Copy)]
 pub struct EnvSnapshot {
@@ -71,7 +91,6 @@ pub struct EnvSnapshot {
     pub min_hum_hhmm: (u8, u8),
     pub max_hum_hhmm: (u8, u8),
     pub extremes_valid: bool,
-    pub extremes_has_time: bool,
     pub qnh_synced: bool,
     pub sample_count: u32,
 }
@@ -96,18 +115,17 @@ impl Default for EnvSnapshot {
             pressure_delta_3h: 0.0,
             min_temp_c: 999.0,
             max_temp_c: -999.0,
-            min_temp_hhmm: (0, 0),
-            max_temp_hhmm: (0, 0),
+            min_temp_hhmm: NO_HHMM,
+            max_temp_hhmm: NO_HHMM,
             min_press_hpa: 9999.0,
             max_press_hpa: 0.0,
-            min_press_hhmm: (0, 0),
-            max_press_hhmm: (0, 0),
+            min_press_hhmm: NO_HHMM,
+            max_press_hhmm: NO_HHMM,
             min_hum_pct: 100.0,
             max_hum_pct: 0.0,
-            min_hum_hhmm: (0, 0),
-            max_hum_hhmm: (0, 0),
+            min_hum_hhmm: NO_HHMM,
+            max_hum_hhmm: NO_HHMM,
             extremes_valid: false,
-            extremes_has_time: false,
             qnh_synced: false,
             sample_count: 0,
         }
@@ -213,7 +231,9 @@ pub fn air_quality_score(gas_kohm: f32, humidity_pct: f32) -> u8 {
 }
 
 pub const fn air_quality_desc(gas_kohm: f32) -> &'static str {
-    if gas_kohm >= 200.0 {
+    if gas_kohm <= 0.1 {
+        "WARMING"
+    } else if gas_kohm >= 200.0 {
         "EXCELLENT"
     } else if gas_kohm >= 100.0 {
         "GOOD"
@@ -291,7 +311,11 @@ pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
         e.qnh_synced,
         e.gas_kohm,
         e.iaq_score,
-        air_quality_desc(e.gas_kohm),
+        if e.sensor.has_humidity_gas() {
+            air_quality_desc(e.gas_kohm)
+        } else {
+            "N/A"
+        },
         e.dew_point_c,
         e.pressure_delta_3h,
         pressure_tendency_desc(e.pressure_delta_3h),
@@ -579,15 +603,18 @@ async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSenso
                 }
                 let calib = Bme68xCalib::from_bytes(&coeff);
                 // Configure oversampling matching altitemp: H=2x, T=8x, P=4x, IIR=3, heater 320C/150ms
-                let _ = i2c.write_async(addr, &[0x72, 0x02]).await; // ctrl_hum: osrs_h = 2x
-                let _ = i2c.write_async(addr, &[0x75, 0x08]).await; // config: filter = 3 (010 << 2)
                 let rh = calib.calc_res_heat(320, 25.0);
                 let gw = Bme68xCalib::calc_gas_wait(150);
-                let _ = i2c.write_async(addr, &[0x5A, rh]).await; // res_heat_0
-                let _ = i2c.write_async(addr, &[0x64, gw]).await; // gas_wait_0
-                let _ = i2c.write_async(addr, &[0x70, 0x00]).await; // ctrl_gas_0: heater ON
                 let run_gas = if kind == SensorKind::Bme688 { 0x20 } else { 0x10 };
-                let _ = i2c.write_async(addr, &[0x71, run_gas]).await; // ctrl_gas_1: run_gas + nb_conv=0
+                if i2c.write_async(addr, &[0x72, 0x02]).await.is_err()
+                    || i2c.write_async(addr, &[0x75, 0x08]).await.is_err()
+                    || i2c.write_async(addr, &[0x5A, rh]).await.is_err()
+                    || i2c.write_async(addr, &[0x64, gw]).await.is_err()
+                    || i2c.write_async(addr, &[0x70, 0x00]).await.is_err()
+                    || i2c.write_async(addr, &[0x71, run_gas]).await.is_err()
+                {
+                    continue;
+                }
                 return Some(ActiveSensor::Bme68x { addr, kind, calib });
             }
             0x58 => {
@@ -597,8 +624,11 @@ async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSenso
                 }
                 let calib = Bmp280Calib::from_bytes(&raw);
                 // Normal mode: osrs_t=2x, osrs_p=16x, standby=500ms, filter=16x
-                let _ = i2c.write_async(addr, &[0xF5, (0x04 << 5) | (0x04 << 2)]).await;
-                let _ = i2c.write_async(addr, &[0xF4, (0x02 << 5) | (0x05 << 2) | 0x03]).await;
+                if i2c.write_async(addr, &[0xF5, (0x04 << 5) | (0x04 << 2)]).await.is_err()
+                    || i2c.write_async(addr, &[0xF4, (0x02 << 5) | (0x05 << 2) | 0x03]).await.is_err()
+                {
+                    continue;
+                }
                 return Some(ActiveSensor::Bmp280 { addr, calib });
             }
             _ => {}
@@ -607,16 +637,25 @@ async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSenso
     None
 }
 
+pub use crate::net_util::parse_open_meteo_qnh;
+
 /// Fetch local Mean Sea-Level pressure (QNH, hPa) from Open-Meteo over plain HTTP (zero TLS RAM).
 pub async fn fetch_qnh_hpa(stack: Stack<'static>, lat: f32, lon: f32) -> Option<f32> {
-    if !stack.is_link_up() || (lat == 0.0 && lon == 0.0) {
+    if !stack.is_link_up() || stack.config_v4().is_none() || (lat == 0.0 && lon == 0.0) {
         return None;
     }
-    let _gate = crate::TLS_GATE.lock().await;
-    let ip = crate::resolve_host(stack, "api.open-meteo.com").await?;
+    let Ok(_gate) = crate::TLS_GATE.try_lock() else {
+        return None;
+    };
+    let ip = embassy_time::with_timeout(
+        Duration::from_secs(5),
+        crate::resolve_host(stack, "api.open-meteo.com"),
+    )
+    .await
+    .ok()??;
     let mut rx = crate::https::try_alloc_vec(1024, 0u8)?;
     let mut tx = crate::https::try_alloc_vec(256, 0u8)?;
-    let mut body = crate::https::try_alloc_vec(1024, 0u8)?;
+    let mut body = crate::https::try_alloc_vec(1536, 0u8)?;
     let mut sock = TcpSocket::new(stack, &mut rx, &mut tx);
     sock.set_timeout(Some(Duration::from_secs(8)));
     if embassy_time::with_timeout(Duration::from_secs(6), sock.connect((ip, 80)))
@@ -644,17 +683,13 @@ pub async fn fetch_qnh_hpa(stack: Stack<'static>, lat: f32, lon: f32) -> Option<
             Ok(Err(_)) => break,
         }
     }
-    let text = core::str::from_utf8(&body[..total]).ok()?;
-    let idx = text.find("\"current\":{")?;
-    let tail = &text[idx..];
-    let p_idx = tail.find("\"pressure_msl\"")?;
-    let after = tail[p_idx + 14..].trim_start_matches(|c: char| c == ':' || c.is_ascii_whitespace());
-    let end = after
-        .bytes()
-        .position(|b| !(b.is_ascii_digit() || b == b'.' || b == b'-'))
-        .unwrap_or(after.len());
-    let val = crate::parse_f64_ascii(&after[..end])? as f32;
-    (val.is_finite() && (850.0..=1100.0).contains(&val)).then_some(val)
+    let hdr_end = crate::find_http_header_end(&body[..total])?;
+    let status_line = core::str::from_utf8(&body[..hdr_end]).ok()?.lines().next()?;
+    if !(status_line.starts_with("HTTP/1.0 200") || status_line.starts_with("HTTP/1.1 200")) {
+        return None;
+    }
+    let text = core::str::from_utf8(&body[hdr_end..total]).ok()?;
+    parse_open_meteo_qnh(text)
 }
 
 /// Pulse 9 open-drain SCL clocks + STOP on `(sda, scl)` to release any I2C slave left holding
@@ -684,80 +719,141 @@ fn recover_i2c_bus(sda_pin: AnyPin<'static>, scl_pin: AnyPin<'static>) {
     d.delay_micros(10);
 }
 
+async fn detect_i2c_sensor(
+    cfg_i2c: I2cConfig,
+    attempts: u8,
+) -> Option<(I2c<'static, esp_hal::Async>, ActiveSensor, u8, u8)> {
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            Timer::after(Duration::from_millis(120)).await;
+        }
+        // Recover and probe primary pinout (SDA=22, SCL=27) first without rattling swapped pins beforehand.
+        recover_i2c_bus(
+            AnyPin::from(unsafe { esp_hal::peripherals::GPIO22::steal() }),
+            AnyPin::from(unsafe { esp_hal::peripherals::GPIO27::steal() }),
+        );
+        Timer::after(Duration::from_millis(5)).await;
+        {
+            let _busy = I2cBusyGuard::enter();
+            let mut bus = I2c::new(unsafe { I2C0::steal() }, cfg_i2c)
+                .expect("I2C0 init")
+                .with_sda(unsafe { esp_hal::peripherals::GPIO22::steal() })
+                .with_scl(unsafe { esp_hal::peripherals::GPIO27::steal() })
+                .into_async();
+            if let Some(s) = probe_bus(&mut bus).await {
+                return Some((bus, s, 22u8, 27u8));
+            }
+        }
+
+        // Only if primary pinout fails, recover and probe swapped pinout (SDA=27, SCL=22).
+        recover_i2c_bus(
+            AnyPin::from(unsafe { esp_hal::peripherals::GPIO27::steal() }),
+            AnyPin::from(unsafe { esp_hal::peripherals::GPIO22::steal() }),
+        );
+        Timer::after(Duration::from_millis(5)).await;
+        {
+            let _busy = I2cBusyGuard::enter();
+            let mut bus2 = I2c::new(unsafe { I2C0::steal() }, cfg_i2c)
+                .expect("I2C0 swap init")
+                .with_sda(unsafe { esp_hal::peripherals::GPIO27::steal() })
+                .with_scl(unsafe { esp_hal::peripherals::GPIO22::steal() })
+                .into_async();
+            if let Some(s) = probe_bus(&mut bus2).await {
+                return Some((bus2, s, 27u8, 22u8));
+            }
+        }
+    }
+    None
+}
+
+fn reset_snap_extremes(snap: &mut EnvSnapshot) {
+    snap.extremes_valid = false;
+    snap.min_temp_c = 999.0;
+    snap.max_temp_c = -999.0;
+    snap.min_temp_hhmm = NO_HHMM;
+    snap.max_temp_hhmm = NO_HHMM;
+    snap.min_press_hpa = 9999.0;
+    snap.max_press_hpa = 0.0;
+    snap.min_press_hhmm = NO_HHMM;
+    snap.max_press_hhmm = NO_HHMM;
+    snap.min_hum_pct = 100.0;
+    snap.max_hum_pct = 0.0;
+    snap.min_hum_hhmm = NO_HHMM;
+    snap.max_hum_hhmm = NO_HHMM;
+}
+
 /// Async environmental sensor task on `I2C0` (`GPIO22` / `GPIO27` with automatic SDA/SCL swap).
-/// Exits cleanly into deep idle if no BME688/BME680/BMP280 is attached (zero overhead on plain miners).
+/// Returns immediately if no BME688/BME680/BMP280 is attached (zero idle RAM/CPU on plain miners).
 #[allow(clippy::too_many_arguments)]
-pub async fn run_env_sensor_task<C, T, F, Q, R>(
+pub async fn run_env_sensor_task<C, T, P, F, Q, R>(
     i2c0: I2C0<'static>,
     pin_a: AnyPin<'static>,
     pin_b: AnyPin<'static>,
     stack: Stack<'static>,
     get_cfg: C,
     get_local_day_hhmm: T,
+    is_paused: P,
     take_qnh_req: Q,
     take_reset_ext: R,
-    mut on_update: F,
+    on_update: F,
 ) where
     C: Fn() -> (f32, f32, bool, f32, f32), // (env_temp_offset, qnh_hpa, auto_qnh, lat, lon)
     T: Fn() -> Option<(i32, u8, u8)>,      // (local_day_index, hh, mm)
+    P: Fn() -> bool,                       // pause I2C during OTA / reboot
     Q: Fn() -> bool,
     R: Fn() -> bool,
     F: FnMut(EnvSnapshot, EnvHistory),
 {
     let cfg_i2c = I2cConfig::default().with_frequency(Rate::from_khz(100));
+    let _ = (i2c0, pin_a, pin_b);
 
-    // Drop initial handles so each retry + bus recovery can cleanly own I2C0 / GPIO22 / GPIO27 exclusively.
-    drop(i2c0);
-    drop(pin_a);
-    drop(pin_b);
-
-    let mut detected = None;
-    for attempt in 0..3u8 {
-        if attempt > 0 {
-            Timer::after(Duration::from_millis(120)).await;
-        }
-        // Clear any stuck slave in either pin orientation before probing.
-        recover_i2c_bus(
-            AnyPin::from(unsafe { esp_hal::peripherals::GPIO22::steal() }),
-            AnyPin::from(unsafe { esp_hal::peripherals::GPIO27::steal() }),
-        );
-        recover_i2c_bus(
-            AnyPin::from(unsafe { esp_hal::peripherals::GPIO27::steal() }),
-            AnyPin::from(unsafe { esp_hal::peripherals::GPIO22::steal() }),
-        );
-        Timer::after(Duration::from_millis(5)).await;
-
-        let mut bus = I2c::new(unsafe { I2C0::steal() }, cfg_i2c)
-            .expect("I2C0 init")
-            .with_sda(unsafe { esp_hal::peripherals::GPIO22::steal() })
-            .with_scl(unsafe { esp_hal::peripherals::GPIO27::steal() })
-            .into_async();
-        if let Some(s) = probe_bus(&mut bus).await {
-            detected = Some((bus, s, 22u8, 27u8));
-            break;
-        }
-        drop(bus);
-
-        let mut bus2 = I2c::new(unsafe { I2C0::steal() }, cfg_i2c)
-            .expect("I2C0 swap init")
-            .with_sda(unsafe { esp_hal::peripherals::GPIO27::steal() })
-            .with_scl(unsafe { esp_hal::peripherals::GPIO22::steal() })
-            .into_async();
-        if let Some(s) = probe_bus(&mut bus2).await {
-            detected = Some((bus2, s, 27u8, 22u8));
-            break;
-        }
-        drop(bus2);
-    }
-
-    let Some((mut i2c, mut sensor, sda_pin, scl_pin)) = detected else {
+    let Some((i2c, sensor, sda_pin, scl_pin)) = detect_i2c_sensor(cfg_i2c, 3).await else {
         info!("Env sensor: none detected on GPIO22/27 (mining-only mode)");
-        loop {
-            Timer::after(Duration::from_secs(3600)).await;
-        }
+        return;
     };
 
-    let (kind, addr) = match &sensor {
+    // Heap-box active loop so sensor-less miners pay ~0 B static `.bss` for EnvSnapshot/EnvHistory/QNH.
+    alloc::boxed::Box::pin(run_env_active_loop(
+        cfg_i2c,
+        i2c,
+        sensor,
+        sda_pin,
+        scl_pin,
+        stack,
+        get_cfg,
+        get_local_day_hhmm,
+        is_paused,
+        take_qnh_req,
+        take_reset_ext,
+        on_update,
+    ))
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_env_active_loop<C, T, P, F, Q, R>(
+    cfg_i2c: I2cConfig,
+    i2c_init: I2c<'static, esp_hal::Async>,
+    sensor_init: ActiveSensor,
+    sda_pin: u8,
+    scl_pin: u8,
+    stack: Stack<'static>,
+    get_cfg: C,
+    get_local_day_hhmm: T,
+    is_paused: P,
+    take_qnh_req: Q,
+    take_reset_ext: R,
+    mut on_update: F,
+) where
+    C: Fn() -> (f32, f32, bool, f32, f32),
+    T: Fn() -> Option<(i32, u8, u8)>,
+    P: Fn() -> bool,
+    Q: Fn() -> bool,
+    R: Fn() -> bool,
+    F: FnMut(EnvSnapshot, EnvHistory),
+{
+    let mut active: Option<(I2c<'static, esp_hal::Async>, ActiveSensor)> = Some((i2c_init, sensor_init));
+    let (kind, addr) = match &active.as_ref().unwrap().1 {
         ActiveSensor::Bme68x { addr, kind, .. } => (*kind, *addr),
         ActiveSensor::Bmp280 { addr, .. } => (SensorKind::Bmp280, *addr),
     };
@@ -781,119 +877,193 @@ pub async fn run_env_sensor_task<C, T, F, Q, R>(
     let mut last_press_sample = Instant::now();
     let mut last_spark_sample = Instant::now();
     let mut last_qnh_attempt: Option<Instant> = None;
-    let mut qnh_retry_secs: u64 = 60;
+    let mut qnh_retry_secs: u64 = 30;
     let mut live_qnh: Option<f32> = None;
+    let mut manual_qnh_active = false;
+    let mut prev_auto_qnh = true;
+    let mut prev_cfg_qnh = 1013.25f32;
     let mut last_local_day: Option<i32> = None;
+    let mut last_heater_amb_c: f32 = 25.0;
+    let mut consec_err: u8 = 0;
 
     loop {
-        let (temp_off, cfg_qnh, auto_qnh, lat, lon) = get_cfg();
-        let qnh = if auto_qnh {
-            live_qnh.unwrap_or(if (850.0..=1100.0).contains(&cfg_qnh) {
-                cfg_qnh
-            } else {
-                1013.25
-            })
-        } else if (850.0..=1100.0).contains(&cfg_qnh) {
-            cfg_qnh
-        } else {
-            1013.25
-        };
+        if is_paused() {
+            Timer::after(Duration::from_millis(100)).await;
+            continue;
+        }
 
-        // Optional Open-Meteo QNH sync (after first sample so telemetry appears immediately, then every 30 min, 60s retry on failure, or manual trigger)
+        // Runtime disconnect / re-probe path (if sensor was lost mid-run)
+        if active.is_none() {
+            if let Some((new_i2c, new_sensor, new_sda, new_scl)) = detect_i2c_sensor(cfg_i2c, 1).await {
+                let (nk, na) = match &new_sensor {
+                    ActiveSensor::Bme68x { addr, kind, .. } => (*kind, *addr),
+                    ActiveSensor::Bmp280 { addr, .. } => (SensorKind::Bmp280, *addr),
+                };
+                info!(
+                    "Env sensor reconnected: {} at 0x{:02X} (SDA=GPIO{}, SCL=GPIO{})",
+                    nk.as_str(),
+                    na,
+                    new_sda,
+                    new_scl
+                );
+                snap.connected = true;
+                snap.sensor = nk;
+                snap.i2c_addr = na;
+                snap.sda_pin = new_sda;
+                snap.scl_pin = new_scl;
+                last_heater_amb_c = 25.0;
+                consec_err = 0;
+                active = Some((new_i2c, new_sensor));
+            } else {
+                Timer::after(Duration::from_secs(15)).await;
+                continue;
+            }
+        }
+
+        let (temp_off, cfg_qnh, auto_qnh, lat, lon) = get_cfg();
+        if (!auto_qnh && prev_auto_qnh) || (cfg_qnh - prev_cfg_qnh).abs() > 0.01 {
+            manual_qnh_active = false;
+        }
+        prev_auto_qnh = auto_qnh;
+        prev_cfg_qnh = cfg_qnh;
+
+        // Optional Open-Meteo QNH sync (after first sample so telemetry appears immediately)
         let manual_qnh = take_qnh_req();
+        let net_ready = stack.is_link_up() && stack.config_v4().is_some();
         let qnh_due = manual_qnh
             || (snap.sample_count > 0
                 && auto_qnh
-                && stack.is_link_up()
+                && net_ready
                 && last_qnh_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(qnh_retry_secs)));
-        if qnh_due && stack.is_link_up() {
+        if qnh_due && net_ready && !is_paused() {
             last_qnh_attempt = Some(Instant::now());
-            if let Some(p_msl) = fetch_qnh_hpa(stack, lat, lon).await {
+            if let Some(p_msl) = alloc::boxed::Box::pin(fetch_qnh_hpa(stack, lat, lon)).await {
                 live_qnh = Some(p_msl);
-                snap.qnh_hpa = p_msl;
-                snap.qnh_synced = true;
+                if manual_qnh {
+                    manual_qnh_active = true;
+                }
                 qnh_retry_secs = 1800;
                 info!("Env QNH synced (Open-Meteo): {:.2} hPa", p_msl);
             } else {
-                qnh_retry_secs = 60;
+                qnh_retry_secs = 30;
                 if manual_qnh {
                     warn!("Env QNH sync failed");
                 }
             }
         }
 
+        // Compute effective QNH *after* any fresh sync so manual & auto syncs take effect immediately.
+        let use_live = (auto_qnh || manual_qnh_active) && live_qnh.is_some();
+        let qnh = if use_live {
+            live_qnh.unwrap()
+        } else if (850.0..=1100.0).contains(&cfg_qnh) {
+            cfg_qnh
+        } else {
+            1013.25
+        };
+
         if take_reset_ext() {
-            snap.extremes_valid = false;
-            snap.extremes_has_time = false;
-            snap.min_temp_c = 999.0;
-            snap.max_temp_c = -999.0;
-            snap.min_temp_hhmm = (0, 0);
-            snap.max_temp_hhmm = (0, 0);
-            snap.min_press_hpa = 9999.0;
-            snap.max_press_hpa = 0.0;
-            snap.min_press_hhmm = (0, 0);
-            snap.max_press_hhmm = (0, 0);
-            snap.min_hum_pct = 100.0;
-            snap.max_hum_pct = 0.0;
-            snap.min_hum_hhmm = (0, 0);
-            snap.max_hum_hhmm = (0, 0);
+            reset_snap_extremes(&mut snap);
+        }
+
+        if is_paused() {
+            continue;
         }
 
         // Non-blocking sensor sample (2 s cadence)
-        let reading: Option<(f32, f32, f32, f32)> = match &mut sensor {
-            ActiveSensor::Bme68x { addr, kind, calib } => {
-                // Trigger forced measurement: osrs_t=8x (4<<5), osrs_p=4x (3<<2), mode=forced (1)
-                let ctrl_meas = (4u8 << 5) | (3u8 << 2) | 0x01;
-                if i2c.write_async(*addr, &[0x74, ctrl_meas]).await.is_ok() {
-                    // Wait asynchronously while Core 0 keeps SW mining & serving HTTP!
-                    Timer::after(Duration::from_millis(200)).await;
-                    let mut buf = [0u8; 17];
-                    if i2c.write_read_async(*addr, &[0x1D], &mut buf).await.is_ok()
-                        && (buf[0] & 0x80) != 0
-                    {
-                        let adc_p = ((buf[2] as u32) << 12) | ((buf[3] as u32) << 4) | ((buf[4] as u32) >> 4);
-                        let adc_t = ((buf[5] as u32) << 12) | ((buf[6] as u32) << 4) | ((buf[7] as u32) >> 4);
-                        let adc_h = ((buf[8] as u16) << 8) | (buf[9] as u16);
-                        let raw_t = calib.calc_temp(adc_t);
-                        let pres = calib.calc_pressure_hpa(adc_p);
-                        let hum = calib.calc_humidity(adc_h);
-                        let gas_kohm = if *kind == SensorKind::Bme688 {
-                            let valid = (buf[16] & 0x30) == 0x30;
-                            if valid {
-                                let g_adc = ((buf[15] as u16) << 2) | ((buf[16] as u16) >> 6);
-                                Bme68xCalib::calc_gas_high_kohm(g_adc, buf[16] & 0x0F)
-                            } else {
-                                snap.gas_kohm
+        let reading: Option<(f32, f32, f32, f32)> = if let Some((i2c, sensor)) = active.as_mut() {
+            match sensor {
+                ActiveSensor::Bme68x { addr, kind, calib } => {
+                    // Trigger forced measurement: osrs_t=8x (4<<5), osrs_p=4x (3<<2), mode=forced (1)
+                    let ctrl_meas = (4u8 << 5) | (3u8 << 2) | 0x01;
+                    let trig_ok = {
+                        let _busy = I2cBusyGuard::enter();
+                        i2c.write_async(*addr, &[0x74, ctrl_meas]).await.is_ok()
+                    };
+                    if trig_ok {
+                        // Wait 190ms then poll 0x1D up to 5×15ms to cover ±15% internal RC clock tolerance.
+                        Timer::after(Duration::from_millis(190)).await;
+                        let mut buf = [0u8; 17];
+                        let mut ready = false;
+                        for poll in 0..5u8 {
+                            if is_paused() {
+                                break;
                             }
+                            if poll > 0 {
+                                Timer::after(Duration::from_millis(15)).await;
+                            }
+                            let ok = {
+                                let _busy = I2cBusyGuard::enter();
+                                i2c.write_read_async(*addr, &[0x1D], &mut buf).await.is_ok()
+                            };
+                            if ok && (buf[0] & 0x80) != 0 {
+                                ready = true;
+                                break;
+                            }
+                        }
+                        if ready {
+                            let adc_p = ((buf[2] as u32) << 12) | ((buf[3] as u32) << 4) | ((buf[4] as u32) >> 4);
+                            let adc_t = ((buf[5] as u32) << 12) | ((buf[6] as u32) << 4) | ((buf[7] as u32) >> 4);
+                            let adc_h = ((buf[8] as u16) << 8) | (buf[9] as u16);
+                            let raw_t = calib.calc_temp(adc_t);
+                            let pres = calib.calc_pressure_hpa(adc_p);
+                            let hum = calib.calc_humidity(adc_h);
+                            // Keep MOX 320C heater accurate as ambient/chassis temperature shifts.
+                            if raw_t.is_finite()
+                                && (-40.0..=85.0).contains(&raw_t)
+                                && (raw_t - last_heater_amb_c).abs() >= 2.0
+                                && !is_paused()
+                            {
+                                let rh = calib.calc_res_heat(320, raw_t);
+                                let _busy = I2cBusyGuard::enter();
+                                if i2c.write_async(*addr, &[0x5A, rh]).await.is_ok() {
+                                    last_heater_amb_c = raw_t;
+                                }
+                            }
+                            let gas_kohm = if *kind == SensorKind::Bme688 {
+                                let valid = (buf[16] & 0x30) == 0x30;
+                                if valid {
+                                    let g_adc = ((buf[15] as u16) << 2) | ((buf[16] as u16) >> 6);
+                                    Bme68xCalib::calc_gas_high_kohm(g_adc, buf[16] & 0x0F)
+                                } else {
+                                    snap.gas_kohm
+                                }
+                            } else {
+                                let valid = (buf[14] & 0x30) == 0x30;
+                                if valid {
+                                    let g_adc = ((buf[13] as u16) << 2) | ((buf[14] as u16) >> 6);
+                                    calib.calc_gas_low_kohm(g_adc, buf[14] & 0x0F)
+                                } else {
+                                    snap.gas_kohm
+                                }
+                            };
+                            Some((raw_t, pres, hum, gas_kohm))
                         } else {
-                            let valid = (buf[14] & 0x30) == 0x30;
-                            if valid {
-                                let g_adc = ((buf[13] as u16) << 2) | ((buf[14] as u16) >> 6);
-                                calib.calc_gas_low_kohm(g_adc, buf[14] & 0x0F)
-                            } else {
-                                snap.gas_kohm
-                            }
-                        };
-                        Some((raw_t, pres, hum, gas_kohm))
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
+                }
+                ActiveSensor::Bmp280 { addr, calib } => {
+                    let mut buf = [0u8; 6];
+                    let ok = {
+                        let _busy = I2cBusyGuard::enter();
+                        i2c.write_read_async(*addr, &[0xF7], &mut buf).await.is_ok()
+                    };
+                    if ok {
+                        let adc_p = (((buf[0] as u32) << 12) | ((buf[1] as u32) << 4) | ((buf[2] as u32) >> 4)) as i32;
+                        let adc_t = (((buf[3] as u32) << 12) | ((buf[4] as u32) << 4) | ((buf[5] as u32) >> 4)) as i32;
+                        let raw_t = calib.calc_temp(adc_t);
+                        let pres = calib.calc_pressure_hpa(adc_p);
+                        Some((raw_t, pres, 0.0, 0.0))
+                    } else {
+                        None
+                    }
                 }
             }
-            ActiveSensor::Bmp280 { addr, calib } => {
-                let mut buf = [0u8; 6];
-                if i2c.write_read_async(*addr, &[0xF7], &mut buf).await.is_ok() {
-                    let adc_p = (((buf[0] as u32) << 12) | ((buf[1] as u32) << 4) | ((buf[2] as u32) >> 4)) as i32;
-                    let adc_t = (((buf[3] as u32) << 12) | ((buf[4] as u32) << 4) | ((buf[5] as u32) >> 4)) as i32;
-                    let raw_t = calib.calc_temp(adc_t);
-                    let pres = calib.calc_pressure_hpa(adc_p);
-                    Some((raw_t, pres, 0.0, 0.0))
-                } else {
-                    None
-                }
-            }
+        } else {
+            None
         };
 
         if let Some((raw_t, pres, hum, gas_kohm)) = reading
@@ -903,22 +1073,16 @@ pub async fn run_env_sensor_task<C, T, F, Q, R>(
             && (-45.0..=105.0).contains(&raw_t)
             && (300.0..=1200.0).contains(&pres)
         {
+            consec_err = 0;
             let tc = raw_t + temp_off;
-            let (has_time, hhmm) = if let Some((day, hh, mm)) = get_local_day_hhmm() {
+            let hhmm = if let Some((day, hh, mm)) = get_local_day_hhmm() {
                 if last_local_day.is_some_and(|prev| prev != day) {
-                    snap.extremes_valid = false;
-                    snap.extremes_has_time = false;
-                    snap.min_temp_c = 999.0;
-                    snap.max_temp_c = -999.0;
-                    snap.min_press_hpa = 9999.0;
-                    snap.max_press_hpa = 0.0;
-                    snap.min_hum_pct = 100.0;
-                    snap.max_hum_pct = 0.0;
+                    reset_snap_extremes(&mut snap);
                 }
                 last_local_day = Some(day);
-                (true, (hh, mm))
+                (hh, mm)
             } else {
-                (false, (0, 0))
+                NO_HHMM
             };
 
             snap.connected = true;
@@ -926,6 +1090,7 @@ pub async fn run_env_sensor_task<C, T, F, Q, R>(
             snap.temp_c = tc;
             snap.pressure_hpa = pres;
             snap.qnh_hpa = qnh;
+            snap.qnh_synced = use_live;
             snap.altitude_m = calculate_altitude_m(pres, qnh);
             snap.humidity_pct = hum;
             snap.gas_kohm = gas_kohm;
@@ -966,9 +1131,6 @@ pub async fn run_env_sensor_task<C, T, F, Q, R>(
                     snap.max_hum_pct = hum;
                     snap.max_hum_hhmm = hhmm;
                 }
-            }
-            if has_time {
-                snap.extremes_has_time = true;
             }
             snap.extremes_valid = true;
 
@@ -1014,6 +1176,17 @@ pub async fn run_env_sensor_task<C, T, F, Q, R>(
             snap.pressure_delta_3h = pres - oldest_p;
 
             on_update(snap, hist);
+        } else if !is_paused() {
+            consec_err = consec_err.saturating_add(1);
+            if consec_err >= 5 {
+                warn!("Env sensor read failed 5x; recovering I2C bus...");
+                active = None; // drops I2c so detect_i2c_sensor can run bus recovery next iteration
+                if snap.connected {
+                    snap.connected = false;
+                    on_update(snap, hist);
+                }
+                continue;
+            }
         }
 
         Timer::after(Duration::from_millis(1800)).await;

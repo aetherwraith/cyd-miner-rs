@@ -583,6 +583,7 @@ pub async fn https_get_many(
         };
 
         let mut bs = BufferedStream::new(&mut tls, Duration::from_secs(4));
+        let mut reused = false;
         while idx < paths.len() {
             req.clear();
             let keep_alive = idx + 1 < paths.len();
@@ -590,9 +591,15 @@ pub async fn https_get_many(
                 return;
             }
             if send_all(bs.inner, req.as_bytes()).await.is_err() {
+                if reused {
+                    break; // Peer closed keep-alive socket; retry once on fresh connection
+                }
                 return;
             }
             let Ok(head) = read_http_head(&mut bs, None).await else {
+                if reused {
+                    break;
+                }
                 return;
             };
             if head.status != 200 {
@@ -605,6 +612,7 @@ pub async fn https_get_many(
                 on_resp(idx, body);
             }
             idx += 1;
+            reused = true;
             let closed = head.close_conn || (!head.chunked && head.content_length.is_none());
             if closed {
                 break;

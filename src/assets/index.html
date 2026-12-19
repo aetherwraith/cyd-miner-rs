@@ -219,13 +219,13 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_nbr">Night Brightness (%, 0=off)</label><input id="f_nbr" type="number" min="0" max="100" value="8"></div>
     <div><label for="f_nf">Night Fade (mins)</label><input id="f_nf" type="number" min="0" max="120" value="30"></div>
     <div><label for="f_city">Location Preset (sets coords &amp; TZ)</label><select id="f_city" onchange="pickCity()"><option value="">Custom coordinates...</option></select></div>
-    <div><label for="f_lat">Latitude</label><input id="f_lat" type="number" step="0.0001" onchange="syncCitySelect()"></div>
-    <div><label for="f_lon">Longitude</label><input id="f_lon" type="number" step="0.0001" onchange="syncCitySelect()"></div>
+    <div><label for="f_lat">Latitude</label><input id="f_lat" type="number" step="any" onchange="syncCitySelect()"></div>
+    <div><label for="f_lon">Longitude</label><input id="f_lon" type="number" step="any" onchange="syncCitySelect()"></div>
 
     <div class="sec-h"><span>Environmental Sensor &amp; Mining Control</span></div>
     <div class="chk"><input id="f_min" type="checkbox" checked><label for="f_min" style="margin:0">Mining Enabled (disable for sensor-only / thermal test)</label></div>
-    <div><label for="f_eto">Env Temp Offset (&deg;C)</label><input id="f_eto" type="number" step="0.1" min="-20" max="20" value="0"></div>
-    <div><label for="f_qnh">Manual QNH Sea-Level (hPa)</label><input id="f_qnh" type="number" step="0.1" min="850" max="1100" value="1013.25"></div>
+    <div><label for="f_eto">Env Temp Offset (&deg;C)</label><input id="f_eto" type="number" step="any" min="-20" max="20" value="0"></div>
+    <div><label for="f_qnh">Manual QNH Sea-Level (hPa)</label><input id="f_qnh" type="number" step="any" min="850" max="1100" value="1013.25"></div>
     <div class="chk"><input id="f_aqn" type="checkbox" checked><label for="f_aqn" style="margin:0">Auto-Sync QNH (Open-Meteo)</label></div>
     <div class="chk"><input id="f_fah" type="checkbox"><label for="f_fah" style="margin:0">Display Env Temp in &deg;F</label></div>
     <div class="chk"><input id="f_cyc" type="checkbox"><label for="f_cyc" style="margin:0">Auto-Cycle Views (Dash + Env Pages)</label></div>
@@ -303,8 +303,8 @@ function applyTel(d){
     $('btc').textContent=cn+' '+sym+d.btc_price.toLocaleString()+(d.block_height?' \u2022 #'+d.block_height:'')+fee;
   }else{$('btc').textContent=cn+' --'+(d.block_height?' \u2022 #'+d.block_height:'')+fee;}
   $('wk').textContent=d.hostname;
-  const pill=$('st');pill.className='pill'+(d.safe_mode?' bk':d.pool_connected?(d.using_backup?' bk':''):' off');
-  $('st_t').textContent=d.safe_mode?'SAFE-MODE':d.pool_connected?(d.using_backup?'BACKUP'+(d.failover_retry_s?' '+d.failover_retry_s+'s':''):'POOL'):'OFFLINE';
+  const pill=$('st');pill.className='pill'+(d.safe_mode?' bk':d.mining_enabled===false?' bk':d.pool_connected?(d.using_backup?' bk':''):' off');
+  $('st_t').textContent=d.safe_mode?'SAFE-MODE':d.mining_enabled===false?(d.env&&d.env.connected?'ENV ONLY':'PAUSED'):d.pool_connected?(d.using_backup?'BACKUP'+(d.failover_retry_s?' '+d.failover_retry_s+'s':''):'POOL'):'OFFLINE';
   $('safe_ban').style.display=d.safe_mode?'':'none';
   if($('rr'))$('rr').textContent=d.reset_reason||'unknown';
   $('tokBtn').style.display=d.auth_enabled?'':'none';
@@ -331,11 +331,11 @@ function applyTel(d){
     eb.style.display='';
     $('env_mod').textContent=e.sensor+' (0x'+Number(e.addr||0).toString(16)+' GPIO'+e.sda+'/'+e.scl+')';
     $('e_tmp').textContent=ft(e.temp_c);
-    $('e_ext').textContent=(e.extremes?'L:'+ft(e.min_temp_c)+' H:'+ft(e.max_temp_c)+' \u2022 ':'')+'Dew '+ft(e.dew_point_c);
+    $('e_ext').textContent=(e.extremes?'L:'+ft(e.min_temp_c)+' H:'+ft(e.max_temp_c):'')+(e.sensor==='BMP280'?'':(e.extremes?' \u2022 ':'')+'Dew '+ft(e.dew_point_c));
     $('e_hum').textContent=e.sensor==='BMP280'?'--':e.humidity.toFixed(1)+'%';
     $('e_iaq').textContent=e.sensor==='BMP280'?'Temp/Baro only':'IAQ '+e.iaq+' ('+e.iaq_desc+') \u2022 '+e.gas_kohm.toFixed(1)+'k\u03a9';
     $('e_prs').textContent=e.pressure_hpa.toFixed(1)+' hPa';
-    $('e_trd').textContent=(e.trend_3h>=0?'+':'')+e.trend_3h.toFixed(1)+' 3h \u2022 '+e.forecast;
+    $('e_trd').textContent=(e.trend_3h>=0?'+':'')+e.trend_3h.toFixed(1)+' hPa/3h \u2022 '+e.forecast;
     $('e_alt').textContent=e.altitude_m.toFixed(0)+' m';
     $('e_qnh').textContent='QNH '+e.qnh_hpa.toFixed(1)+' hPa'+(e.qnh_synced?' (Open-Meteo)':' (manual)')+' \u2022 '+e.tendency;
   }else{eb.style.display='none';}
@@ -460,7 +460,7 @@ function fillForm(c,imported=false){
   ['f_wpw','f_pw','f_bpw','f_mqpw','f_apw'].forEach(id=>$(id).value='');
   $('f_wpw_clr').checked=false;$('f_mqpw_clr').checked=false;
   $('f_ph').value=c.pool_host||c.stratumURL||'';$('f_pp').value=c.pool_port||c.stratumPort||21496;
-  if(c.stratumUser&&!c.wallet){const sp=c.stratumUser.split('.');$('f_wl').value=sp[0]||'';$('f_wk').value=sp.slice(1).join('.')||'';}else{$('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';}
+  if(c.stratumUser&&!c.wallet){const i=c.stratumUser.lastIndexOf('.');$('f_wl').value=i>=0?c.stratumUser.slice(0,i):c.stratumUser;$('f_wk').value=i>=0?c.stratumUser.slice(i+1):'';}else{$('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';}
   $('f_bh').value=c.backup_pool_host||c.fallbackStratumURL||'';$('f_bp').value=c.backup_pool_port||c.fallbackStratumPort||3333;
   $('f_tzs').value=c.timezone||'UTC0';$('f_mqp').value=c.mqtt_port||1883;
   if(c.pool_extranonce_sub==null&&c.stratumExtranonceSubscribe!=null)$('f_es').checked=!!c.stratumExtranonceSubscribe;
@@ -529,6 +529,7 @@ function useLoc(){
 }
 $('cfg').onsubmit=async e=>{
   e.preventDefault();
+  if(!lastBody&&!isImported){$('msg').textContent='Config not loaded \u2014 reload page first';return;}
   const authOn=$('f_auth').checked,newPw=$('f_apw').value.trim();
   if(authOn&&!newPw&&!hasAuth){$('msg').textContent='Enter Admin Password to enable Auth';return;}
   const full=buildBody(),body={};

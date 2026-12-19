@@ -124,7 +124,6 @@ where
         flash,
         initial_body,
         Some(content_length),
-        false,
         boundary,
         expected_sha256,
         &mut enter_flash,
@@ -299,7 +298,7 @@ async fn read_hdrs_and_stream<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
     }
     let content_len_opt = if head.chunked { None } else { head.content_length };
     if head.chunked {
-        bs.io_timeout = Duration::from_secs(6);
+        bs.io_timeout = Duration::from_secs(12);
         let written = stream_ota_chunked(
             &mut bs,
             flash,
@@ -316,7 +315,6 @@ async fn read_hdrs_and_stream<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
             flash,
             &bs.rx[bs.pos..bs.len],
             content_len_opt,
-            false,
             None,
             expected_sha256,
             enter_flash,
@@ -591,7 +589,6 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
     flash: &mut Flash<'_, Blocking>,
     initial_body: &[u8],
     content_length: Option<usize>,
-    _chunked: bool,
     boundary: Option<&str>,
     expected_sha256: Option<[u8; 32]>,
     enter_flash: &mut E,
@@ -647,7 +644,7 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
             let read_res = {
                 let sbytes = sector_bytes_mut(&mut w.sector_words);
                 embassy_time::with_timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(12),
                     sock.read(&mut sbytes[w.sector_fill..w.sector_fill + want]),
                 )
                 .await
@@ -800,12 +797,21 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
 }
 
 fn validate_esp32_image_header(first_sector: &[u8]) -> Result<(), &'static str> {
-    if first_sector.len() < 24 || first_sector[0] != 0xE9 {
+    if first_sector.len() < 36 || first_sector[0] != 0xE9 {
         return Err("invalid ESP32 firmware magic (expected 0xE9)");
     }
     let chip_id = u16::from_le_bytes([first_sector[12], first_sector[13]]);
     if chip_id != 0x0000 {
         return Err("firmware is not built for ESP32");
+    }
+    let app_desc_magic = u32::from_le_bytes([
+        first_sector[32],
+        first_sector[33],
+        first_sector[34],
+        first_sector[35],
+    ]);
+    if app_desc_magic != 0xABCD_5432 {
+        return Err("missing ESP-IDF esp_app_desc header");
     }
     Ok(())
 }

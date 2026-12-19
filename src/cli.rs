@@ -21,6 +21,8 @@ pub struct CliEffects {
     pub clear_price: bool,
     pub brightness_pct: Option<u8>,
     pub touch_cal: bool,
+    pub qnh_sync: bool,
+    pub env_reset: bool,
     pub reboot: bool,
 }
 
@@ -36,9 +38,9 @@ fn say_fmt(args: core::fmt::Arguments<'_>) {
 
 const HELP_TEXT: &str = concat!(
     "Commands (quote args containing spaces):\n",
-    "  status | env | save | calibrate | reboot\n",
+    "  status | env [qnh|reset] | save | calibrate | reboot\n",
     "  set wifi <ssid> <password>\n",
-    "  set mining <on|off> | set qnh <hpa|auto> | set envoffset <-20..20> | set cycle <on|off> [secs]\n",
+    "  set mining <on|off> | set qnh <hpa|auto> | set envoffset <-20..20> | set unit <c|f> | set cycle <on|off> [secs]\n",
     "  set pool <host> <port> <wallet> [worker]\n",
     "  set backup <host> <port> [user] [pw] [sdiff]\n",
     "  set hostname <name> | set currency <gbp|usd|eur> | set coin <auto|btc|bch>\n",
@@ -64,29 +66,56 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
         "help" | "?" => say(HELP_TEXT),
         "env" => {
             let e = &st.env;
-            if e.connected {
-                say_fmt(format_args!(
-                    "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) Gas={:.1}kOhm IAQ={}({}) Dew={:.1}C 3h={:+.2}hPa Mining={}",
-                    e.sensor.as_str(),
-                    e.i2c_addr,
-                    e.sda_pin,
-                    e.scl_pin,
-                    e.temp_c,
-                    e.raw_temp_c,
-                    e.humidity_pct,
-                    e.pressure_hpa,
-                    e.altitude_m,
-                    e.qnh_hpa,
-                    e.qnh_synced,
-                    e.gas_kohm,
-                    e.iaq_score,
-                    crate::env::air_quality_desc(e.gas_kohm),
-                    e.dew_point_c,
-                    e.pressure_delta_3h,
-                    cfg.mining_enabled
-                ));
-            } else {
-                say("Env sensor: not detected");
+            match next_arg() {
+                Some("qnh") => {
+                    fx.qnh_sync = true;
+                    say("OK: QNH sync requested");
+                }
+                Some("reset") => {
+                    fx.env_reset = true;
+                    say("OK: daily extremes reset requested");
+                }
+                _ if e.connected => {
+                    if e.sensor.has_humidity_gas() {
+                        say_fmt(format_args!(
+                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) Gas={:.1}kOhm IAQ={}({}) Dew={:.1}C 3h={:+.2}hPa Mining={}",
+                            e.sensor.as_str(),
+                            e.i2c_addr,
+                            e.sda_pin,
+                            e.scl_pin,
+                            e.temp_c,
+                            e.raw_temp_c,
+                            e.humidity_pct,
+                            e.pressure_hpa,
+                            e.altitude_m,
+                            e.qnh_hpa,
+                            e.qnh_synced,
+                            e.gas_kohm,
+                            e.iaq_score,
+                            crate::env::air_quality_desc(e.gas_kohm),
+                            e.dew_point_c,
+                            e.pressure_delta_3h,
+                            cfg.mining_enabled
+                        ));
+                    } else {
+                        say_fmt(format_args!(
+                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) 3h={:+.2}hPa Mining={}",
+                            e.sensor.as_str(),
+                            e.i2c_addr,
+                            e.sda_pin,
+                            e.scl_pin,
+                            e.temp_c,
+                            e.raw_temp_c,
+                            e.pressure_hpa,
+                            e.altitude_m,
+                            e.qnh_hpa,
+                            e.qnh_synced,
+                            e.pressure_delta_3h,
+                            cfg.mining_enabled
+                        ));
+                    }
+                }
+                _ => say("Env sensor: not detected"),
             }
         }
         "status" => {
@@ -122,10 +151,11 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 Some(v) if v.eq_ignore_ascii_case("auto") => {
                     cfg.auto_qnh = true;
                     fx.config_dirty = true;
-                    say("OK: auto_qnh=true");
+                    fx.qnh_sync = true;
+                    say("OK: auto_qnh=true (syncing)");
                 }
-                Some(v) => match v.parse::<f32>() {
-                    Ok(hpa) if (850.0..=1100.0).contains(&hpa) => {
+                Some(v) => match crate::parse_f64_ascii(v).map(|x| x as f32) {
+                    Some(hpa) if hpa.is_finite() && (850.0..=1100.0).contains(&hpa) => {
                         cfg.qnh_hpa = hpa;
                         cfg.auto_qnh = false;
                         fx.config_dirty = true;
@@ -135,20 +165,39 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 },
                 None => say("ERR: usage: set qnh <hpa|auto>"),
             },
-            Some("envoffset") => match next_arg().and_then(|v| v.parse::<f32>().ok()) {
-                Some(off) if (-20.0..=20.0).contains(&off) => {
+            Some("envoffset") => match next_arg().and_then(crate::parse_f64_ascii).map(|x| x as f32) {
+                Some(off) if off.is_finite() && (-20.0..=20.0).contains(&off) => {
                     cfg.env_temp_offset = off;
                     fx.config_dirty = true;
                     say_fmt(format_args!("OK: env_temp_offset={:.2}C", off));
                 }
                 _ => say("ERR: usage: set envoffset <-20..20>"),
             },
+            Some("unit") => match next_arg() {
+                Some(u) if u.eq_ignore_ascii_case("f") || u.eq_ignore_ascii_case("fahrenheit") => {
+                    cfg.use_fahrenheit = true;
+                    fx.config_dirty = true;
+                    say("OK: unit=F");
+                }
+                Some(u) if u.eq_ignore_ascii_case("c") || u.eq_ignore_ascii_case("celsius") => {
+                    cfg.use_fahrenheit = false;
+                    fx.config_dirty = true;
+                    say("OK: unit=C");
+                }
+                _ => say("ERR: usage: set unit <c|f>"),
+            },
             Some("cycle") => match next_arg().and_then(parse_bool_flag) {
                 Some(en) => {
-                    cfg.env_auto_cycle = en;
-                    if let Some(s) = next_arg().and_then(|v| v.parse::<u16>().ok()) {
-                        cfg.env_cycle_secs = s.clamp(3, 300);
+                    if let Some(arg) = next_arg() {
+                        match arg.parse::<u16>() {
+                            Ok(s) if (3..=300).contains(&s) => cfg.env_cycle_secs = s,
+                            _ => {
+                                say("ERR: cycle interval must be 3..300 secs");
+                                return fx;
+                            }
+                        }
                     }
+                    cfg.env_auto_cycle = en;
                     fx.config_dirty = true;
                     say_fmt(format_args!(
                         "OK: env_auto_cycle={} interval={}s",
