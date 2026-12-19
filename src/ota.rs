@@ -372,6 +372,40 @@ async fn activate_ota_target<E: AsyncFnMut(), X: AsyncFnMut()>(
     act.map_err(|_| "failed to activate OTA partition")
 }
 
+/// Validate the alternate OTA partition contains a valid ESP32 app image and flip boot selection to it.
+pub async fn rollback_ota_slot<E, X>(
+    flash: &mut Flash<'_, Blocking>,
+    mut enter_flash: E,
+    mut exit_flash: X,
+) -> Result<&'static str, &'static str>
+where
+    E: AsyncFnMut(),
+    X: AsyncFnMut(),
+{
+    let (part_off, _part_cap, next_slot) =
+        resolve_ota_target(flash, &mut enter_flash, &mut exit_flash).await?;
+    let mut hdr_words = [0u32; 9];
+    enter_flash().await;
+    let rd_ok = flash.read(part_off, &mut hdr_words).is_ok();
+    exit_flash().await;
+    if !rd_ok {
+        return Err("failed to read alternate OTA slot");
+    }
+    let mut hdr_bytes = [0u8; 36];
+    for (dst, &w) in hdr_bytes.as_chunks_mut::<4>().0.iter_mut().zip(hdr_words.iter()) {
+        *dst = w.to_le_bytes();
+    }
+    validate_esp32_image_header(&hdr_bytes)?;
+    activate_ota_target(flash, &mut enter_flash, &mut exit_flash).await?;
+    let slot_name = match next_slot {
+        AppPartitionSubType::Ota0 => "ota_0",
+        AppPartitionSubType::Ota1 => "ota_1",
+        _ => "ota",
+    };
+    info!("OTA rollback activated -> {}", slot_name);
+    Ok(slot_name)
+}
+
 fn sector_bytes_mut(words: &mut [u32]) -> &mut [u8] {
     assert!(words.len() >= SECTOR_WORDS);
     unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, SECTOR_SIZE) }
@@ -380,6 +414,34 @@ fn sector_bytes_mut(words: &mut [u32]) -> &mut [u8] {
 fn sector_bytes(words: &[u32]) -> &[u8] {
     assert!(words.len() >= SECTOR_WORDS);
     unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, SECTOR_SIZE) }
+}
+
+/// Feed streaming image bytes through a 32-byte delay tail so `sha` hashes `0..len-32`
+/// and `tail` holds the final 32 bytes (ESP-IDF appended SHA-256 digest).
+fn feed_appended_sha(sha: &mut Sha256State, tail: &mut [u8; 32], tail_len: &mut usize, data: &[u8]) {
+    let total = *tail_len + data.len();
+    if total <= 32 {
+        tail[*tail_len..total].copy_from_slice(data);
+        *tail_len = total;
+        return;
+    }
+    let flush = total - 32;
+    if flush >= *tail_len {
+        if *tail_len > 0 {
+            sha.update(&tail[..*tail_len]);
+        }
+        let from_data = flush - *tail_len;
+        if from_data > 0 {
+            sha.update(&data[..from_data]);
+        }
+        tail.copy_from_slice(&data[from_data..]);
+    } else {
+        sha.update(&tail[..flush]);
+        let keep = *tail_len - flush;
+        tail.copy_within(flush..*tail_len, 0);
+        tail[keep..keep + data.len()].copy_from_slice(data);
+    }
+    *tail_len = 32;
 }
 
 struct OtaWriter {
@@ -391,6 +453,10 @@ struct OtaWriter {
     flash_off: u32,
     last_pct: u8,
     sha: Option<Sha256State>,
+    appended_sha: Sha256State,
+    tail32: [u8; 32],
+    tail_len: usize,
+    hash_appended: bool,
     first_byte: bool,
 }
 
@@ -412,6 +478,10 @@ impl OtaWriter {
             flash_off: 0,
             last_pct: 0,
             sha: expected_sha256.map(|_| Sha256State::new()),
+            appended_sha: Sha256State::new(),
+            tail32: [0u8; 32],
+            tail_len: 0,
+            hash_appended: false,
             first_byte: true,
         })
     }
@@ -435,7 +505,11 @@ impl OtaWriter {
         if let Some(ref mut s) = self.sha {
             s.update(slice);
         }
+        feed_appended_sha(&mut self.appended_sha, &mut self.tail32, &mut self.tail_len, slice);
         self.sector_fill += n;
+        if self.flash_off == 0 && self.sector_fill >= 24 {
+            self.hash_appended = sbytes[23] == 1;
+        }
         if (self.flash_off as usize) + self.sector_fill > self.part_cap {
             return Err("image overflowed partition");
         }
@@ -538,11 +612,18 @@ impl OtaWriter {
 
         let total_written = self.flash_off as usize;
         let sha = self.sha.take();
+        let appended_sha = self.appended_sha;
+        let hash_appended = self.hash_appended;
+        let tail32 = self.tail32;
+        let tail_len = self.tail_len;
         drop(self.sector_words);
         if let (Some(exp), Some(s)) = (expected_sha256, sha)
             && s.finalize() != exp
         {
             return Err("firmware sha256 mismatch");
+        }
+        if hash_appended && tail_len == 32 && appended_sha.finalize() != tail32 {
+            return Err("esp32 appended sha256 mismatch");
         }
         activate_ota_target(flash, enter_flash, exit_flash).await?;
         on_progress(100);

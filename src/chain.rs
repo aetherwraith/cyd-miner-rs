@@ -55,6 +55,7 @@ async fn gated_https_get_many<P: Fn() -> bool>(
     if is_paused() {
         return;
     }
+    let _tls_active = crate::TlsActiveGuard::enter();
     https_get_many(stack, host, paths, tls_rx, tls_tx, resp_buf, on_resp).await;
 }
 

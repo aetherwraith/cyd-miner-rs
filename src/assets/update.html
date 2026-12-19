@@ -39,6 +39,7 @@ a:hover{color:var(--txt)}
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button type="submit">Pull &amp; Flash URL</button>
       <button type="button" id="ghBtn" style="background:rgba(255,255,255,.08);color:var(--txt);border:1px solid var(--bd)">Check GitHub Release</button>
+      <button type="button" id="rbBtn" style="background:rgba(255,255,255,.08);color:#f5af19;border:1px solid var(--bd)">Rollback Slot</button>
     </div>
     <div class="sub" style="margin:6px 0 0">Tip: provide SHA-256 above when pulling over HTTPS URL.</div>
   </form>
@@ -130,6 +131,23 @@ document.getElementById('fu').onsubmit=async e=>{
     pg.style.width='0%';st.textContent='Failed: '+(d.error||txt||r.status);
   }catch(ex){pg.style.width='0%';st.textContent='Pull OTA error: '+(ex&&ex.message?ex.message:'network');}
   btn.disabled=false;
+};
+document.getElementById('rbBtn').onclick=async()=>{
+  if(!confirm('Switch boot partition to the alternate OTA slot and reboot?'))return;
+  if(needAuth&&!localStorage.getItem('cyd_tok')){
+    const t=prompt('Admin password required:');
+    if(!t)return;
+    localStorage.setItem('cyd_tok',t);
+  }
+  const st=document.getElementById('st');
+  st.textContent='Validating alternate OTA slot...';
+  try{
+    const h={};const tok=localStorage.getItem('cyd_tok');if(tok)h['Authorization']='Bearer '+tok;
+    const r=await fetch('/api/ota/rollback',{method:'POST',headers:h});
+    const d=await r.json().catch(()=>({}));
+    if(r.ok&&d.ok){st.textContent='Rolled back to '+d.slot+'! Rebooting...';setTimeout(()=>location.href='/',8000);}
+    else{st.textContent='Rollback failed: '+(d.error||r.status);}
+  }catch(e){st.textContent='Rollback error';}
 };
 </script>
 </body>

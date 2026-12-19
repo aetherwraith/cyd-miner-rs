@@ -40,7 +40,8 @@ const HELP_TEXT: &str = concat!(
     "Commands (quote args containing spaces):\n",
     "  status | env [qnh|reset] | save | calibrate | reboot\n",
     "  set wifi <ssid> <password>\n",
-    "  set mining <on|off> | set qnh <hpa|auto> | set envoffset <-20..20> | set unit <c|f> | set cycle <on|off> [secs]\n",
+    "  set mining <on|off> | set qnh <hpa|auto> | set envoffset <-20..20> | set envidleoffset <-20..20> | set envlimit <0|15..50>\n",
+    "  set unit <c|f> | set cycle <on|off> [secs]\n",
     "  set pool <host> <port> <wallet> [worker]\n",
     "  set backup <host> <port> [user] [pw] [sdiff]\n",
     "  set hostname <name> | set currency <gbp|usd|eur> | set coin <auto|btc|bch>\n",
@@ -92,7 +93,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                             e.qnh_synced,
                             e.gas_kohm,
                             e.iaq_score,
-                            crate::env::air_quality_desc(e.gas_kohm),
+                            crate::env::iaq_rating_desc(e.gas_kohm, e.iaq_score),
                             e.dew_point_c,
                             e.pressure_delta_3h,
                             cfg.mining_enabled
@@ -172,6 +173,22 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say_fmt(format_args!("OK: env_temp_offset={:.2}C", off));
                 }
                 _ => say("ERR: usage: set envoffset <-20..20>"),
+            },
+            Some("envidleoffset") => match next_arg().and_then(crate::parse_f64_ascii).map(|x| x as f32) {
+                Some(off) if off.is_finite() && (-20.0..=20.0).contains(&off) => {
+                    cfg.env_idle_offset = off;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: env_idle_offset={:.2}C", off));
+                }
+                _ => say("ERR: usage: set envidleoffset <-20..20>"),
+            },
+            Some("envlimit") => match next_arg().and_then(crate::parse_f64_ascii).map(|x| x as f32) {
+                Some(lim) if lim.is_finite() && (lim == 0.0 || (15.0..=50.0).contains(&lim)) => {
+                    cfg.env_temp_limit = lim;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: env_temp_limit={:.1}C", lim));
+                }
+                _ => say("ERR: usage: set envlimit <0|15..50>"),
             },
             Some("unit") => match next_arg() {
                 Some(u) if u.eq_ignore_ascii_case("f") || u.eq_ignore_ascii_case("fahrenheit") => {

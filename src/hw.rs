@@ -66,6 +66,156 @@ pub fn clear_boot_loop_guard() {
     }
 }
 
+// --- `rtc_fast` post-mortem crash breadcrumb (zero SRAM2 DRAM cost) ---
+
+pub const PHASE_BOOT: u8 = 1;
+pub const PHASE_WIFI: u8 = 2;
+pub const PHASE_MINING: u8 = 3;
+pub const PHASE_OTA: u8 = 4;
+pub const PHASE_FLASH_SAVE: u8 = 5;
+pub const PHASE_REBOOT: u8 = 6;
+
+const CRUMB_MAGIC: u32 = 0xC4D0_B4EA;
+
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut CRASH_CRUMB: [u32; 4] = [0; 4];
+
+fn phase_name(p: u8) -> &'static str {
+    match p {
+        PHASE_BOOT => "boot",
+        PHASE_WIFI => "wifi",
+        PHASE_MINING => "mining",
+        PHASE_OTA => "ota",
+        PHASE_FLASH_SAVE => "flash_save",
+        PHASE_REBOOT => "reboot",
+        _ => "unknown",
+    }
+}
+
+/// Record the current firmware phase & uptime in `rtc_fast` for post-mortem diagnostics.
+pub fn record_phase(phase: u8, uptime_secs: u32) {
+    let p = phase as u32;
+    let crc = CRUMB_MAGIC ^ p.rotate_left(7) ^ uptime_secs.rotate_right(3);
+    unsafe {
+        let base = (&raw mut CRASH_CRUMB).cast::<u32>();
+        core::ptr::write_volatile(base, 0);
+        core::ptr::write_volatile(base.add(1), p);
+        core::ptr::write_volatile(base.add(2), uptime_secs);
+        core::ptr::write_volatile(base.add(3), crc);
+        core::ptr::write_volatile(base, CRUMB_MAGIC);
+    }
+}
+
+/// Inspect the previous session's `rtc_fast` breadcrumb on boot.
+/// Returns a concise summary (e.g. `"timg_wdt@mining(up=1240s)"`) only after an unexpected reset.
+pub fn take_prev_crash_summary(reason: &str) -> String<48> {
+    let mut out: String<48> = String::new();
+    let (magic, phase, up, crc) = unsafe {
+        let base = (&raw const CRASH_CRUMB).cast::<u32>();
+        (
+            core::ptr::read_volatile(base),
+            core::ptr::read_volatile(base.add(1)),
+            core::ptr::read_volatile(base.add(2)),
+            core::ptr::read_volatile(base.add(3)),
+        )
+    };
+    let expected = CRUMB_MAGIC ^ phase.rotate_left(7) ^ up.rotate_right(3);
+    let unexpected_reason = matches!(reason, "timg_wdt" | "rtc_wdt" | "brownout" | "cpu1_cpu0");
+    if magic == CRUMB_MAGIC && crc == expected {
+        let ph = phase as u8;
+        if unexpected_reason || (reason == "sw_reset" && ph != PHASE_REBOOT) {
+            let _ = write!(out, "{}@{}(up={}s)", reason, phase_name(ph), up);
+        }
+    } else if unexpected_reason {
+        let _ = write!(out, "{}", reason);
+    }
+    record_phase(PHASE_BOOT, 0);
+    out
+}
+
+// --- `rtc_fast` Environmental history & daily extremes backup (survives OTA & sw_reset) ---
+
+const RTC_ENV_MAGIC: u32 = 0xE47B_0150;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RtcEnvBackup {
+    pub day: i32,
+    pub extremes_valid: u8,
+    pub press_count: u8,
+    pub press_idx: u8,
+    pub spark_count: u8,
+    pub spark_idx: u8,
+    pub min_temp_hhmm: [u8; 2],
+    pub max_temp_hhmm: [u8; 2],
+    pub min_press_hhmm: [u8; 2],
+    pub max_press_hhmm: [u8; 2],
+    pub min_hum_hhmm: [u8; 2],
+    pub max_hum_hhmm: [u8; 2],
+    pub _pad: [u8; 3],
+    pub min_temp_c: f32,
+    pub max_temp_c: f32,
+    pub min_press_hpa: f32,
+    pub max_press_hpa: f32,
+    pub min_hum_pct: f32,
+    pub max_hum_pct: f32,
+    pub voc_baseline_kohm: f32,
+    pub press_5m: [u16; 36],
+    pub temp_24h: [i16; 48],
+    pub press_24h: [u16; 48],
+}
+
+#[repr(C)]
+struct RtcEnvSlot {
+    magic: u32,
+    crc: u32,
+    data: RtcEnvBackup,
+}
+
+const RTC_ENV_SLOT_WORDS: usize = core::mem::size_of::<RtcEnvSlot>().div_ceil(4);
+
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut RTC_ENV_WORDS: [u32; RTC_ENV_SLOT_WORDS] = [0; RTC_ENV_SLOT_WORDS];
+
+fn rtc_env_crc(b: &RtcEnvBackup) -> u32 {
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            (b as *const RtcEnvBackup).cast::<u8>(),
+            core::mem::size_of::<RtcEnvBackup>(),
+        )
+    };
+    crate::config::crc32(bytes)
+}
+
+/// Persist environmental 24h charts, daily extremes, and VOC baseline in `rtc_fast` RAM.
+pub fn save_rtc_env(b: &RtcEnvBackup) {
+    let crc = rtc_env_crc(b);
+    unsafe {
+        let slot = (&raw mut RTC_ENV_WORDS).cast::<RtcEnvSlot>();
+        core::ptr::write_volatile(&raw mut (*slot).magic, 0);
+        core::ptr::write_volatile(&raw mut (*slot).crc, crc);
+        core::ptr::write_volatile(&raw mut (*slot).data, *b);
+        core::ptr::write_volatile(&raw mut (*slot).magic, RTC_ENV_MAGIC);
+    }
+}
+
+/// Restore `rtc_fast` environmental history/extremes if magic + CRC32 match (survives OTA/sw_reset).
+pub fn load_rtc_env() -> Option<RtcEnvBackup> {
+    unsafe {
+        let slot = (&raw const RTC_ENV_WORDS).cast::<RtcEnvSlot>();
+        if core::ptr::read_volatile(&raw const (*slot).magic) != RTC_ENV_MAGIC {
+            return None;
+        }
+        let stored_crc = core::ptr::read_volatile(&raw const (*slot).crc);
+        let data = core::ptr::read_volatile(&raw const (*slot).data);
+        if rtc_env_crc(&data) == stored_crc {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
 /// Human-readable reset cause of CPU0 for diagnostics and Safe-Mode triage.
 pub fn reset_reason_str() -> &'static str {
     match reset_reason(Cpu::ProCpu) {

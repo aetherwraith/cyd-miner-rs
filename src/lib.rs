@@ -33,6 +33,22 @@ pub use net_util::*;
 /// Shared gate preventing concurrent heavy TLS + Wi-Fi scan heap peaks (`chain_task`, OTA URL, scan).
 pub static TLS_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 
+/// Set while TLS handshakes or OTA transfers are active so Core 0 yields SW mining for snappy I/O.
+pub static TLS_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub struct TlsActiveGuard;
+impl TlsActiveGuard {
+    pub fn enter() -> Self {
+        TLS_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+        Self
+    }
+}
+impl Drop for TlsActiveGuard {
+    fn drop(&mut self) {
+        TLS_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Minimum TLS RX buffer size required by `embedded-tls` for full 16 KiB records (16 KiB + header/tag).
 pub const TLS_RX_BUF_LEN: usize = 16640;
 pub const TLS_TX_BUF_LEN: usize = 1024;

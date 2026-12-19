@@ -146,6 +146,7 @@ pub struct UiSnapshot {
     pub env: crate::env::EnvSnapshot,
     pub env_page: EnvPage,
     pub env_auto_cycle: bool,
+    pub env_pinned: bool,
     pub env_cycle_secs: u16,
     pub env_temp_offset: f32,
     pub clock_dt: Option<(i32, u8, u8, u8, u8, u8, u8)>,
@@ -218,6 +219,7 @@ impl Default for UiSnapshot {
             env: crate::env::EnvSnapshot::default(),
             env_page: EnvPage::Overview,
             env_auto_cycle: false,
+            env_pinned: false,
             env_cycle_secs: 10,
             env_temp_offset: 0.0,
             clock_dt: None,
@@ -612,6 +614,42 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 }
             }
 
+            // Compact room temperature/humidity pill on [DASH] when an env sensor is attached.
+            let dash_env_dirty = prev.map_or(true, |p| {
+                p.env.connected != snap.env.connected
+                    || p.use_fahrenheit != snap.use_fahrenheit
+                    || p.env.storm_alert != snap.env.storm_alert
+                    || (p.env.temp_c - snap.env.temp_c).abs() >= 0.05
+                    || (p.env.humidity_pct - snap.env.humidity_pct).abs() >= 0.5
+                    || (p.env.pressure_hpa - snap.env.pressure_hpa).abs() >= 0.5
+            });
+            if dash_env_dirty && (snap.env.connected || prev.is_some_and(|p| p.env.connected)) {
+                fill_rect(disp, 188, 107, 122, 11, CARD_BG)?;
+                if snap.env.connected {
+                    let e = &snap.env;
+                    let tv = if snap.use_fahrenheit {
+                        e.temp_c * 1.8 + 32.0
+                    } else {
+                        e.temp_c
+                    };
+                    let u = if snap.use_fahrenheit { "F" } else { "C" };
+                    let mut rp: String<20> = String::new();
+                    if e.sensor.has_humidity_gas() {
+                        let _ = write!(rp, "RM {:.1}{} {:.0}%", tv, u, e.humidity_pct);
+                    } else {
+                        let _ = write!(rp, "RM {:.1}{} {:.0}h", tv, u, e.pressure_hpa);
+                    }
+                    let col = if e.storm_alert { AMBER } else { CYAN };
+                    Text::with_alignment(
+                        rp.as_str(),
+                        Point::new(308, 115),
+                        MonoTextStyle::new(&FONT_6X10, col),
+                        Alignment::Right,
+                    )
+                    .draw(disp)?;
+                }
+            }
+
             let lbl_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
             let val_style = MonoTextStyle::new(&FONT_9X15_BOLD, TEXT_PRIMARY);
 
@@ -928,9 +966,11 @@ fn draw_text_2x_centered_diff<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
-fn format_page_badge(page: EnvPage, auto: bool, out: &mut String<12>) {
+fn format_page_badge(page: EnvPage, auto: bool, pinned: bool, out: &mut String<12>) {
     out.clear();
-    if auto {
+    if pinned {
+        let _ = write!(out, "{}/5 PIN", page.index());
+    } else if auto {
         let _ = write!(out, "{}/5 AUTO", page.index());
     } else {
         let _ = write!(out, "{}/5", page.index());
@@ -1159,6 +1199,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
         (p.env.qnh_hpa - e.qnh_hpa).abs() >= 0.05
             || p.env.qnh_synced != e.qnh_synced
             || p.env_auto_cycle != snap.env_auto_cycle
+            || p.env_pinned != snap.env_pinned
     });
     if qnh_dirty {
         fill_rect(disp, 125, 38, 185, 14, CARD_BG)?;
@@ -1168,7 +1209,13 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
             "QNH {:.1}{} | 1/5{}",
             e.qnh_hpa,
             if e.qnh_synced { "*" } else { "" },
-            if snap.env_auto_cycle { " A" } else { "" }
+            if snap.env_pinned {
+                " P"
+            } else if snap.env_auto_cycle {
+                " A"
+            } else {
+                ""
+            }
         );
         Text::with_alignment(
             q_str.as_str(),
@@ -1238,6 +1285,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
             || (disp_temp(p.env.dew_point_c) - disp_temp(e.dew_point_c)).abs() >= 0.05
             || (p.env.pressure_hpa - e.pressure_hpa).abs() >= 0.5
             || (p.env.pressure_delta_3h - e.pressure_delta_3h).abs() >= 0.1
+            || p.env.storm_alert != e.storm_alert
     });
     if hero_right_dirty {
         fill_rect(disp, 144, 54, 164, 60, CARD_BG)?;
@@ -1254,7 +1302,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
                 iaq_s,
                 "IAQ {} {}",
                 e.iaq_score,
-                crate::env::air_quality_desc(e.gas_kohm)
+                crate::env::iaq_rating_desc(e.gas_kohm, e.iaq_score)
             );
             Text::with_alignment(
                 crate::prefix_chars(&iaq_s, 18),
@@ -1281,11 +1329,15 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
             .draw(disp)?;
         }
 
-        let fc = crate::env::weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h);
+        let (fc, fc_col) = if e.storm_alert {
+            ("STORM DROP!", AMBER)
+        } else {
+            (crate::env::weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h), BLUE)
+        };
         Text::with_alignment(
             fc,
             Point::new(306, 108),
-            MonoTextStyle::new(&FONT_6X10, BLUE),
+            MonoTextStyle::new(&FONT_6X10, fc_col),
             Alignment::Right,
         )
         .draw(disp)?;
@@ -1381,10 +1433,10 @@ fn draw_env_temp_values<D: DrawTarget<Color = Rgb565>>(
     env_hist: &crate::env::EnvHistory,
 ) -> Result<(), D::Error> {
     let e = &snap.env;
-    if prev.is_none_or(|p| p.env_auto_cycle != snap.env_auto_cycle) {
+    if prev.is_none_or(|p| p.env_auto_cycle != snap.env_auto_cycle || p.env_pinned != snap.env_pinned) {
         fill_rect(disp, 210, 38, 100, 14, CARD_BG)?;
         let mut badge: String<12> = String::new();
-        format_page_badge(EnvPage::Temperature, snap.env_auto_cycle, &mut badge);
+        format_page_badge(EnvPage::Temperature, snap.env_auto_cycle, snap.env_pinned, &mut badge);
         Text::with_alignment(
             badge.as_str(),
             Point::new(306, 48),
@@ -1516,10 +1568,10 @@ fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
     env_hist: &crate::env::EnvHistory,
 ) -> Result<(), D::Error> {
     let e = &snap.env;
-    if prev.is_none_or(|p| p.env_auto_cycle != snap.env_auto_cycle) {
+    if prev.is_none_or(|p| p.env_auto_cycle != snap.env_auto_cycle || p.env_pinned != snap.env_pinned) {
         fill_rect(disp, 210, 38, 100, 14, CARD_BG)?;
         let mut badge: String<12> = String::new();
-        format_page_badge(EnvPage::Barometer, snap.env_auto_cycle, &mut badge);
+        format_page_badge(EnvPage::Barometer, snap.env_auto_cycle, snap.env_pinned, &mut badge);
         Text::with_alignment(
             badge.as_str(),
             Point::new(306, 48),
@@ -1572,20 +1624,26 @@ fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
         (p.env.pressure_hpa - e.pressure_hpa).abs() >= 0.5
             || (p.env.pressure_delta_3h - e.pressure_delta_3h).abs() >= 0.05
             || (p.env.qnh_hpa - e.qnh_hpa).abs() >= 0.05
+            || p.env.storm_alert != e.storm_alert
     });
     if fc_dirty {
         fill_rect(disp, 18, 101, 284, 28, CARD_TOP)?;
-        let fc_col = if e.pressure_hpa >= 1022.0 {
-            EMERALD
-        } else if e.pressure_hpa >= 1013.0 {
-            BLUE
-        } else if e.pressure_hpa >= 1000.0 {
-            GOLD
+        let (fc_txt, fc_col) = if e.storm_alert {
+            ("STORM DROP ALERT", AMBER)
         } else {
-            AMBER
+            let col = if e.pressure_hpa >= 1022.0 {
+                EMERALD
+            } else if e.pressure_hpa >= 1013.0 {
+                BLUE
+            } else if e.pressure_hpa >= 1000.0 {
+                GOLD
+            } else {
+                AMBER
+            };
+            (crate::env::weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h), col)
         };
         Text::with_alignment(
-            crate::env::weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h),
+            fc_txt,
             Point::new(160, 113),
             MonoTextStyle::new(&FONT_7X13_BOLD, fc_col),
             Alignment::Center,
@@ -1688,10 +1746,10 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
     let to_disp = |c: f32| if snap.use_fahrenheit { c * 1.8 + 32.0 } else { c };
     let unit = if snap.use_fahrenheit { "F" } else { "C" };
 
-    if prev.is_none_or(|p| p.env_auto_cycle != snap.env_auto_cycle) {
+    if prev.is_none_or(|p| p.env_auto_cycle != snap.env_auto_cycle || p.env_pinned != snap.env_pinned) {
         fill_rect(disp, 210, 38, 100, 12, CARD_BG)?;
         let mut badge: String<12> = String::new();
-        format_page_badge(EnvPage::Extremes, snap.env_auto_cycle, &mut badge);
+        format_page_badge(EnvPage::Extremes, snap.env_auto_cycle, snap.env_pinned, &mut badge);
         Text::with_alignment(
             badge.as_str(),
             Point::new(306, 47),
@@ -1833,10 +1891,10 @@ fn draw_env_clock_values<D: DrawTarget<Color = Rgb565>>(
         "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
     ];
 
-    if prev.is_none_or(|p| p.env_auto_cycle != snap.env_auto_cycle) {
+    if prev.is_none_or(|p| p.env_auto_cycle != snap.env_auto_cycle || p.env_pinned != snap.env_pinned) {
         fill_rect(disp, 210, 38, 100, 14, CARD_BG)?;
         let mut badge: String<12> = String::new();
-        format_page_badge(EnvPage::Clock, snap.env_auto_cycle, &mut badge);
+        format_page_badge(EnvPage::Clock, snap.env_auto_cycle, snap.env_pinned, &mut badge);
         Text::with_alignment(
             badge.as_str(),
             Point::new(306, 48),

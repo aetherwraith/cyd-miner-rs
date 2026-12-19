@@ -97,6 +97,8 @@ pub struct MinerConfig {
     pub auth_enabled: bool,
     pub auth_pass: String<32>,
     pub env_temp_offset: f32,
+    pub env_idle_offset: f32,
+    pub env_temp_limit: f32,
     pub qnh_hpa: f32,
     pub auto_qnh: bool,
     pub use_fahrenheit: bool,
@@ -166,6 +168,8 @@ impl Default for MinerConfig {
             auth_enabled: false,
             auth_pass: String::new(),
             env_temp_offset: 0.0,
+            env_idle_offset: 0.0,
+            env_temp_limit: 0.0,
             qnh_hpa: 1013.25,
             auto_qnh: true,
             use_fahrenheit: false,
@@ -526,6 +530,11 @@ impl MinerConfig {
                 "auth_enabled" => cfg.auth_enabled = json_val_bool(raw)?,
                 "auth_pass" => cfg.auth_pass = json_val_str(raw, false)?,
                 "env_temp_offset" => cfg.env_temp_offset = json_val_f32(raw)?.clamp(-20.0, 20.0),
+                "env_idle_offset" => cfg.env_idle_offset = json_val_f32(raw)?.clamp(-20.0, 20.0),
+                "env_temp_limit" => {
+                    let v = json_val_f32(raw)?;
+                    cfg.env_temp_limit = if v < 15.0 { 0.0 } else { v.clamp(15.0, 50.0) };
+                }
                 "qnh_hpa" | "sealevel_hpa" => cfg.qnh_hpa = json_val_f32(raw)?.clamp(850.0, 1100.0),
                 "auto_qnh" => cfg.auto_qnh = json_val_bool(raw)?,
                 "use_fahrenheit" => cfg.use_fahrenheit = json_val_bool(raw)?,
@@ -651,6 +660,16 @@ impl MinerConfig {
         } else {
             0.0
         };
+        let env_idle_off = if self.env_idle_offset.is_finite() {
+            self.env_idle_offset.clamp(-20.0, 20.0)
+        } else {
+            0.0
+        };
+        let env_tlim = if self.env_temp_limit.is_finite() && self.env_temp_limit >= 15.0 {
+            self.env_temp_limit.clamp(15.0, 50.0)
+        } else {
+            0.0
+        };
         let qnh = if self.qnh_hpa.is_finite() && (850.0..=1100.0).contains(&self.qnh_hpa) {
             self.qnh_hpa
         } else {
@@ -658,8 +677,10 @@ impl MinerConfig {
         };
         write!(
             out,
-            ",\"env_temp_offset\":{:.2},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{}",
+            ",\"env_temp_offset\":{:.2},\"env_idle_offset\":{:.2},\"env_temp_limit\":{:.1},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{}",
             env_off,
+            env_idle_off,
+            env_tlim,
             qnh,
             self.auto_qnh,
             self.use_fahrenheit,

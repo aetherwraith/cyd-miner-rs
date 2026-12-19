@@ -85,6 +85,11 @@ pub static SAFE_MODE_AP: AtomicBool = AtomicBool::new(false);
 pub static MINING_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static ENV_QNH_SYNC_REQ: AtomicBool = AtomicBool::new(false);
 pub static ENV_RESET_EXT_REQ: AtomicBool = AtomicBool::new(false);
+pub static POOL_RECONNECTS: AtomicU32 = AtomicU32::new(0);
+pub static WIFI_RECONNECTS: AtomicU32 = AtomicU32::new(0);
+pub static LAST_JOB_UPTIME_S: AtomicU32 = AtomicU32::new(0);
+pub static HW_STALLS: AtomicU32 = AtomicU32::new(0);
+pub static STATS_RESET_REQ: AtomicBool = AtomicBool::new(false);
 
 pub static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, String<512>> = Mutex::new(String::new());
 pub static OTA_SLOT: Mutex<CriticalSectionRawMutex, &'static str> = Mutex::new("factory");
@@ -127,9 +132,11 @@ pub static SHARED_ENV: CsMutex<RefCell<EnvSnapshot>> = CsMutex::new(RefCell::new
     altitude_m: 0.0,
     qnh_hpa: 1013.25,
     gas_kohm: 0.0,
+    voc_baseline_kohm: 0.0,
     iaq_score: 0,
     dew_point_c: 0.0,
     pressure_delta_3h: 0.0,
+    storm_alert: false,
     min_temp_c: 999.0,
     max_temp_c: -999.0,
     min_temp_hhmm: cyd_miner_rs::env::NO_HHMM,

@@ -75,9 +75,11 @@ pub struct EnvSnapshot {
     pub altitude_m: f32,
     pub qnh_hpa: f32,
     pub gas_kohm: f32,
+    pub voc_baseline_kohm: f32,
     pub iaq_score: u8,
     pub dew_point_c: f32,
     pub pressure_delta_3h: f32,
+    pub storm_alert: bool,
     pub min_temp_c: f32,
     pub max_temp_c: f32,
     pub min_temp_hhmm: (u8, u8),
@@ -110,9 +112,11 @@ impl Default for EnvSnapshot {
             altitude_m: 0.0,
             qnh_hpa: 1013.25,
             gas_kohm: 0.0,
+            voc_baseline_kohm: 0.0,
             iaq_score: 0,
             dew_point_c: 0.0,
             pressure_delta_3h: 0.0,
+            storm_alert: false,
             min_temp_c: 999.0,
             max_temp_c: -999.0,
             min_temp_hhmm: NO_HHMM,
@@ -214,11 +218,17 @@ pub fn calculate_dew_point(temp_c: f32, humidity_pct: f32) -> f32 {
     (B * alpha) / (A - alpha)
 }
 
-pub fn air_quality_score(gas_kohm: f32, humidity_pct: f32) -> u8 {
+pub fn air_quality_score_adaptive(gas_kohm: f32, voc_baseline_kohm: f32, humidity_pct: f32) -> u8 {
     if gas_kohm <= 0.1 {
         return 0;
     }
-    let gas_score = (20.0 + ((gas_kohm - 20.0) * 80.0 / 230.0)).clamp(10.0, 100.0);
+    let base = if voc_baseline_kohm >= 10.0 {
+        voc_baseline_kohm
+    } else {
+        80.0
+    };
+    let ratio = (gas_kohm / base).clamp(0.05, 1.15);
+    let gas_score = (ratio * 88.0 + 10.0).clamp(5.0, 100.0);
     let hum_score = if humidity_pct < 40.0 {
         100.0 - (40.0 - humidity_pct) * 1.5
     } else if humidity_pct > 60.0 {
@@ -227,7 +237,23 @@ pub fn air_quality_score(gas_kohm: f32, humidity_pct: f32) -> u8 {
         100.0
     }
     .clamp(0.0, 100.0);
-    (gas_score * 0.7 + hum_score * 0.3 + 0.5).clamp(0.0, 100.0) as u8
+    (gas_score * 0.75 + hum_score * 0.25 + 0.5).clamp(0.0, 100.0) as u8
+}
+
+pub const fn iaq_rating_desc(gas_kohm: f32, iaq_score: u8) -> &'static str {
+    if gas_kohm <= 0.1 {
+        "WARMING"
+    } else if iaq_score >= 85 {
+        "EXCELLENT"
+    } else if iaq_score >= 70 {
+        "GOOD"
+    } else if iaq_score >= 50 {
+        "MODERATE"
+    } else if iaq_score >= 30 {
+        "POOR"
+    } else {
+        "VERY POOR"
+    }
 }
 
 pub const fn air_quality_desc(gas_kohm: f32) -> &'static str {
@@ -295,7 +321,7 @@ pub const fn weather_forecast_desc(pressure_hpa: f32, delta_hpa: f32) -> &'stati
 pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
     let _ = write!(
         out,
-        "{{\"connected\":{},\"sensor\":\"{}\",\"addr\":{},\"sda\":{},\"scl\":{},\"temp_c\":{:.2},\"raw_temp_c\":{:.2},\"humidity\":{:.1},\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"sealevel_hpa\":{:.2},\"qnh_synced\":{},\"gas_kohm\":{:.1},\"iaq\":{},\"iaq_desc\":\"{}\",\"dew_point_c\":{:.1},\"trend_3h\":{:.2},\"tendency\":\"{}\",\"forecast\":\"{}\",\"extremes\":{},\"min_temp_c\":{:.1},\"max_temp_c\":{:.1},\"min_press_hpa\":{:.1},\"max_press_hpa\":{:.1},\"min_hum\":{:.1},\"max_hum\":{:.1}}}",
+        "{{\"connected\":{},\"sensor\":\"{}\",\"addr\":{},\"sda\":{},\"scl\":{},\"temp_c\":{:.2},\"raw_temp_c\":{:.2},\"humidity\":{:.1},\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"sealevel_hpa\":{:.2},\"qnh_synced\":{},\"gas_kohm\":{:.1},\"voc_baseline_kohm\":{:.1},\"iaq\":{},\"iaq_desc\":\"{}\",\"dew_point_c\":{:.1},\"trend_3h\":{:.2},\"tendency\":\"{}\",\"forecast\":\"{}\",\"storm_alert\":{},\"extremes\":{},\"min_temp_c\":{:.1},\"max_temp_c\":{:.1},\"min_press_hpa\":{:.1},\"max_press_hpa\":{:.1},\"min_hum\":{:.1},\"max_hum\":{:.1}}}",
         e.connected,
         e.sensor.as_str(),
         e.i2c_addr,
@@ -310,9 +336,10 @@ pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
         e.qnh_hpa,
         e.qnh_synced,
         e.gas_kohm,
+        e.voc_baseline_kohm,
         e.iaq_score,
         if e.sensor.has_humidity_gas() {
-            air_quality_desc(e.gas_kohm)
+            iaq_rating_desc(e.gas_kohm, e.iaq_score)
         } else {
             "N/A"
         },
@@ -320,6 +347,7 @@ pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
         e.pressure_delta_3h,
         pressure_tendency_desc(e.pressure_delta_3h),
         weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h),
+        e.storm_alert,
         e.extremes_valid,
         if e.extremes_valid { e.min_temp_c } else { 0.0 },
         if e.extremes_valid { e.max_temp_c } else { 0.0 },
@@ -328,6 +356,29 @@ pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
         if e.extremes_valid { e.min_hum_pct } else { 0.0 },
         if e.extremes_valid { e.max_hum_pct } else { 0.0 },
     );
+}
+
+/// Format 24-hour (48 × 30 min) temperature & barometric pressure history in chronological order.
+pub fn write_env_history_json(out: &mut dyn Write, h: &EnvHistory) {
+    let cnt = (h.spark_count as usize).min(48);
+    let start = if cnt < 48 { 0 } else { (h.spark_idx as usize) % 48 };
+    let _ = write!(out, "{{\"interval_mins\":30,\"count\":{},\"temp_c\":[", cnt);
+    for i in 0..cnt {
+        if i > 0 {
+            let _ = out.write_char(',');
+        }
+        let v = h.temp_24h[(start + i) % 48] as f32 / 10.0;
+        let _ = write!(out, "{:.1}", v);
+    }
+    let _ = out.write_str("],\"press_hpa\":[");
+    for i in 0..cnt {
+        if i > 0 {
+            let _ = out.write_char(',');
+        }
+        let v = h.press_24h[(start + i) % 48] as f32 / 10.0;
+        let _ = write!(out, "{:.1}", v);
+    }
+    let _ = out.write_str("]}");
 }
 
 // --- Bosch BME688 / BME680 exact calibration & compensation ---
@@ -874,6 +925,71 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
         ..EnvSnapshot::default()
     };
     let mut hist = EnvHistory::default();
+    let mut last_local_day: Option<i32> = None;
+    let mut voc_baseline: f32 = 0.0;
+    if let Some(bk) = crate::hw::load_rtc_env() {
+        hist.press_5m = bk.press_5m;
+        hist.press_count = bk.press_count.min(36);
+        hist.press_idx = bk.press_idx % 36;
+        hist.temp_24h = bk.temp_24h;
+        hist.press_24h = bk.press_24h;
+        hist.spark_count = bk.spark_count.min(48);
+        hist.spark_idx = bk.spark_idx % 48;
+        if bk.voc_baseline_kohm.is_finite() && (5.0..=2000.0).contains(&bk.voc_baseline_kohm) {
+            voc_baseline = bk.voc_baseline_kohm;
+        }
+        if bk.extremes_valid != 0 {
+            snap.extremes_valid = true;
+            snap.min_temp_c = bk.min_temp_c;
+            snap.max_temp_c = bk.max_temp_c;
+            snap.min_temp_hhmm = (bk.min_temp_hhmm[0], bk.min_temp_hhmm[1]);
+            snap.max_temp_hhmm = (bk.max_temp_hhmm[0], bk.max_temp_hhmm[1]);
+            snap.min_press_hpa = bk.min_press_hpa;
+            snap.max_press_hpa = bk.max_press_hpa;
+            snap.min_press_hhmm = (bk.min_press_hhmm[0], bk.min_press_hhmm[1]);
+            snap.max_press_hhmm = (bk.max_press_hhmm[0], bk.max_press_hhmm[1]);
+            snap.min_hum_pct = bk.min_hum_pct;
+            snap.max_hum_pct = bk.max_hum_pct;
+            snap.min_hum_hhmm = (bk.min_hum_hhmm[0], bk.min_hum_hhmm[1]);
+            snap.max_hum_hhmm = (bk.max_hum_hhmm[0], bk.max_hum_hhmm[1]);
+        }
+        if bk.day >= 0 {
+            last_local_day = Some(bk.day);
+        }
+        info!(
+            "Env restored from rtc_fast: {} spark pts, {} 5m pts, voc_base={:.1}k",
+            hist.spark_count, hist.press_count, voc_baseline
+        );
+    }
+    let save_rtc = |s: &EnvSnapshot, h: &EnvHistory, day_opt: Option<i32>, voc_base: f32| {
+        let bk = crate::hw::RtcEnvBackup {
+            day: day_opt.unwrap_or(-1),
+            extremes_valid: u8::from(s.extremes_valid),
+            press_count: h.press_count,
+            press_idx: h.press_idx,
+            spark_count: h.spark_count,
+            spark_idx: h.spark_idx,
+            min_temp_hhmm: [s.min_temp_hhmm.0, s.min_temp_hhmm.1],
+            max_temp_hhmm: [s.max_temp_hhmm.0, s.max_temp_hhmm.1],
+            min_press_hhmm: [s.min_press_hhmm.0, s.min_press_hhmm.1],
+            max_press_hhmm: [s.max_press_hhmm.0, s.max_press_hhmm.1],
+            min_hum_hhmm: [s.min_hum_hhmm.0, s.min_hum_hhmm.1],
+            max_hum_hhmm: [s.max_hum_hhmm.0, s.max_hum_hhmm.1],
+            _pad: [0; 3],
+            min_temp_c: s.min_temp_c,
+            max_temp_c: s.max_temp_c,
+            min_press_hpa: s.min_press_hpa,
+            max_press_hpa: s.max_press_hpa,
+            min_hum_pct: s.min_hum_pct,
+            max_hum_pct: s.max_hum_pct,
+            voc_baseline_kohm: voc_base,
+            press_5m: h.press_5m,
+            temp_24h: h.temp_24h,
+            press_24h: h.press_24h,
+        };
+        crate::hw::save_rtc_env(&bk);
+    };
+    let mut last_rtc_save = Instant::now();
     let mut last_press_sample = Instant::now();
     let mut last_spark_sample = Instant::now();
     let mut last_qnh_attempt: Option<Instant> = None;
@@ -882,12 +998,14 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
     let mut manual_qnh_active = false;
     let mut prev_auto_qnh = true;
     let mut prev_cfg_qnh = 1013.25f32;
-    let mut last_local_day: Option<i32> = None;
     let mut last_heater_amb_c: f32 = 25.0;
     let mut consec_err: u8 = 0;
 
     loop {
         if is_paused() {
+            if snap.sample_count > 0 {
+                save_rtc(&snap, &hist, last_local_day, voc_baseline);
+            }
             Timer::after(Duration::from_millis(100)).await;
             continue;
         }
@@ -964,6 +1082,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
 
         if take_reset_ext() {
             reset_snap_extremes(&mut snap);
+            save_rtc(&snap, &hist, last_local_day, voc_baseline);
         }
 
         if is_paused() {
@@ -1094,8 +1213,20 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             snap.altitude_m = calculate_altitude_m(pres, qnh);
             snap.humidity_pct = hum;
             snap.gas_kohm = gas_kohm;
+            if snap.sensor.has_humidity_gas() && gas_kohm > 1.0 && gas_kohm.is_finite() {
+                if voc_baseline < 5.0 {
+                    voc_baseline = gas_kohm.max(25.0);
+                } else if gas_kohm > voc_baseline {
+                    // Clean-air peaks lift personal baseline smoothly (~2 min time constant).
+                    voc_baseline = (voc_baseline * 0.98 + gas_kohm * 0.02).min(2000.0);
+                } else {
+                    // Very slow downward decay (~24h) so stale air stands out clearly.
+                    voc_baseline = (voc_baseline * 0.99995).max(15.0);
+                }
+            }
+            snap.voc_baseline_kohm = voc_baseline;
             snap.iaq_score = if snap.sensor.has_humidity_gas() {
-                air_quality_score(gas_kohm, hum)
+                air_quality_score_adaptive(gas_kohm, voc_baseline, hum)
             } else {
                 0
             };
@@ -1106,30 +1237,37 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             };
             snap.sample_count = snap.sample_count.wrapping_add(1);
 
+            let mut rtc_dirty = false;
             if !snap.extremes_valid || tc < snap.min_temp_c {
                 snap.min_temp_c = tc;
                 snap.min_temp_hhmm = hhmm;
+                rtc_dirty = true;
             }
             if !snap.extremes_valid || tc > snap.max_temp_c {
                 snap.max_temp_c = tc;
                 snap.max_temp_hhmm = hhmm;
+                rtc_dirty = true;
             }
             if !snap.extremes_valid || pres < snap.min_press_hpa {
                 snap.min_press_hpa = pres;
                 snap.min_press_hhmm = hhmm;
+                rtc_dirty = true;
             }
             if !snap.extremes_valid || pres > snap.max_press_hpa {
                 snap.max_press_hpa = pres;
                 snap.max_press_hhmm = hhmm;
+                rtc_dirty = true;
             }
             if snap.sensor.has_humidity_gas() {
                 if !snap.extremes_valid || hum < snap.min_hum_pct {
                     snap.min_hum_pct = hum;
                     snap.min_hum_hhmm = hhmm;
+                    rtc_dirty = true;
                 }
                 if !snap.extremes_valid || hum > snap.max_hum_pct {
                     snap.max_hum_pct = hum;
                     snap.max_hum_hhmm = hhmm;
+                    rtc_dirty = true;
                 }
             }
             snap.extremes_valid = true;
@@ -1142,6 +1280,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 hist.press_count = 1;
                 hist.press_idx = 1;
                 last_press_sample = Instant::now();
+                rtc_dirty = true;
             } else if last_press_sample.elapsed() >= Duration::from_secs(300) {
                 last_press_sample = Instant::now();
                 let idx = (hist.press_idx as usize) % 36;
@@ -1150,6 +1289,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 if hist.press_count < 36 {
                     hist.press_count += 1;
                 }
+                rtc_dirty = true;
             }
             // Record 30-minute sparkline samples (48 × 30m = 24h window)
             if hist.spark_count == 0 {
@@ -1158,6 +1298,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 hist.spark_count = 1;
                 hist.spark_idx = 1;
                 last_spark_sample = Instant::now();
+                rtc_dirty = true;
             } else if last_spark_sample.elapsed() >= Duration::from_secs(1800) {
                 last_spark_sample = Instant::now();
                 let idx = (hist.spark_idx as usize) % 48;
@@ -1167,6 +1308,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 if hist.spark_count < 48 {
                     hist.spark_count += 1;
                 }
+                rtc_dirty = true;
             }
             let oldest_p = if hist.press_count < 36 {
                 hist.press_5m[0] as f32 / 10.0
@@ -1174,6 +1316,11 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 hist.press_5m[(hist.press_idx as usize) % 36] as f32 / 10.0
             };
             snap.pressure_delta_3h = pres - oldest_p;
+            snap.storm_alert = hist.press_count >= 2 && snap.pressure_delta_3h <= -3.0;
+            if rtc_dirty || last_rtc_save.elapsed() >= Duration::from_secs(60) {
+                last_rtc_save = Instant::now();
+                save_rtc(&snap, &hist, last_local_day, voc_baseline);
+            }
 
             on_update(snap, hist);
         } else if !is_paused() {

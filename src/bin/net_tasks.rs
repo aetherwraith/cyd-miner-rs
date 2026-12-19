@@ -7,7 +7,7 @@ use cyd_miner_rs::env::run_env_sensor_task;
 use cyd_miner_rs::hw::set_force_ap;
 use cyd_miner_rs::mdns::run_mdns_responder;
 use cyd_miner_rs::mqtt::run_mqtt_client;
-use cyd_miner_rs::ota::{stream_ota_from_url, stream_ota_upload};
+use cyd_miner_rs::ota::{rollback_ota_slot, stream_ota_from_url, stream_ota_upload};
 use cyd_miner_rs::sha256_miner::abort_hw_mining;
 use cyd_miner_rs::stratum::{
     PreparedWork, StratumEvent, StratumJob, StratumLineDecoder, SubscribeInfo, build_header,
@@ -180,6 +180,7 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                 WIFI_RSSI.store(0, Ordering::Relaxed);
                 WIFI_CONNECTED.store(false, Ordering::Relaxed);
                 POOL_CONNECTED.store(false, Ordering::Relaxed);
+                WIFI_RECONNECTS.fetch_add(1, Ordering::Relaxed);
                 let _ = controller.disconnect_async().await;
             }
             Err(e) => {
@@ -214,13 +215,14 @@ pub async fn env_task(
         stack,
         || {
             with_config(|c| {
-                (
-                    c.env_temp_offset,
-                    c.qnh_hpa,
-                    c.auto_qnh,
-                    c.latitude,
-                    c.longitude,
-                )
+                let eff_off = if !MINING_ENABLED.load(Ordering::Relaxed)
+                    && c.env_idle_offset.abs() > 0.001
+                {
+                    c.env_idle_offset
+                } else {
+                    c.env_temp_offset
+                };
+                (eff_off, c.qnh_hpa, c.auto_qnh, c.latitude, c.longitude)
             })
         },
         || {
@@ -371,6 +373,11 @@ async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<u
         return Err("ota already in progress");
     }
     let _gate = cyd_miner_rs::TLS_GATE.lock().await;
+    let _tls_active = cyd_miner_rs::TlsActiveGuard::enter();
+    cyd_miner_rs::hw::record_phase(
+        cyd_miner_rs::hw::PHASE_OTA,
+        Instant::now().as_secs() as u32,
+    );
     let mut fguard = SHARED_FLASH.lock().await;
     let Some(ref mut flash) = *fguard else {
         OTA_ACTIVE.store(false, Ordering::Release);
@@ -412,6 +419,24 @@ async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<u
     res
 }
 
+async fn run_ota_rollback() -> Result<&'static str, &'static str> {
+    if OTA_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("ota already in progress");
+    }
+    let _gate = cyd_miner_rs::TLS_GATE.lock().await;
+    let mut fguard = SHARED_FLASH.lock().await;
+    let Some(ref mut flash) = *fguard else {
+        OTA_ACTIVE.store(false, Ordering::Release);
+        return Err("flash busy");
+    };
+    let res = rollback_ota_slot(flash, enter_flash_pause, exit_flash_pause).await;
+    OTA_ACTIVE.store(false, Ordering::Release);
+    res
+}
+
 #[embassy_executor::task(pool_size = 4)]
 pub async fn http_task(stack: Stack<'static>) {
     run_http_server(
@@ -420,6 +445,7 @@ pub async fn http_task(stack: Stack<'static>) {
         read_config,
         || CFG_GEN.load(Ordering::Acquire),
         read_history,
+        read_env_history,
         read_scan_json,
         async || {
             if AP_MODE.load(Ordering::Relaxed) || WIFI_CONNECTED.load(Ordering::Relaxed) {
@@ -457,6 +483,10 @@ pub async fn http_task(stack: Stack<'static>) {
                 ENV_RESET_EXT_REQ.store(true, Ordering::Release);
                 true
             }
+            WebAction::ResetStats => {
+                STATS_RESET_REQ.store(true, Ordering::Release);
+                true
+            }
             WebAction::Reboot => {
                 REBOOT_REQ.store(true, Ordering::Relaxed);
                 true
@@ -473,6 +503,7 @@ pub async fn http_task(stack: Stack<'static>) {
         async |url, sha_opt| {
             alloc::boxed::Box::pin(run_ota_job(OtaJob::Url(stack, url), sha_opt)).await
         },
+        async || alloc::boxed::Box::pin(run_ota_rollback()).await,
     )
     .await
 }
@@ -574,9 +605,36 @@ fn publish_stratum_job(
         *CURRENT_WORK.borrow(cs).borrow_mut() = Some(work);
     });
     ROLL_EN2_REQ.store(false, Ordering::Release);
+    LAST_JOB_UPTIME_S.store(Instant::now().as_secs() as u32, Ordering::Relaxed);
     JOBS_RECV.fetch_add(1, Ordering::Relaxed);
     WORK_GEN.fetch_add(1, Ordering::Release);
     abort_hw_mining();
+}
+
+/// Non-disruptive 3s TCP probe to test primary pool reachability without dropping an active backup session.
+#[inline(never)]
+async fn probe_primary_reachable(stack: Stack<'static>, host: String<64>, port: u16) -> bool {
+    let Ok(Some(ip)) = embassy_time::with_timeout(
+        Duration::from_secs(3),
+        cyd_miner_rs::resolve_host(stack, host.as_str()),
+    )
+    .await
+    else {
+        return false;
+    };
+    let mut rx = [0u8; 64];
+    let mut tx = [0u8; 64];
+    let mut sock = TcpSocket::new(stack, &mut rx, &mut tx);
+    sock.set_timeout(Some(Duration::from_secs(3)));
+    if matches!(
+        embassy_time::with_timeout(Duration::from_secs(3), sock.connect((ip, port))).await,
+        Ok(Ok(()))
+    ) {
+        sock.abort();
+        true
+    } else {
+        false
+    }
 }
 
 fn record_primary_fail(
@@ -640,6 +698,7 @@ pub async fn stratum_task(stack: Stack<'static>) {
     let mut use_backup = false;
     let mut backup_started_at = Instant::now();
     let mut reconnect_backoff_s: u64 = 3;
+    let mut ever_connected_pool = false;
 
     loop {
         if !WIFI_CONNECTED.load(Ordering::Relaxed)
@@ -719,6 +778,11 @@ pub async fn stratum_task(stack: Stack<'static>) {
         }
 
         info!("Stratum TCP connected to {}:{}", p.host, p.port);
+        if ever_connected_pool {
+            POOL_RECONNECTS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            ever_connected_pool = true;
+        }
         let mut msg_id = 1u32;
         let conf_id = msg_id;
         format_configure(conf_id, &mut tx_msg);
@@ -780,18 +844,26 @@ pub async fn stratum_task(stack: Stack<'static>) {
             if use_backup {
                 let el = backup_started_at.elapsed().as_secs() as u32;
                 if el >= 600 {
-                    use_backup = false;
-                    primary_fails = 0;
-                    FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
-                    let _ = RECONNECT_TARGET.lock().await.take();
-                    critical_section::with(|cs| {
-                        FAILOVER_REASON.borrow(cs).borrow_mut().clear();
-                    });
-                    info!("Backup window elapsed (600s); retrying primary pool");
-                    intentional_break = true;
-                    break;
+                    let (prim_host, prim_port) = with_config(|c| (c.pool_host.clone(), c.pool_port));
+                    if alloc::boxed::Box::pin(probe_primary_reachable(stack, prim_host, prim_port)).await {
+                        use_backup = false;
+                        primary_fails = 0;
+                        FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
+                        let _ = RECONNECT_TARGET.lock().await.take();
+                        critical_section::with(|cs| {
+                            FAILOVER_REASON.borrow(cs).borrow_mut().clear();
+                        });
+                        info!("Primary pool reachable after 600s; switching back");
+                        intentional_break = true;
+                        break;
+                    } else {
+                        backup_started_at = Instant::now();
+                        FAILOVER_RETRY_S.store(600, Ordering::Relaxed);
+                        info!("Primary pool still unreachable; remaining on backup pool");
+                    }
+                } else {
+                    FAILOVER_RETRY_S.store(600 - el, Ordering::Relaxed);
                 }
-                FAILOVER_RETRY_S.store(600 - el, Ordering::Relaxed);
             }
             if last_rx.elapsed() >= Duration::from_secs(180) {
                 fail_tag = "silence_180s";

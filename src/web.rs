@@ -83,6 +83,11 @@ pub struct WebTelemetry {
     pub use_fahrenheit: bool,
     pub mining_enabled: bool,
     pub auto_brightness: bool,
+    pub last_crash: String<48>,
+    pub hw_stalls: u32,
+    pub pool_reconnects: u32,
+    pub wifi_reconnects: u32,
+    pub last_job_age_s: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -172,6 +177,8 @@ pub struct ConfigPatch {
     pub auth_enabled: Option<bool>,
     pub auth_pass: Option<String<32>>,
     pub env_temp_offset: Option<f32>,
+    pub env_idle_offset: Option<f32>,
+    pub env_temp_limit: Option<f32>,
     pub qnh_hpa: Option<f32>,
     pub auto_qnh: Option<bool>,
     pub use_fahrenheit: Option<bool>,
@@ -279,6 +286,8 @@ impl ConfigPatch {
                 "auth_enabled" => p.auth_enabled = Some(json_val_bool(raw)?),
                 "auth_pass" => p.auth_pass = Some(json_val_str(raw, true)?),
                 "env_temp_offset" | "temp_offset_c" => p.env_temp_offset = Some(json_val_f32(raw)?),
+                "env_idle_offset" => p.env_idle_offset = Some(json_val_f32(raw)?),
+                "env_temp_limit" => p.env_temp_limit = Some(json_val_f32(raw)?),
                 "qnh_hpa" | "sealevel_hpa" => p.qnh_hpa = Some(json_val_f32(raw)?),
                 "auto_qnh" => p.auto_qnh = Some(json_val_bool(raw)?),
                 "use_fahrenheit" => p.use_fahrenheit = Some(json_val_bool(raw)?),
@@ -309,6 +318,7 @@ pub enum WebAction {
     CalibrateTouch,
     SyncQnh,
     ResetEnvExtremes,
+    ResetStats,
     Reboot,
     FactoryReset,
 }
@@ -489,11 +499,16 @@ fn append_status_json(t: &WebTelemetry, out: &mut dyn Write) {
     let _ = write_json_str(out, t.coin);
     let _ = write!(
         out,
-        ",\"accent\":\"#{:06x}\",\"mining_enabled\":{},\"use_fahrenheit\":{}",
+        ",\"accent\":\"#{:06x}\",\"mining_enabled\":{},\"use_fahrenheit\":{},\"hw_stalls\":{},\"pool_reconnects\":{},\"wifi_reconnects\":{},\"last_job_age_s\":{},\"last_crash\":",
         t.accent_rgb & 0x00FF_FFFF,
         t.mining_enabled,
-        t.use_fahrenheit
+        t.use_fahrenheit,
+        t.hw_stalls,
+        t.pool_reconnects,
+        t.wifi_reconnects,
+        t.last_job_age_s
     );
+    let _ = write_json_str(out, &t.last_crash);
     if t.env.connected {
         let _ = out.write_str(",\"env\":");
         crate::env::write_env_json(out, &t.env);
@@ -924,6 +939,24 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> PatchAp
             res.any = true;
         }
     }
+    if let Some(v) = patch.env_idle_offset
+        && v.is_finite()
+    {
+        let c = v.clamp(-20.0, 20.0);
+        if (cfg.env_idle_offset - c).abs() > 0.001 {
+            cfg.env_idle_offset = c;
+            res.any = true;
+        }
+    }
+    if let Some(v) = patch.env_temp_limit
+        && v.is_finite()
+    {
+        let c = if v < 15.0 { 0.0 } else { v.clamp(15.0, 50.0) };
+        if (cfg.env_temp_limit - c).abs() > 0.05 {
+            cfg.env_temp_limit = c;
+            res.any = true;
+        }
+    }
     if let Some(v) = patch.qnh_hpa
         && v.is_finite()
     {
@@ -1014,9 +1047,9 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
         "# TYPE cyd_hashrate_khs gauge\ncyd_hashrate_khs {:.1}\ncyd_hashrate_1m_khs {:.1}\ncyd_hashrate_15m_khs {:.1}\ncyd_hashrate_1h_khs {:.1}\n\
          # TYPE cyd_shares_total counter\ncyd_shares_total{{result=\"accepted\"}} {}\ncyd_shares_total{{result=\"rejected\"}} {}\ncyd_shares_total{{result=\"stale\"}} {}\n\
          # TYPE cyd_best_diff gauge\ncyd_best_diff {:.3}\ncyd_pool_diff {:.1}\ncyd_pool_ping_ms {}\ncyd_tts_seconds {}\ncyd_pool_luck_pct {}\n\
-         # TYPE cyd_temp_celsius gauge\ncyd_temp_celsius {:.1}\ncyd_thermal_throttle {}\ncyd_hw_false_hits {}\ncyd_mining_enabled {}\n\
+         # TYPE cyd_temp_celsius gauge\ncyd_temp_celsius {:.1}\ncyd_thermal_throttle {}\ncyd_hw_false_hits {}\ncyd_hw_stalls {}\ncyd_mining_enabled {}\n\
          # TYPE cyd_heap_free_bytes gauge\ncyd_heap_free_bytes {}\ncyd_heap_min_free_bytes {}\n\
-         # TYPE cyd_wifi_rssi_dbm gauge\ncyd_wifi_rssi_dbm {}\ncyd_pool_connected {}\n\
+         # TYPE cyd_wifi_rssi_dbm gauge\ncyd_wifi_rssi_dbm {}\ncyd_pool_connected {}\ncyd_pool_reconnects {}\ncyd_wifi_reconnects {}\ncyd_last_job_age_s {}\n\
          # TYPE cyd_blocks_found counter\ncyd_blocks_found {}\ncyd_uptime_seconds {}\n",
         t.total_khs,
         t.rate_1m_khs,
@@ -1033,11 +1066,15 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
         t.temp_c,
         u8::from(t.thermal_throttle),
         t.hw_false_hits,
+        t.hw_stalls,
         u8::from(t.mining_enabled),
         t.heap_free,
         t.heap_min_free,
         t.wifi_rssi,
         u8::from(t.pool_connected),
+        t.pool_reconnects,
+        t.wifi_reconnects,
+        t.last_job_age_s,
         t.blocks_found,
         t.uptime_secs
     );
@@ -1073,6 +1110,14 @@ fn build_env_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usize 
     let tel = get_tel();
     let mut f = SliceWriter::new(buf);
     crate::env::write_env_json(&mut f, &tel.env);
+    f.len
+}
+
+#[inline(never)]
+fn build_env_history_buf<E: Fn() -> crate::env::EnvHistory>(get_eh: &E, buf: &mut [u8]) -> usize {
+    let eh = get_eh();
+    let mut f = SliceWriter::new(buf);
+    crate::env::write_env_history_json(&mut f, &eh);
     f.len
 }
 
@@ -1319,30 +1364,34 @@ async fn finish_ota_reply<G: FnMut(WebAction) -> bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_http_server<F, C, K, M, S, W, B, G, H, U>(
+pub async fn run_http_server<F, C, K, M, E, S, W, B, G, H, U, R>(
     stack: Stack<'static>,
     get_tel: F,
     get_cfg: C,
     get_cfg_gen: K,
     get_hist: M,
+    get_env_hist: E,
     get_scan: S,
     mut do_scan: W,
     is_ota_busy: B,
     mut on_action: G,
     mut on_ota: H,
     mut on_ota_url: U,
+    mut on_ota_rollback: R,
 ) -> !
 where
     F: Fn() -> WebTelemetry,
     C: Fn() -> MinerConfig,
     K: Fn() -> u32,
     M: Fn() -> HistorySnapshot,
+    E: Fn() -> crate::env::EnvHistory,
     S: Fn() -> String<512>,
     W: AsyncFnMut(),
     B: Fn() -> bool,
     G: FnMut(WebAction) -> bool,
     H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>, Option<[u8; 32]>) -> Result<usize, &'static str>,
     U: AsyncFnMut(&str, Option<[u8; 32]>) -> Result<usize, &'static str>,
+    R: AsyncFnMut() -> Result<&'static str, &'static str>,
 {
     let mut rx_buf = [0u8; 1536];
     let mut tx_buf = [0u8; 1024];
@@ -1559,6 +1608,21 @@ where
                 ("GET", "/api/env") => {
                     let n = build_env_buf(&get_tel, &mut io_buf);
                     write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                }
+                ("GET", "/api/env/history") => {
+                    if !get_tel().env.connected {
+                        write_http_response(
+                            &mut sock,
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"no env sensor\"}",
+                        )
+                        .await;
+                    } else {
+                        let n = build_env_history_buf(&get_env_hist, &mut io_buf);
+                        write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n])
+                            .await;
+                    }
                 }
                 ("GET", "/api/sensor") | ("GET", "/api/temp") => {
                     if let Some(n) = build_ambient_sensor_buf(&get_tel, &mut io_buf) {
@@ -1777,6 +1841,49 @@ where
                             reply_json_err(&mut sock, is_413, msg, true, &mut io_buf).await;
                         }
                     }
+                }
+                ("POST", "/api/ota/rollback") => {
+                    if is_ota_busy() {
+                        write_http_response(
+                            &mut sock,
+                            "409 Conflict",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"ota already in progress\"}",
+                        )
+                        .await;
+                    } else {
+                        match on_ota_rollback().await {
+                            Ok(slot) => {
+                                let n = {
+                                    let mut f = SliceWriter::new(&mut io_buf);
+                                    let _ = write!(
+                                        f,
+                                        "{{\"ok\":true,\"slot\":\"{}\",\"rebooting\":true}}",
+                                        slot
+                                    );
+                                    f.len
+                                };
+                                write_http_response(
+                                    &mut sock,
+                                    "200 OK",
+                                    "application/json",
+                                    &io_buf[..n],
+                                )
+                                .await;
+                                sock.close();
+                                Timer::after(Duration::from_millis(300)).await;
+                                let _ = on_action(WebAction::Reboot);
+                            }
+                            Err(msg) => {
+                                reply_json_err(&mut sock, false, msg, true, &mut io_buf).await;
+                            }
+                        }
+                    }
+                }
+                ("POST", "/api/stats/reset") => {
+                    let _ = on_action(WebAction::ResetStats);
+                    write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
+                        .await;
                 }
                 ("POST", "/api/touch/calibrate") => {
                     let _ = on_action(WebAction::CalibrateTouch);

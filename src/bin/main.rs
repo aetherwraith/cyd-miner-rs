@@ -18,8 +18,9 @@ use core::sync::atomic::Ordering;
 use cyd_miner_rs::cli::{CliStatus, handle_cli_line};
 use cyd_miner_rs::config::{MinerConfig, load_config, save_config};
 use cyd_miner_rs::hw::{
-    clear_boot_loop_guard, device_mac_id, read_tsens_celsius, record_boot_attempt,
-    reset_reason_str, set_force_ap, take_force_ap,
+    PHASE_FLASH_SAVE, PHASE_MINING, PHASE_REBOOT, PHASE_WIFI, clear_boot_loop_guard,
+    device_mac_id, read_tsens_celsius, record_boot_attempt, record_phase, reset_reason_str,
+    set_force_ap, take_force_ap, take_prev_crash_summary,
 };
 use cyd_miner_rs::mqtt::MqttCmd;
 use cyd_miner_rs::ota::validate_ota_on_boot;
@@ -270,6 +271,7 @@ impl RateHistory {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn publish_telemetry(
     snap: &UiSnapshot,
@@ -278,6 +280,7 @@ fn publish_telemetry(
     screen_on: bool,
     ap_mode: bool,
     reset_reason: &'static str,
+    last_crash: &String<48>,
     mac_id: &String<12>,
     rates: (f32, f32, f32),
     pool_luck_pct: u16,
@@ -285,6 +288,12 @@ fn publish_telemetry(
     let hstats = esp_alloc::HEAP.stats();
     let heap_free = hstats.size.saturating_sub(hstats.current_usage) as u32;
     let heap_min_free = hstats.size.saturating_sub(hstats.max_usage) as u32;
+    let last_job_s = LAST_JOB_UPTIME_S.load(Ordering::Relaxed);
+    let last_job_age_s = if last_job_s > 0 {
+        snap.uptime_secs.saturating_sub(last_job_s)
+    } else {
+        0
+    };
     let tel_snap = WebTelemetry {
         hostname: snap.hostname.clone(),
         worker: snap.worker.clone(),
@@ -345,6 +354,11 @@ fn publish_telemetry(
         use_fahrenheit: snap.use_fahrenheit,
         mining_enabled: snap.mining_enabled,
         auto_brightness: cfg.auto_brightness,
+        last_crash: last_crash.clone(),
+        hw_stalls: HW_STALLS.load(Ordering::Relaxed),
+        pool_reconnects: POOL_RECONNECTS.load(Ordering::Relaxed),
+        wifi_reconnects: WIFI_RECONNECTS.load(Ordering::Relaxed),
+        last_job_age_s,
     };
     critical_section::with(|cs| {
         *SHARED_TELEMETRY.borrow(cs).borrow_mut() = Some(tel_snap);
@@ -474,8 +488,12 @@ async fn main(spawner: Spawner) -> ! {
     wdt.enable();
 
     let reset_reason = reset_reason_str();
+    let last_crash = take_prev_crash_summary(reset_reason);
     let mac_id = device_mac_id();
     info!("cyd-miner-rs booting on ESP32-2432S028R (id={}, reset={})...", mac_id, reset_reason);
+    if !last_crash.is_empty() {
+        warn!("Previous unexpected reset breadcrumb: {}", last_crash);
+    }
 
     let mut flash = Flash::new(
         peripherals.FLASH,
@@ -532,11 +550,12 @@ async fn main(spawner: Spawner) -> ! {
             frequency: Rate::from_khz(5),
         })
         .expect("BL timer");
+    // Brownout-safe staged startup: bring backlight up softly (<=15%) until Wi-Fi PHY init completes.
     let mut bl_ch = ledc.channel(channel::Number::Channel0, peripherals.GPIO21);
     bl_ch
         .configure(channel::config::Config {
             timer: &bl_timer,
-            duty_pct: cfg.brightness.min(100),
+            duty_pct: cfg.brightness.clamp(1, 15),
             drive_mode: DriveMode::PushPull,
         })
         .expect("BL channel");
@@ -639,6 +658,7 @@ async fn main(spawner: Spawner) -> ! {
     AP_MODE.store(ap_mode, Ordering::Relaxed);
     SAFE_MODE_AP.store(safe_mode, Ordering::Relaxed);
     STA_FALLBACK_AP.store(rtc_force_ap && !cfg.ssid.is_empty(), Ordering::Relaxed);
+    record_phase(PHASE_WIFI, 0);
     let wifi_ctrl = WifiController::new(peripherals.WIFI, Default::default())
         .expect("WiFi controller init");
     let wifi_iface = if ap_mode {
@@ -688,6 +708,9 @@ async fn main(spawner: Spawner) -> ! {
         spawner.spawn(chain_task(stack).expect("spawn chain"));
         spawner.spawn(udp_celebration_task(stack).expect("spawn udp33339"));
     }
+    // Stagger full backlight bring-up 200ms after Wi-Fi PHY init to smooth USB 5V inrush spikes.
+    Timer::after(Duration::from_millis(200)).await;
+    let _ = bl_ch.set_duty(cfg.brightness.clamp(1, 100));
 
     // Core 1 dedicated pipelined HW SHA miner (skipped in safe_mode for minimum power/brownout recovery)
     let mut cpu_ctrl = CpuControl::new(peripherals.CPU_CTRL);
@@ -927,6 +950,9 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_rate_log = Instant::now();
     let mut last_cycle = Instant::now();
     let mut manual_nav = false;
+    let mut hw_zero_secs: u8 = 0;
+    let mut env_hot_active = false;
+    let mut phase_tick: u8 = 0;
 
     esp_println::println!("CYD-RS CLI ready (type 'help')");
     wdt.feed();
@@ -950,12 +976,18 @@ async fn main(spawner: Spawner) -> ! {
         }
 
         // Mine a 3x128 (384-nonce, ~8.5 ms) SW batch on Core 0 to cut yield/APB overhead 3x
-        // while staying safely inside UART0's 11.1 ms 128B FIFO window.
+        // while staying safely inside UART0's 11.1 ms 128B FIFO window. Yield Core 0 SW mining
+        // during active TLS handshakes / OTA transfers so network I/O stays snappy while Core 1 hashes.
         let cur_sw = if safe_mode
             || !MINING_ENABLED.load(Ordering::Relaxed)
             || THERMAL_THROTTLE.load(Ordering::Relaxed)
         {
             Timer::after(Duration::from_millis(8)).await;
+            SW_HASHES.load(Ordering::Relaxed)
+        } else if cyd_miner_rs::TLS_ACTIVE.load(Ordering::Acquire)
+            || OTA_ACTIVE.load(Ordering::Acquire)
+        {
+            Timer::after(Duration::from_millis(4)).await;
             SW_HASHES.load(Ordering::Relaxed)
         } else {
             const SW_CHUNK: u32 = 128;
@@ -1185,9 +1217,31 @@ async fn main(spawner: Spawner) -> ! {
             CONFIG_DIRTY.store(true, Ordering::Relaxed);
         }
 
+        // Non-destructive stats reset (keeps WiFi, pool, display & env settings intact)
+        if !ota_busy && STATS_RESET_REQ.swap(false, Ordering::AcqRel) {
+            SHARES_OK.store(0, Ordering::Relaxed);
+            SHARES_REJ.store(0, Ordering::Relaxed);
+            SHARES_STALE.store(0, Ordering::Relaxed);
+            BLOCKS_FOUND.store(0, Ordering::Relaxed);
+            sess_pool_hashes = 0;
+            critical_section::with(|cs| {
+                BEST_DIFF.borrow(cs).set(0.0);
+                SESSION_BEST.borrow(cs).set(0.0);
+                OK_WORK_DIFF.borrow(cs).set(0.0);
+            });
+            cfg.best_diff = 0.0;
+            cfg.blocks_found = 0;
+            cfg.shares_ok_total = 0;
+            cfg.shares_rej_total = 0;
+            cfg.shares_stale_total = 0;
+            CONFIG_DIRTY.store(true, Ordering::Relaxed);
+            info!("Lifetime mining stats reset (non-destructive)");
+        }
+
         // Handle factory reset request from web API (keep FACTORY_RESET_REQ set so env_task stays quiesced)
         if !ota_busy && FACTORY_RESET_REQ.load(Ordering::Acquire) {
             clear_boot_loop_guard();
+            record_phase(PHASE_REBOOT, snap.uptime_secs);
             cfg = MinerConfig::default();
             let mut fguard = SHARED_FLASH.lock().await;
             if let Some(ref mut flash) = *fguard {
@@ -1199,6 +1253,7 @@ async fn main(spawner: Spawner) -> ! {
 
         // Persist config to flash if updated via CLI, Web, or stats flush
         if !ota_busy && CONFIG_DIRTY.swap(false, Ordering::AcqRel) {
+            record_phase(PHASE_FLASH_SAVE, snap.uptime_secs);
             critical_section::with(|cs| {
                 *SHARED_CFG.borrow(cs).borrow_mut() = Some(cfg.clone());
             });
@@ -1212,6 +1267,7 @@ async fn main(spawner: Spawner) -> ! {
                     warn!("Failed to save config to flash!");
                 }
             }
+            record_phase(PHASE_MINING, snap.uptime_secs);
             if (pending_ip_reconfig || pending_wifi_reconnect) && cfg.ssid.is_empty() && !ap_mode {
                 set_force_ap();
                 REBOOT_REQ.store(true, Ordering::Relaxed);
@@ -1295,6 +1351,7 @@ async fn main(spawner: Spawner) -> ! {
                 }
             }
             clear_boot_loop_guard();
+            record_phase(PHASE_REBOOT, snap.uptime_secs);
             quiesce_env_i2c().await;
             Timer::after(Duration::from_millis(50)).await;
             quiesce_env_i2c().await;
@@ -1484,7 +1541,14 @@ async fn main(spawner: Spawner) -> ! {
                 {
                     touch_long_fired = true;
                     last_tap_info = None;
-                    sleep_screen(&mut display, &mut delay, &mut bl_ch, &mut screen_on);
+                    let (lx, ly) = touch_down_pos;
+                    if snap.env.connected && snap.tab == ScreenTab::Env && ly >= 204 && (174..222).contains(&lx) {
+                        snap.env_pinned = !snap.env_pinned;
+                        last_cycle = now;
+                        redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
+                    } else {
+                        sleep_screen(&mut display, &mut delay, &mut bl_ch, &mut screen_on);
+                    }
                 }
             } else if touch_down_at.is_some()
                 && now.saturating_duration_since(touch_last_seen) >= Duration::from_millis(60)
@@ -1725,27 +1789,76 @@ async fn main(spawner: Spawner) -> ! {
             if snap.pool_connected {
                 sess_pool_hashes = sess_pool_hashes.saturating_add(d_hw as u64 + d_sw as u64);
             }
+            // Core 1 HW SHA stall watchdog: recover silently if Core 1 stops producing hashes for 10s.
+            if cfg.mining_enabled
+                && !safe_mode
+                && !ota_busy
+                && !FLASH_PAUSE.load(Ordering::Acquire)
+                && CORE1_STARTED.load(Ordering::Acquire)
+            {
+                if d_hw == 0 {
+                    hw_zero_secs = hw_zero_secs.saturating_add(1);
+                    if hw_zero_secs >= 10 {
+                        hw_zero_secs = 0;
+                        HW_STALLS.fetch_add(1, Ordering::Relaxed);
+                        WORK_GEN.fetch_add(1, Ordering::Release);
+                        abort_hw_mining();
+                        warn!("Core 1 HW SHA stall detected (10s @ 0 H/s); nudging worker");
+                    }
+                } else {
+                    hw_zero_secs = 0;
+                }
+            } else {
+                hw_zero_secs = 0;
+            }
+            phase_tick = phase_tick.wrapping_add(1);
+            if phase_tick.is_multiple_of(10) && !ota_busy {
+                record_phase(PHASE_MINING, snap.uptime_secs);
+            }
             if let Some(raw_temp) = read_tsens_celsius() {
                 temp_smooth = temp_smooth * 0.7 + (raw_temp + (cfg.temp_offset as f32)) * 0.3;
             }
             snap.temp_c = temp_smooth;
+            snap.env = read_env();
             let was_hot = THERMAL_THROTTLE.load(Ordering::Relaxed);
-            let now_hot = if cfg.temp_limit == 0 {
+            let chip_hot = if cfg.temp_limit == 0 {
                 false
-            } else if was_hot {
+            } else if was_hot && !env_hot_active {
                 snap.temp_c >= (cfg.temp_limit as f32) - 3.0
             } else {
                 snap.temp_c >= (cfg.temp_limit as f32)
             };
+            let prev_env_hot = env_hot_active;
+            env_hot_active = if cfg.env_temp_limit >= 15.0 && snap.env.connected {
+                if env_hot_active {
+                    snap.env.temp_c >= cfg.env_temp_limit - 1.5
+                } else {
+                    snap.env.temp_c >= cfg.env_temp_limit
+                }
+            } else {
+                false
+            };
+            if env_hot_active != prev_env_hot {
+                if env_hot_active {
+                    warn!(
+                        "Ambient governor throttling ({:.1}C >= {:.1}C)",
+                        snap.env.temp_c, cfg.env_temp_limit
+                    );
+                } else {
+                    info!("Ambient governor cleared ({:.1}C)", snap.env.temp_c);
+                }
+            }
+            let now_hot = chip_hot || env_hot_active;
             if now_hot != was_hot {
                 THERMAL_THROTTLE.store(now_hot, Ordering::Relaxed);
-                if now_hot {
+                if chip_hot {
                     warn!("Thermal guard active ({:.1}C >= {}C)", snap.temp_c, cfg.temp_limit);
                 }
             }
             let was_hw_sleep = HW_THERMAL_SLEEP.load(Ordering::Relaxed);
-            let hw_sleep = cfg.temp_limit > 0
+            let chip_hw_sleep = cfg.temp_limit > 0
                 && snap.temp_c >= (cfg.temp_limit as f32) + if was_hw_sleep { 2.0 } else { 5.0 };
+            let hw_sleep = chip_hw_sleep || env_hot_active;
             if hw_sleep != was_hw_sleep {
                 HW_THERMAL_SLEEP.store(hw_sleep, Ordering::Relaxed);
             }
@@ -1772,7 +1885,6 @@ async fn main(spawner: Spawner) -> ! {
             snap.block_alert = block_alert_until.is_some();
             snap.currency = cfg.currency.clone();
             snap.coin = cfg.resolved_coin(snap.using_backup);
-            snap.env = read_env();
             snap.use_fahrenheit = cfg.use_fahrenheit;
             snap.mining_enabled = cfg.mining_enabled;
             snap.env_auto_cycle = cfg.env_auto_cycle;
@@ -1867,6 +1979,7 @@ async fn main(spawner: Spawner) -> ! {
                 screen_on,
                 ap_mode,
                 reset_reason,
+                &last_crash,
                 &mac_id,
                 rates,
                 pool_luck_pct,
@@ -1907,6 +2020,7 @@ async fn main(spawner: Spawner) -> ! {
             // Optional screen auto-cycle (Dash -> Env 1..5 -> Dash, or Env 1..5 continuously when mining is paused)
             let mut cycled_full = false;
             if cfg.env_auto_cycle
+                && !snap.env_pinned
                 && snap.env.connected
                 && screen_on
                 && !display.is_sleeping()
