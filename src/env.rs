@@ -1,0 +1,1021 @@
+//! Pure-`no_std` async I2C environmental sensor driver (BME688 / BME680 / BMP280) on `GPIO22`/`GPIO27`
+//! with automatic SDA/SCL swap fallback, Bosch datasheet calibration, daily min/max extremes,
+//! 3-hour barometric pressure trend + forecast, IAQ/VOC rating, dew point, altitude, and Open-Meteo QNH sync.
+
+use core::fmt::Write;
+use embassy_net::Stack;
+use embassy_net::tcp::TcpSocket;
+use embassy_time::{Duration, Instant, Timer};
+use embedded_io_async::Write as AsyncWrite;
+use esp_hal::delay::Delay;
+use esp_hal::gpio::{AnyPin, DriveMode, Level, Output, OutputConfig, Pull};
+use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+use esp_hal::peripherals::I2C0;
+use esp_hal::time::Rate;
+use heapless::String;
+use log::{info, warn};
+
+/// Detected environmental sensor type on the CYD I2C expansion bus (`GPIO22` / `GPIO27`).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum SensorKind {
+    #[default]
+    None,
+    Bme688,
+    Bme680,
+    Bmp280,
+}
+
+impl SensorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Bme688 => "BME688",
+            Self::Bme680 => "BME680",
+            Self::Bmp280 => "BMP280",
+        }
+    }
+
+    pub const fn has_humidity_gas(self) -> bool {
+        matches!(self, Self::Bme688 | Self::Bme680)
+    }
+}
+
+/// Live environmental telemetry snapshot shared across CYD UI, HTTP/SSE, Prometheus, and MQTT HA.
+#[derive(Clone, Copy)]
+pub struct EnvSnapshot {
+    pub connected: bool,
+    pub sensor: SensorKind,
+    pub i2c_addr: u8,
+    pub sda_pin: u8,
+    pub scl_pin: u8,
+    pub raw_temp_c: f32,
+    pub temp_c: f32,
+    pub humidity_pct: f32,
+    pub pressure_hpa: f32,
+    pub altitude_m: f32,
+    pub qnh_hpa: f32,
+    pub gas_kohm: f32,
+    pub iaq_score: u8,
+    pub dew_point_c: f32,
+    pub pressure_delta_3h: f32,
+    pub min_temp_c: f32,
+    pub max_temp_c: f32,
+    pub min_temp_hhmm: (u8, u8),
+    pub max_temp_hhmm: (u8, u8),
+    pub min_press_hpa: f32,
+    pub max_press_hpa: f32,
+    pub min_press_hhmm: (u8, u8),
+    pub max_press_hhmm: (u8, u8),
+    pub min_hum_pct: f32,
+    pub max_hum_pct: f32,
+    pub min_hum_hhmm: (u8, u8),
+    pub max_hum_hhmm: (u8, u8),
+    pub extremes_valid: bool,
+    pub extremes_has_time: bool,
+    pub qnh_synced: bool,
+    pub sample_count: u32,
+}
+
+impl Default for EnvSnapshot {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            sensor: SensorKind::None,
+            i2c_addr: 0,
+            sda_pin: 22,
+            scl_pin: 27,
+            raw_temp_c: 0.0,
+            temp_c: 0.0,
+            humidity_pct: 0.0,
+            pressure_hpa: 0.0,
+            altitude_m: 0.0,
+            qnh_hpa: 1013.25,
+            gas_kohm: 0.0,
+            iaq_score: 0,
+            dew_point_c: 0.0,
+            pressure_delta_3h: 0.0,
+            min_temp_c: 999.0,
+            max_temp_c: -999.0,
+            min_temp_hhmm: (0, 0),
+            max_temp_hhmm: (0, 0),
+            min_press_hpa: 9999.0,
+            max_press_hpa: 0.0,
+            min_press_hhmm: (0, 0),
+            max_press_hhmm: (0, 0),
+            min_hum_pct: 100.0,
+            max_hum_pct: 0.0,
+            min_hum_hhmm: (0, 0),
+            max_hum_hhmm: (0, 0),
+            extremes_valid: false,
+            extremes_has_time: false,
+            qnh_synced: false,
+            sample_count: 0,
+        }
+    }
+}
+
+/// 3-hour barometric pressure ring (36 × 5 min) + 24-hour temp/pressure sparkline rings (48 × 30 min).
+#[derive(Clone, Copy)]
+pub struct EnvHistory {
+    pub press_5m: [u16; 36],  // hPa * 10 (e.g. 10132 = 1013.2 hPa)
+    pub press_count: u8,
+    pub press_idx: u8,
+    pub temp_24h: [i16; 48],  // degC * 10 (e.g. 212 = 21.2 C)
+    pub press_24h: [u16; 48], // hPa * 10
+    pub spark_count: u8,
+    pub spark_idx: u8,
+}
+
+impl Default for EnvHistory {
+    fn default() -> Self {
+        Self {
+            press_5m: [0; 36],
+            press_count: 0,
+            press_idx: 0,
+            temp_24h: [0; 48],
+            press_24h: [0; 48],
+            spark_count: 0,
+            spark_idx: 0,
+        }
+    }
+}
+
+// --- Compact hardware-f32 transcendental helpers (no external libm crate) ---
+
+#[inline]
+fn ln_f32(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    let bits = x.to_bits();
+    let mut exp = ((bits >> 23) as i32) - 127;
+    let mut m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    if m > core::f32::consts::SQRT_2 {
+        m *= 0.5;
+        exp += 1;
+    }
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let ln_m = 2.0 * u * (1.0 + u2 * (1.0 / 3.0 + u2 * (0.2 + u2 * (1.0 / 7.0 + u2 / 9.0))));
+    (exp as f32) * core::f32::consts::LN_2 + ln_m
+}
+
+#[inline]
+fn exp_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 1.0;
+    }
+    let x = x.clamp(-80.0, 80.0);
+    let kf = x * core::f32::consts::LOG2_E;
+    let k = if kf >= 0.0 { (kf + 0.5) as i32 } else { (kf - 0.5) as i32 };
+    let r = x - (k as f32) * core::f32::consts::LN_2;
+    let er = 1.0
+        + r * (1.0
+            + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r / 720.0)))));
+    let scale = f32::from_bits(((k + 127).clamp(1, 254) as u32) << 23);
+    er * scale
+}
+
+#[inline]
+pub fn calculate_altitude_m(pressure_hpa: f32, qnh_hpa: f32) -> f32 {
+    if pressure_hpa <= 300.0 || qnh_hpa <= 800.0 {
+        return 0.0;
+    }
+    let ratio = (pressure_hpa / qnh_hpa).clamp(0.1, 2.0);
+    44_330.0 * (1.0 - exp_f32(0.1903 * ln_f32(ratio)))
+}
+
+#[inline]
+pub fn calculate_dew_point(temp_c: f32, humidity_pct: f32) -> f32 {
+    if humidity_pct <= 0.5 || humidity_pct > 100.0 {
+        return 0.0;
+    }
+    const A: f32 = 17.27;
+    const B: f32 = 237.7;
+    let alpha = ((A * temp_c) / (B + temp_c)) + ln_f32(humidity_pct / 100.0);
+    (B * alpha) / (A - alpha)
+}
+
+pub fn air_quality_score(gas_kohm: f32, humidity_pct: f32) -> u8 {
+    if gas_kohm <= 0.1 {
+        return 0;
+    }
+    let gas_score = (20.0 + ((gas_kohm - 20.0) * 80.0 / 230.0)).clamp(10.0, 100.0);
+    let hum_score = if humidity_pct < 40.0 {
+        100.0 - (40.0 - humidity_pct) * 1.5
+    } else if humidity_pct > 60.0 {
+        100.0 - (humidity_pct - 60.0) * 1.5
+    } else {
+        100.0
+    }
+    .clamp(0.0, 100.0);
+    (gas_score * 0.7 + hum_score * 0.3 + 0.5).clamp(0.0, 100.0) as u8
+}
+
+pub const fn air_quality_desc(gas_kohm: f32) -> &'static str {
+    if gas_kohm >= 200.0 {
+        "EXCELLENT"
+    } else if gas_kohm >= 100.0 {
+        "GOOD"
+    } else if gas_kohm >= 50.0 {
+        "MODERATE"
+    } else if gas_kohm >= 20.0 {
+        "POOR"
+    } else {
+        "VERY POOR"
+    }
+}
+
+pub const fn pressure_tendency_desc(delta_hpa: f32) -> &'static str {
+    if delta_hpa >= 1.5 {
+        "RISING FAST"
+    } else if delta_hpa >= 0.5 {
+        "RISING"
+    } else if delta_hpa <= -1.5 {
+        "FALLING FAST"
+    } else if delta_hpa <= -0.5 {
+        "FALLING"
+    } else {
+        "STEADY"
+    }
+}
+
+pub const fn weather_forecast_desc(pressure_hpa: f32, delta_hpa: f32) -> &'static str {
+    if pressure_hpa >= 1022.0 {
+        if delta_hpa >= 0.5 {
+            "VERY DRY / SUNNY"
+        } else if delta_hpa <= -0.5 {
+            "FAIR / DRY"
+        } else {
+            "SETTLED FAIR"
+        }
+    } else if pressure_hpa >= 1013.0 {
+        if delta_hpa >= 0.5 {
+            "IMPROVING"
+        } else if delta_hpa <= -0.5 {
+            "CHANGE / CLOUDS"
+        } else {
+            "FAIR / STABLE"
+        }
+    } else if pressure_hpa >= 1000.0 {
+        if delta_hpa >= 0.5 {
+            "CLEARING"
+        } else if delta_hpa <= -0.5 {
+            "RAIN / WINDY"
+        } else {
+            "UNSETTLED"
+        }
+    } else if delta_hpa <= -0.5 {
+        "STORM WARNING"
+    } else {
+        "RAIN / LOW PRES"
+    }
+}
+
+pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
+    let _ = write!(
+        out,
+        "{{\"connected\":{},\"sensor\":\"{}\",\"addr\":{},\"sda\":{},\"scl\":{},\"temp_c\":{:.2},\"raw_temp_c\":{:.2},\"humidity\":{:.1},\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"sealevel_hpa\":{:.2},\"qnh_synced\":{},\"gas_kohm\":{:.1},\"iaq\":{},\"iaq_desc\":\"{}\",\"dew_point_c\":{:.1},\"trend_3h\":{:.2},\"tendency\":\"{}\",\"forecast\":\"{}\",\"extremes\":{},\"min_temp_c\":{:.1},\"max_temp_c\":{:.1},\"min_press_hpa\":{:.1},\"max_press_hpa\":{:.1},\"min_hum\":{:.1},\"max_hum\":{:.1}}}",
+        e.connected,
+        e.sensor.as_str(),
+        e.i2c_addr,
+        e.sda_pin,
+        e.scl_pin,
+        e.temp_c,
+        e.raw_temp_c,
+        e.humidity_pct,
+        e.pressure_hpa,
+        e.altitude_m,
+        e.qnh_hpa,
+        e.qnh_hpa,
+        e.qnh_synced,
+        e.gas_kohm,
+        e.iaq_score,
+        air_quality_desc(e.gas_kohm),
+        e.dew_point_c,
+        e.pressure_delta_3h,
+        pressure_tendency_desc(e.pressure_delta_3h),
+        weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h),
+        e.extremes_valid,
+        if e.extremes_valid { e.min_temp_c } else { 0.0 },
+        if e.extremes_valid { e.max_temp_c } else { 0.0 },
+        if e.extremes_valid { e.min_press_hpa } else { 0.0 },
+        if e.extremes_valid { e.max_press_hpa } else { 0.0 },
+        if e.extremes_valid { e.min_hum_pct } else { 0.0 },
+        if e.extremes_valid { e.max_hum_pct } else { 0.0 },
+    );
+}
+
+// --- Bosch BME688 / BME680 exact calibration & compensation ---
+
+#[derive(Clone, Copy, Default)]
+struct Bme68xCalib {
+    par_t1: u16,
+    par_t2: i16,
+    par_t3: i8,
+    par_p1: u16,
+    par_p2: i16,
+    par_p3: i8,
+    par_p4: i16,
+    par_p5: i16,
+    par_p6: i8,
+    par_p7: i8,
+    par_p8: i16,
+    par_p9: i16,
+    par_p10: u8,
+    par_h1: u16,
+    par_h2: u16,
+    par_h3: i8,
+    par_h4: i8,
+    par_h5: i8,
+    par_h6: u8,
+    par_h7: i8,
+    par_gh1: i8,
+    par_gh2: i16,
+    par_gh3: i8,
+    res_heat_range: u8,
+    res_heat_val: i8,
+    range_sw_err: i8,
+    t_fine: f32,
+}
+
+impl Bme68xCalib {
+    fn from_bytes(c: &[u8; 42]) -> Self {
+        let u16_le = |lo: usize, hi: usize| u16::from_le_bytes([c[lo], c[hi]]);
+        let i16_le = |lo: usize, hi: usize| i16::from_le_bytes([c[lo], c[hi]]);
+        Self {
+            par_t1: u16_le(31, 32),
+            par_t2: i16_le(0, 1),
+            par_t3: c[2] as i8,
+            par_p1: u16_le(4, 5),
+            par_p2: i16_le(6, 7),
+            par_p3: c[8] as i8,
+            par_p4: i16_le(10, 11),
+            par_p5: i16_le(12, 13),
+            par_p6: c[15] as i8,
+            par_p7: c[14] as i8,
+            par_p8: i16_le(18, 19),
+            par_p9: i16_le(20, 21),
+            par_p10: c[22],
+            par_h1: ((c[25] as u16) << 4) | ((c[24] & 0x0F) as u16),
+            par_h2: ((c[23] as u16) << 4) | ((c[24] >> 4) as u16),
+            par_h3: c[26] as i8,
+            par_h4: c[27] as i8,
+            par_h5: c[28] as i8,
+            par_h6: c[29],
+            par_h7: c[30] as i8,
+            par_gh1: c[35] as i8,
+            par_gh2: i16_le(33, 34),
+            par_gh3: c[36] as i8,
+            res_heat_range: (c[39] & 0x30) >> 4,
+            res_heat_val: c[37] as i8,
+            range_sw_err: ((c[41] & 0xF0) as i8) >> 4,
+            t_fine: 0.0,
+        }
+    }
+
+    fn calc_temp(&mut self, temp_adc: u32) -> f32 {
+        let ta = temp_adc as f32;
+        let t1 = self.par_t1 as f32;
+        let var1 = ((ta / 16384.0) - (t1 / 1024.0)) * (self.par_t2 as f32);
+        let d = (ta / 131072.0) - (t1 / 8192.0);
+        let var2 = d * d * ((self.par_t3 as f32) * 16.0);
+        self.t_fine = var1 + var2;
+        self.t_fine / 5120.0
+    }
+
+    fn calc_pressure_hpa(&self, pres_adc: u32) -> f32 {
+        let mut var1 = (self.t_fine / 2.0) - 64000.0;
+        let mut var2 = var1 * var1 * ((self.par_p6 as f32) / 131072.0);
+        var2 += var1 * (self.par_p5 as f32) * 2.0;
+        var2 = (var2 / 4.0) + ((self.par_p4 as f32) * 65536.0);
+        var1 = (((self.par_p3 as f32) * var1 * var1 / 16384.0) + ((self.par_p2 as f32) * var1))
+            / 524288.0;
+        var1 = (1.0 + (var1 / 32768.0)) * (self.par_p1 as f32);
+        if (var1 as i32) == 0 {
+            return 0.0;
+        }
+        let mut p = ((1048576.0 - (pres_adc as f32)) - (var2 / 4096.0)) * 6250.0 / var1;
+        let v1 = (self.par_p9 as f32) * p * p / 2_147_483_648.0;
+        let v2 = p * ((self.par_p8 as f32) / 32768.0);
+        let p256 = p / 256.0;
+        let v3 = p256 * p256 * p256 * ((self.par_p10 as f32) / 131072.0);
+        p += (v1 + v2 + v3 + ((self.par_p7 as f32) * 128.0)) / 16.0;
+        p / 100.0
+    }
+
+    fn calc_humidity(&self, hum_adc: u16) -> f32 {
+        let tc = self.t_fine / 5120.0;
+        let var1 = (hum_adc as f32) - ((self.par_h1 as f32) * 16.0 + ((self.par_h3 as f32) / 2.0) * tc);
+        let var2 = var1
+            * ((self.par_h2 as f32) / 262144.0)
+            * (1.0
+                + ((self.par_h4 as f32) / 16384.0) * tc
+                + ((self.par_h5 as f32) / 1_048_576.0) * tc * tc);
+        let var3 = (self.par_h6 as f32) / 16384.0;
+        let var4 = (self.par_h7 as f32) / 2_097_152.0;
+        (var2 + (var3 + var4 * tc) * var2 * var2).clamp(0.0, 100.0)
+    }
+
+    fn calc_gas_high_kohm(gas_adc: u16, gas_range: u8) -> f32 {
+        let var1 = 262_144u32 >> (gas_range & 0x0F);
+        let var2 = 4096i32 + ((gas_adc as i32) - 512) * 3;
+        if var2 <= 0 {
+            return 0.0;
+        }
+        (1000.0 * (var1 as f32)) / (var2 as f32)
+    }
+
+    fn calc_gas_low_kohm(&self, gas_adc: u16, gas_range: u8) -> f32 {
+        const K1: [f32; 16] = [
+            0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -0.8, 0.0, 0.0, -0.2, -0.5, 0.0, -1.0, 0.0, 0.0,
+        ];
+        const K2: [f32; 16] = [
+            0.0, 0.0, 0.0, 0.0, 0.1, 0.7, 0.0, -0.8, -0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let r = (gas_range & 0x0F) as usize;
+        let var1 = 1340.0 + 5.0 * (self.range_sw_err as f32);
+        let var2 = var1 * (1.0 + K1[r] / 100.0);
+        let var3 = 1.0 + K2[r] / 100.0;
+        let denom = var3 * 0.000_000_125 * ((1u32 << r) as f32) * ((((gas_adc as f32) - 512.0) / var2) + 1.0);
+        if denom <= 0.0 {
+            0.0
+        } else {
+            (1.0 / denom) / 1000.0
+        }
+    }
+
+    fn calc_res_heat(&self, target_temp_c: u16, amb_temp_c: f32) -> u8 {
+        let t = (target_temp_c.min(400)) as f32;
+        let var1 = (self.par_gh1 as f32) / 16.0 + 49.0;
+        let var2 = ((self.par_gh2 as f32) / 32768.0) * 0.0005 + 0.00235;
+        let var3 = (self.par_gh3 as f32) / 1024.0;
+        let var4 = var1 * (1.0 + var2 * t);
+        let var5 = var4 + var3 * amb_temp_c;
+        let rh = 3.4
+            * ((var5
+                * (4.0 / (4.0 + (self.res_heat_range as f32)))
+                * (1.0 / (1.0 + (self.res_heat_val as f32) * 0.002)))
+                - 25.0);
+        rh.clamp(0.0, 255.0) as u8
+    }
+
+    fn calc_gas_wait(mut dur_ms: u16) -> u8 {
+        if dur_ms >= 0xFC0 {
+            return 0xFF;
+        }
+        let mut factor = 0u8;
+        while dur_ms > 0x3F {
+            dur_ms /= 4;
+            factor += 1;
+        }
+        (dur_ms as u8) + factor * 64
+    }
+}
+
+// --- Bosch BMP280 exact calibration & compensation ---
+
+#[derive(Clone, Copy, Default)]
+struct Bmp280Calib {
+    t1: u16,
+    t2: i16,
+    t3: i16,
+    p1: u16,
+    p2: i16,
+    p3: i16,
+    p4: i16,
+    p5: i16,
+    p6: i16,
+    p7: i16,
+    p8: i16,
+    p9: i16,
+    t_fine: f32,
+}
+
+impl Bmp280Calib {
+    fn from_bytes(b: &[u8; 24]) -> Self {
+        let u16_le = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+        let i16_le = |i: usize| i16::from_le_bytes([b[i], b[i + 1]]);
+        Self {
+            t1: u16_le(0),
+            t2: i16_le(2),
+            t3: i16_le(4),
+            p1: u16_le(6),
+            p2: i16_le(8),
+            p3: i16_le(10),
+            p4: i16_le(12),
+            p5: i16_le(14),
+            p6: i16_le(16),
+            p7: i16_le(18),
+            p8: i16_le(20),
+            p9: i16_le(22),
+            t_fine: 0.0,
+        }
+    }
+
+    fn calc_temp(&mut self, adc_t: i32) -> f32 {
+        let var1 = ((adc_t as f32) / 16384.0 - (self.t1 as f32) / 1024.0) * (self.t2 as f32);
+        let d = (adc_t as f32) / 131072.0 - (self.t1 as f32) / 8192.0;
+        let var2 = d * d * (self.t3 as f32);
+        self.t_fine = var1 + var2;
+        self.t_fine / 5120.0
+    }
+
+    fn calc_pressure_hpa(&self, adc_p: i32) -> f32 {
+        let mut var1 = self.t_fine / 2.0 - 64000.0;
+        let mut var2 = var1 * var1 * (self.p6 as f32) / 32768.0;
+        var2 += var1 * (self.p5 as f32) * 2.0;
+        var2 = (var2 / 4.0) + ((self.p4 as f32) * 65536.0);
+        var1 = ((self.p3 as f32) * var1 * var1 / 524288.0 + (self.p2 as f32) * var1) / 524288.0;
+        var1 = (1.0 + var1 / 32768.0) * (self.p1 as f32);
+        if var1 == 0.0 {
+            return 0.0;
+        }
+        let mut p = 1_048_576.0 - (adc_p as f32);
+        p = (p - (var2 / 4096.0)) * 6250.0 / var1;
+        let v1 = (self.p9 as f32) * p * p / 2_147_483_648.0;
+        let v2 = p * (self.p8 as f32) / 32768.0;
+        p += (v1 + v2 + (self.p7 as f32)) / 16.0;
+        p / 100.0
+    }
+}
+
+enum ActiveSensor {
+    Bme68x {
+        addr: u8,
+        kind: SensorKind,
+        calib: Bme68xCalib,
+    },
+    Bmp280 {
+        addr: u8,
+        calib: Bmp280Calib,
+    },
+}
+
+async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSensor> {
+    for addr in [0x76u8, 0x77u8] {
+        let mut id = [0u8; 1];
+        if i2c.write_read_async(addr, &[0xD0], &mut id).await.is_err() {
+            continue;
+        }
+        match id[0] {
+            0x61 => {
+                // Soft-reset BME68x and wait 10 ms
+                let _ = i2c.write_async(addr, &[0xE0, 0xB6]).await;
+                Timer::after(Duration::from_millis(10)).await;
+                let mut var = [0u8; 1];
+                let _ = i2c.write_read_async(addr, &[0xF0], &mut var).await;
+                let kind = if var[0] == 0x01 {
+                    SensorKind::Bme688
+                } else {
+                    SensorKind::Bme680
+                };
+                let mut coeff = [0u8; 42];
+                if i2c.write_read_async(addr, &[0x8A], &mut coeff[0..23]).await.is_err()
+                    || i2c.write_read_async(addr, &[0xE1], &mut coeff[23..37]).await.is_err()
+                    || i2c.write_read_async(addr, &[0x00], &mut coeff[37..42]).await.is_err()
+                {
+                    continue;
+                }
+                let calib = Bme68xCalib::from_bytes(&coeff);
+                // Configure oversampling matching altitemp: H=2x, T=8x, P=4x, IIR=3, heater 320C/150ms
+                let _ = i2c.write_async(addr, &[0x72, 0x02]).await; // ctrl_hum: osrs_h = 2x
+                let _ = i2c.write_async(addr, &[0x75, 0x08]).await; // config: filter = 3 (010 << 2)
+                let rh = calib.calc_res_heat(320, 25.0);
+                let gw = Bme68xCalib::calc_gas_wait(150);
+                let _ = i2c.write_async(addr, &[0x5A, rh]).await; // res_heat_0
+                let _ = i2c.write_async(addr, &[0x64, gw]).await; // gas_wait_0
+                let _ = i2c.write_async(addr, &[0x70, 0x00]).await; // ctrl_gas_0: heater ON
+                let run_gas = if kind == SensorKind::Bme688 { 0x20 } else { 0x10 };
+                let _ = i2c.write_async(addr, &[0x71, run_gas]).await; // ctrl_gas_1: run_gas + nb_conv=0
+                return Some(ActiveSensor::Bme68x { addr, kind, calib });
+            }
+            0x58 => {
+                let mut raw = [0u8; 24];
+                if i2c.write_read_async(addr, &[0x88], &mut raw).await.is_err() {
+                    continue;
+                }
+                let calib = Bmp280Calib::from_bytes(&raw);
+                // Normal mode: osrs_t=2x, osrs_p=16x, standby=500ms, filter=16x
+                let _ = i2c.write_async(addr, &[0xF5, (0x04 << 5) | (0x04 << 2)]).await;
+                let _ = i2c.write_async(addr, &[0xF4, (0x02 << 5) | (0x05 << 2) | 0x03]).await;
+                return Some(ActiveSensor::Bmp280 { addr, calib });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Fetch local Mean Sea-Level pressure (QNH, hPa) from Open-Meteo over plain HTTP (zero TLS RAM).
+pub async fn fetch_qnh_hpa(stack: Stack<'static>, lat: f32, lon: f32) -> Option<f32> {
+    if !stack.is_link_up() || (lat == 0.0 && lon == 0.0) {
+        return None;
+    }
+    let _gate = crate::TLS_GATE.lock().await;
+    let ip = crate::resolve_host(stack, "api.open-meteo.com").await?;
+    let mut rx = crate::https::try_alloc_vec(1024, 0u8)?;
+    let mut tx = crate::https::try_alloc_vec(256, 0u8)?;
+    let mut body = crate::https::try_alloc_vec(1024, 0u8)?;
+    let mut sock = TcpSocket::new(stack, &mut rx, &mut tx);
+    sock.set_timeout(Some(Duration::from_secs(8)));
+    if embassy_time::with_timeout(Duration::from_secs(6), sock.connect((ip, 80)))
+        .await
+        .ok()?
+        .is_err()
+    {
+        return None;
+    }
+    let mut req: String<256> = String::new();
+    let _ = write!(
+        req,
+        "GET /v1/forecast?latitude={:.4}&longitude={:.4}&current=pressure_msl HTTP/1.0\r\nHost: api.open-meteo.com\r\nConnection: close\r\n\r\n",
+        lat, lon
+    );
+    if sock.write_all(req.as_bytes()).await.is_err() {
+        return None;
+    }
+    let mut total = 0usize;
+    while total < body.len() {
+        match embassy_time::with_timeout(Duration::from_secs(6), sock.read(&mut body[total..])).await
+        {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => total += n,
+            Ok(Err(_)) => break,
+        }
+    }
+    let text = core::str::from_utf8(&body[..total]).ok()?;
+    let idx = text.find("\"current\":{")?;
+    let tail = &text[idx..];
+    let p_idx = tail.find("\"pressure_msl\"")?;
+    let after = tail[p_idx + 14..].trim_start_matches(|c: char| c == ':' || c.is_ascii_whitespace());
+    let end = after
+        .bytes()
+        .position(|b| !(b.is_ascii_digit() || b == b'.' || b == b'-'))
+        .unwrap_or(after.len());
+    let val = crate::parse_f64_ascii(&after[..end])? as f32;
+    (val.is_finite() && (850.0..=1100.0).contains(&val)).then_some(val)
+}
+
+/// Pulse 9 open-drain SCL clocks + STOP on `(sda, scl)` to release any I2C slave left holding
+/// SDA low across an ESP32 software reset mid-transaction.
+fn recover_i2c_bus(sda_pin: AnyPin<'static>, scl_pin: AnyPin<'static>) {
+    let od = OutputConfig::default()
+        .with_drive_mode(DriveMode::OpenDrain)
+        .with_pull(Pull::Up);
+    let mut sda = Output::new(sda_pin, Level::High, od);
+    let mut scl = Output::new(scl_pin, Level::High, od);
+    let d = Delay::new();
+    d.delay_micros(10);
+    for _ in 0..9 {
+        scl.set_low();
+        d.delay_micros(10);
+        scl.set_high();
+        d.delay_micros(10);
+    }
+    // STOP condition: SDA low -> SCL high -> SDA high
+    scl.set_low();
+    d.delay_micros(5);
+    sda.set_low();
+    d.delay_micros(10);
+    scl.set_high();
+    d.delay_micros(10);
+    sda.set_high();
+    d.delay_micros(10);
+}
+
+/// Async environmental sensor task on `I2C0` (`GPIO22` / `GPIO27` with automatic SDA/SCL swap).
+/// Exits cleanly into deep idle if no BME688/BME680/BMP280 is attached (zero overhead on plain miners).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_env_sensor_task<C, T, F, Q, R>(
+    i2c0: I2C0<'static>,
+    pin_a: AnyPin<'static>,
+    pin_b: AnyPin<'static>,
+    stack: Stack<'static>,
+    get_cfg: C,
+    get_local_day_hhmm: T,
+    take_qnh_req: Q,
+    take_reset_ext: R,
+    mut on_update: F,
+) where
+    C: Fn() -> (f32, f32, bool, f32, f32), // (env_temp_offset, qnh_hpa, auto_qnh, lat, lon)
+    T: Fn() -> Option<(i32, u8, u8)>,      // (local_day_index, hh, mm)
+    Q: Fn() -> bool,
+    R: Fn() -> bool,
+    F: FnMut(EnvSnapshot, EnvHistory),
+{
+    let cfg_i2c = I2cConfig::default().with_frequency(Rate::from_khz(100));
+
+    // Drop initial handles so each retry + bus recovery can cleanly own I2C0 / GPIO22 / GPIO27 exclusively.
+    drop(i2c0);
+    drop(pin_a);
+    drop(pin_b);
+
+    let mut detected = None;
+    for attempt in 0..3u8 {
+        if attempt > 0 {
+            Timer::after(Duration::from_millis(120)).await;
+        }
+        // Clear any stuck slave in either pin orientation before probing.
+        recover_i2c_bus(
+            AnyPin::from(unsafe { esp_hal::peripherals::GPIO22::steal() }),
+            AnyPin::from(unsafe { esp_hal::peripherals::GPIO27::steal() }),
+        );
+        recover_i2c_bus(
+            AnyPin::from(unsafe { esp_hal::peripherals::GPIO27::steal() }),
+            AnyPin::from(unsafe { esp_hal::peripherals::GPIO22::steal() }),
+        );
+        Timer::after(Duration::from_millis(5)).await;
+
+        let mut bus = I2c::new(unsafe { I2C0::steal() }, cfg_i2c)
+            .expect("I2C0 init")
+            .with_sda(unsafe { esp_hal::peripherals::GPIO22::steal() })
+            .with_scl(unsafe { esp_hal::peripherals::GPIO27::steal() })
+            .into_async();
+        if let Some(s) = probe_bus(&mut bus).await {
+            detected = Some((bus, s, 22u8, 27u8));
+            break;
+        }
+        drop(bus);
+
+        let mut bus2 = I2c::new(unsafe { I2C0::steal() }, cfg_i2c)
+            .expect("I2C0 swap init")
+            .with_sda(unsafe { esp_hal::peripherals::GPIO27::steal() })
+            .with_scl(unsafe { esp_hal::peripherals::GPIO22::steal() })
+            .into_async();
+        if let Some(s) = probe_bus(&mut bus2).await {
+            detected = Some((bus2, s, 27u8, 22u8));
+            break;
+        }
+        drop(bus2);
+    }
+
+    let Some((mut i2c, mut sensor, sda_pin, scl_pin)) = detected else {
+        info!("Env sensor: none detected on GPIO22/27 (mining-only mode)");
+        loop {
+            Timer::after(Duration::from_secs(3600)).await;
+        }
+    };
+
+    let (kind, addr) = match &sensor {
+        ActiveSensor::Bme68x { addr, kind, .. } => (*kind, *addr),
+        ActiveSensor::Bmp280 { addr, .. } => (SensorKind::Bmp280, *addr),
+    };
+    info!(
+        "Env sensor detected: {} at 0x{:02X} (SDA=GPIO{}, SCL=GPIO{})",
+        kind.as_str(),
+        addr,
+        sda_pin,
+        scl_pin
+    );
+
+    let mut snap = EnvSnapshot {
+        connected: true,
+        sensor: kind,
+        i2c_addr: addr,
+        sda_pin,
+        scl_pin,
+        ..EnvSnapshot::default()
+    };
+    let mut hist = EnvHistory::default();
+    let mut last_press_sample = Instant::now();
+    let mut last_spark_sample = Instant::now();
+    let mut last_qnh_attempt: Option<Instant> = None;
+    let mut qnh_retry_secs: u64 = 60;
+    let mut live_qnh: Option<f32> = None;
+    let mut last_local_day: Option<i32> = None;
+
+    loop {
+        let (temp_off, cfg_qnh, auto_qnh, lat, lon) = get_cfg();
+        let qnh = if auto_qnh {
+            live_qnh.unwrap_or(if (850.0..=1100.0).contains(&cfg_qnh) {
+                cfg_qnh
+            } else {
+                1013.25
+            })
+        } else if (850.0..=1100.0).contains(&cfg_qnh) {
+            cfg_qnh
+        } else {
+            1013.25
+        };
+
+        // Optional Open-Meteo QNH sync (after first sample so telemetry appears immediately, then every 30 min, 60s retry on failure, or manual trigger)
+        let manual_qnh = take_qnh_req();
+        let qnh_due = manual_qnh
+            || (snap.sample_count > 0
+                && auto_qnh
+                && stack.is_link_up()
+                && last_qnh_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(qnh_retry_secs)));
+        if qnh_due && stack.is_link_up() {
+            last_qnh_attempt = Some(Instant::now());
+            if let Some(p_msl) = fetch_qnh_hpa(stack, lat, lon).await {
+                live_qnh = Some(p_msl);
+                snap.qnh_hpa = p_msl;
+                snap.qnh_synced = true;
+                qnh_retry_secs = 1800;
+                info!("Env QNH synced (Open-Meteo): {:.2} hPa", p_msl);
+            } else {
+                qnh_retry_secs = 60;
+                if manual_qnh {
+                    warn!("Env QNH sync failed");
+                }
+            }
+        }
+
+        if take_reset_ext() {
+            snap.extremes_valid = false;
+            snap.extremes_has_time = false;
+            snap.min_temp_c = 999.0;
+            snap.max_temp_c = -999.0;
+            snap.min_temp_hhmm = (0, 0);
+            snap.max_temp_hhmm = (0, 0);
+            snap.min_press_hpa = 9999.0;
+            snap.max_press_hpa = 0.0;
+            snap.min_press_hhmm = (0, 0);
+            snap.max_press_hhmm = (0, 0);
+            snap.min_hum_pct = 100.0;
+            snap.max_hum_pct = 0.0;
+            snap.min_hum_hhmm = (0, 0);
+            snap.max_hum_hhmm = (0, 0);
+        }
+
+        // Non-blocking sensor sample (2 s cadence)
+        let reading: Option<(f32, f32, f32, f32)> = match &mut sensor {
+            ActiveSensor::Bme68x { addr, kind, calib } => {
+                // Trigger forced measurement: osrs_t=8x (4<<5), osrs_p=4x (3<<2), mode=forced (1)
+                let ctrl_meas = (4u8 << 5) | (3u8 << 2) | 0x01;
+                if i2c.write_async(*addr, &[0x74, ctrl_meas]).await.is_ok() {
+                    // Wait asynchronously while Core 0 keeps SW mining & serving HTTP!
+                    Timer::after(Duration::from_millis(200)).await;
+                    let mut buf = [0u8; 17];
+                    if i2c.write_read_async(*addr, &[0x1D], &mut buf).await.is_ok()
+                        && (buf[0] & 0x80) != 0
+                    {
+                        let adc_p = ((buf[2] as u32) << 12) | ((buf[3] as u32) << 4) | ((buf[4] as u32) >> 4);
+                        let adc_t = ((buf[5] as u32) << 12) | ((buf[6] as u32) << 4) | ((buf[7] as u32) >> 4);
+                        let adc_h = ((buf[8] as u16) << 8) | (buf[9] as u16);
+                        let raw_t = calib.calc_temp(adc_t);
+                        let pres = calib.calc_pressure_hpa(adc_p);
+                        let hum = calib.calc_humidity(adc_h);
+                        let gas_kohm = if *kind == SensorKind::Bme688 {
+                            let valid = (buf[16] & 0x30) == 0x30;
+                            if valid {
+                                let g_adc = ((buf[15] as u16) << 2) | ((buf[16] as u16) >> 6);
+                                Bme68xCalib::calc_gas_high_kohm(g_adc, buf[16] & 0x0F)
+                            } else {
+                                snap.gas_kohm
+                            }
+                        } else {
+                            let valid = (buf[14] & 0x30) == 0x30;
+                            if valid {
+                                let g_adc = ((buf[13] as u16) << 2) | ((buf[14] as u16) >> 6);
+                                calib.calc_gas_low_kohm(g_adc, buf[14] & 0x0F)
+                            } else {
+                                snap.gas_kohm
+                            }
+                        };
+                        Some((raw_t, pres, hum, gas_kohm))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            ActiveSensor::Bmp280 { addr, calib } => {
+                let mut buf = [0u8; 6];
+                if i2c.write_read_async(*addr, &[0xF7], &mut buf).await.is_ok() {
+                    let adc_p = (((buf[0] as u32) << 12) | ((buf[1] as u32) << 4) | ((buf[2] as u32) >> 4)) as i32;
+                    let adc_t = (((buf[3] as u32) << 12) | ((buf[4] as u32) << 4) | ((buf[5] as u32) >> 4)) as i32;
+                    let raw_t = calib.calc_temp(adc_t);
+                    let pres = calib.calc_pressure_hpa(adc_p);
+                    Some((raw_t, pres, 0.0, 0.0))
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some((raw_t, pres, hum, gas_kohm)) = reading
+            && raw_t.is_finite()
+            && pres.is_finite()
+            && hum.is_finite()
+            && (-45.0..=105.0).contains(&raw_t)
+            && (300.0..=1200.0).contains(&pres)
+        {
+            let tc = raw_t + temp_off;
+            let (has_time, hhmm) = if let Some((day, hh, mm)) = get_local_day_hhmm() {
+                if last_local_day.is_some_and(|prev| prev != day) {
+                    snap.extremes_valid = false;
+                    snap.extremes_has_time = false;
+                    snap.min_temp_c = 999.0;
+                    snap.max_temp_c = -999.0;
+                    snap.min_press_hpa = 9999.0;
+                    snap.max_press_hpa = 0.0;
+                    snap.min_hum_pct = 100.0;
+                    snap.max_hum_pct = 0.0;
+                }
+                last_local_day = Some(day);
+                (true, (hh, mm))
+            } else {
+                (false, (0, 0))
+            };
+
+            snap.connected = true;
+            snap.raw_temp_c = raw_t;
+            snap.temp_c = tc;
+            snap.pressure_hpa = pres;
+            snap.qnh_hpa = qnh;
+            snap.altitude_m = calculate_altitude_m(pres, qnh);
+            snap.humidity_pct = hum;
+            snap.gas_kohm = gas_kohm;
+            snap.iaq_score = if snap.sensor.has_humidity_gas() {
+                air_quality_score(gas_kohm, hum)
+            } else {
+                0
+            };
+            snap.dew_point_c = if snap.sensor.has_humidity_gas() {
+                calculate_dew_point(tc, hum)
+            } else {
+                0.0
+            };
+            snap.sample_count = snap.sample_count.wrapping_add(1);
+
+            if !snap.extremes_valid || tc < snap.min_temp_c {
+                snap.min_temp_c = tc;
+                snap.min_temp_hhmm = hhmm;
+            }
+            if !snap.extremes_valid || tc > snap.max_temp_c {
+                snap.max_temp_c = tc;
+                snap.max_temp_hhmm = hhmm;
+            }
+            if !snap.extremes_valid || pres < snap.min_press_hpa {
+                snap.min_press_hpa = pres;
+                snap.min_press_hhmm = hhmm;
+            }
+            if !snap.extremes_valid || pres > snap.max_press_hpa {
+                snap.max_press_hpa = pres;
+                snap.max_press_hhmm = hhmm;
+            }
+            if snap.sensor.has_humidity_gas() {
+                if !snap.extremes_valid || hum < snap.min_hum_pct {
+                    snap.min_hum_pct = hum;
+                    snap.min_hum_hhmm = hhmm;
+                }
+                if !snap.extremes_valid || hum > snap.max_hum_pct {
+                    snap.max_hum_pct = hum;
+                    snap.max_hum_hhmm = hhmm;
+                }
+            }
+            if has_time {
+                snap.extremes_has_time = true;
+            }
+            snap.extremes_valid = true;
+
+            // Record 5-minute pressure trend samples (36 × 5m = 3h window)
+            let p10 = (pres * 10.0 + 0.5).clamp(0.0, 65535.0) as u16;
+            let t10 = (tc * 10.0 + if tc >= 0.0 { 0.5 } else { -0.5 }).clamp(-500.0, 1200.0) as i16;
+            if hist.press_count == 0 {
+                hist.press_5m.fill(p10);
+                hist.press_count = 1;
+                hist.press_idx = 1;
+                last_press_sample = Instant::now();
+            } else if last_press_sample.elapsed() >= Duration::from_secs(300) {
+                last_press_sample = Instant::now();
+                let idx = (hist.press_idx as usize) % 36;
+                hist.press_5m[idx] = p10;
+                hist.press_idx = ((idx + 1) % 36) as u8;
+                if hist.press_count < 36 {
+                    hist.press_count += 1;
+                }
+            }
+            // Record 30-minute sparkline samples (48 × 30m = 24h window)
+            if hist.spark_count == 0 {
+                hist.temp_24h[0] = t10;
+                hist.press_24h[0] = p10;
+                hist.spark_count = 1;
+                hist.spark_idx = 1;
+                last_spark_sample = Instant::now();
+            } else if last_spark_sample.elapsed() >= Duration::from_secs(1800) {
+                last_spark_sample = Instant::now();
+                let idx = (hist.spark_idx as usize) % 48;
+                hist.temp_24h[idx] = t10;
+                hist.press_24h[idx] = p10;
+                hist.spark_idx = ((idx + 1) % 48) as u8;
+                if hist.spark_count < 48 {
+                    hist.spark_count += 1;
+                }
+            }
+            let oldest_p = if hist.press_count < 36 {
+                hist.press_5m[0] as f32 / 10.0
+            } else {
+                hist.press_5m[(hist.press_idx as usize) % 36] as f32 / 10.0
+            };
+            snap.pressure_delta_3h = pres - oldest_p;
+
+            on_update(snap, hist);
+        }
+
+        Timer::after(Duration::from_millis(1800)).await;
+    }
+}

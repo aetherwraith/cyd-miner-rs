@@ -5,12 +5,12 @@
 use core::fmt::Write;
 use embedded_graphics::{
     mono_font::{
+        MonoFont, MonoTextStyle,
         ascii::{FONT_10X20, FONT_6X10, FONT_7X13_BOLD, FONT_9X15_BOLD},
-        MonoTextStyle,
     },
     pixelcolor::Rgb565,
     prelude::*,
-    primitives::{PrimitiveStyle, Rectangle, RoundedRectangle},
+    primitives::{Line, PrimitiveStyle, Rectangle, RoundedRectangle, Triangle},
     text::{Alignment, Baseline, Text},
 };
 use heapless::String;
@@ -43,8 +43,51 @@ pub fn dim_rgb565(c: Rgb565) -> Rgb565 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ScreenTab {
     Dash,
+    Env,
     Bench,
     Info,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvPage {
+    #[default]
+    Overview,
+    Temperature,
+    Barometer,
+    Extremes,
+    Clock,
+}
+
+impl EnvPage {
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::Overview => 1,
+            Self::Temperature => 2,
+            Self::Barometer => 3,
+            Self::Extremes => 4,
+            Self::Clock => 5,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Overview => Self::Temperature,
+            Self::Temperature => Self::Barometer,
+            Self::Barometer => Self::Extremes,
+            Self::Extremes => Self::Clock,
+            Self::Clock => Self::Overview,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Overview => Self::Clock,
+            Self::Temperature => Self::Overview,
+            Self::Barometer => Self::Temperature,
+            Self::Extremes => Self::Barometer,
+            Self::Clock => Self::Extremes,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -100,6 +143,14 @@ pub struct UiSnapshot {
     pub auto_brightness: bool,
     pub hw_false_hits: u32,
     pub reset_reason: &'static str,
+    pub env: crate::env::EnvSnapshot,
+    pub env_page: EnvPage,
+    pub env_auto_cycle: bool,
+    pub env_cycle_secs: u16,
+    pub env_temp_offset: f32,
+    pub clock_dt: Option<(i32, u8, u8, u8, u8, u8, u8)>,
+    pub use_fahrenheit: bool,
+    pub mining_enabled: bool,
 }
 
 impl Default for UiSnapshot {
@@ -164,6 +215,14 @@ impl Default for UiSnapshot {
             auto_brightness: true,
             hw_false_hits: 0,
             reset_reason: "unknown",
+            env: crate::env::EnvSnapshot::default(),
+            env_page: EnvPage::Overview,
+            env_auto_cycle: false,
+            env_cycle_secs: 10,
+            env_temp_offset: 0.0,
+            clock_dt: None,
+            use_fahrenheit: false,
+            mining_enabled: true,
         }
     }
 }
@@ -285,12 +344,17 @@ pub fn draw_ota_progress<D: DrawTarget<Color = Rgb565>>(
 }
 
 /// Draw the full 320x240 frame (used on boot and tab switch).
-pub fn draw_full<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+pub fn draw_full<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+    env_hist: &crate::env::EnvHistory,
+) -> Result<(), D::Error> {
     disp.clear(BG)?;
     draw_header(disp, snap)?;
     match snap.tab {
         ScreenTab::Dash if snap.ap_mode => draw_ap_setup(disp, snap)?,
-        ScreenTab::Dash => draw_dash(disp, snap)?,
+        ScreenTab::Dash => draw_dash(disp, snap, env_hist)?,
+        ScreenTab::Env => draw_env(disp, snap, env_hist)?,
         ScreenTab::Bench => draw_bench(disp, snap)?,
         ScreenTab::Info => draw_info(disp, snap)?,
     }
@@ -314,6 +378,8 @@ fn draw_header_status<D: DrawTarget<Color = Rgb565>>(
             ("SETUP", AMBER)
         } else if snap.thermal_throttle {
             ("HOT!", AMBER)
+        } else if !snap.mining_enabled && snap.env.connected {
+            ("ENV", CYAN)
         } else if snap.pool_connected {
             if snap.using_backup {
                 ("BKUP", AMBER)
@@ -363,6 +429,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     snap: &UiSnapshot,
     prev: Option<&UiSnapshot>,
+    env_hist: &crate::env::EnvHistory,
 ) -> Result<(), D::Error> {
     let hdr_worker_dirty = prev.map_or(false, |p| p.worker != snap.worker || p.accent != snap.accent);
     if hdr_worker_dirty {
@@ -372,6 +439,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
             p.safe_mode != snap.safe_mode
                 || p.ap_mode != snap.ap_mode
                 || p.thermal_throttle != snap.thermal_throttle
+                || p.mining_enabled != snap.mining_enabled
+                || p.env.connected != snap.env.connected
                 || p.pool_connected != snap.pool_connected
                 || p.using_backup != snap.using_backup
                 || p.wifi_connected != snap.wifi_connected
@@ -384,7 +453,11 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
             draw_header_status(disp, snap, !pill_dirty)?;
         }
     }
-    if prev.map_or(false, |p| p.pool_host != snap.pool_host || p.accent != snap.accent) {
+    if prev.map_or(false, |p| {
+        p.pool_host != snap.pool_host
+            || p.accent != snap.accent
+            || p.env.connected != snap.env.connected
+    }) {
         draw_footer(disp, snap)?;
     }
 
@@ -627,6 +700,27 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 draw_bench_values(disp, snap)?;
             }
         }
+        ScreenTab::Env => {
+            let env_dirty = prev.map_or(true, |p| {
+                p.env.sample_count != snap.env.sample_count
+                    || p.env.connected != snap.env.connected
+                    || p.env.qnh_synced != snap.env.qnh_synced
+                    || (p.env.qnh_hpa - snap.env.qnh_hpa).abs() >= 0.05
+                    || p.env_page != snap.env_page
+                    || p.env_auto_cycle != snap.env_auto_cycle
+                    || p.use_fahrenheit != snap.use_fahrenheit
+                    || p.accent != snap.accent
+                    || (snap.env_page == EnvPage::Clock
+                        && (p.clock_dt != snap.clock_dt
+                            || p.uptime_secs != snap.uptime_secs
+                            || (p.total_khs - snap.total_khs).abs() >= 1.0
+                            || p.shares_ok != snap.shares_ok
+                            || p.mining_enabled != snap.mining_enabled))
+            });
+            if env_dirty {
+                draw_env_values(disp, snap, env_hist)?;
+            }
+        }
         ScreenTab::Info => {
             let info_dirty = prev.map_or(true, |p| {
                 p.hostname != snap.hostname
@@ -715,7 +809,11 @@ fn draw_card<D: DrawTarget<Color = Rgb565>>(
     .draw(disp)
 }
 
-fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+fn draw_dash<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+    env_hist: &crate::env::EnvHistory,
+) -> Result<(), D::Error> {
     // Hero Hashrate Card (y: 34..120) with left accent bar
     draw_card(disp, 6, 34, 308, 86)?;
     fill_rect(disp, 7, 42, 3, 70, snap.accent)?;
@@ -735,7 +833,853 @@ fn draw_dash<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> 
     Text::new("BEST DIFF", Point::new(119, 141), lbl_style).draw(disp)?;
     Text::new("JOBS / IP", Point::new(224, 141), lbl_style).draw(disp)?;
 
-    draw_update_diff(disp, snap, None)
+    draw_update_diff(disp, snap, None, env_hist)
+}
+
+/// 2x integer-scaled bitmap text adapter (zero extra font flash bytes).
+struct Scale2xTarget<'a, D> {
+    inner: &'a mut D,
+    origin: Point,
+}
+
+impl<D: DrawTarget<Color = Rgb565>> OriginDimensions for Scale2xTarget<'_, D> {
+    fn size(&self) -> Size {
+        Size::new(320, 240)
+    }
+}
+
+impl<D: DrawTarget<Color = Rgb565>> DrawTarget for Scale2xTarget<'_, D> {
+    type Color = Rgb565;
+    type Error = D::Error;
+
+    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Pixel<Self::Color>>,
+    {
+        for Pixel(pt, col) in pixels {
+            let x = self.origin.x + pt.x * 2;
+            let y = self.origin.y + pt.y * 2;
+            fill_rect(self.inner, x, y, 2, 2, col)?;
+        }
+        Ok(())
+    }
+}
+
+fn draw_text_2x_centered<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    text: &str,
+    cx: i32,
+    top_y: i32,
+    font: &MonoFont<'_>,
+    col: Rgb565,
+) -> Result<(), D::Error> {
+    let char_w = (font.character_size.width + font.character_spacing) as i32;
+    let total_w = (text.len() as i32) * char_w * 2;
+    let mut scaled = Scale2xTarget {
+        inner: disp,
+        origin: Point::new(cx - total_w / 2, top_y),
+    };
+    Text::with_baseline(text, Point::zero(), MonoTextStyle::new(font, col), Baseline::Top)
+        .draw(&mut scaled)?;
+    Ok(())
+}
+
+fn format_page_badge(page: EnvPage, auto: bool, out: &mut String<12>) {
+    out.clear();
+    if auto {
+        let _ = write!(out, "{}/5 AUTO", page.index());
+    } else {
+        let _ = write!(out, "{}/5", page.index());
+    }
+}
+
+fn draw_env_sparkline<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    pts: &[i32],
+    min_span: i32,
+    col: Rgb565,
+    label_lo: &str,
+    label_hi: &str,
+) -> Result<(), D::Error> {
+    RoundedRectangle::with_equal_corners(
+        Rectangle::new(Point::new(x, y), Size::new(w, h)),
+        Size::new(4, 4),
+    )
+    .into_styled(
+        embedded_graphics::primitives::PrimitiveStyleBuilder::new()
+            .fill_color(CARD_TOP)
+            .stroke_color(CARD_BORDER)
+            .stroke_width(1)
+            .build(),
+    )
+    .draw(disp)?;
+
+    if pts.is_empty() {
+        return Ok(());
+    }
+    let mut lo = i32::MAX;
+    let mut hi = i32::MIN;
+    for &v in pts {
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    if hi - lo < min_span {
+        let mid = (lo + hi) / 2;
+        lo = mid - min_span / 2;
+        hi = lo + min_span;
+    }
+    let span = (hi - lo).max(1);
+    let px0 = x + 6;
+    let pw = (w as i32 - 12).max(2);
+    let py0 = y + 6;
+    let ph = (h as i32 - 12).max(2);
+
+    if pts.len() == 1 {
+        let py = py0 + ph / 2;
+        Line::new(Point::new(px0, py), Point::new(px0 + pw, py))
+            .into_styled(PrimitiveStyle::with_stroke(col, 1))
+            .draw(disp)?;
+    } else {
+        let n = pts.len() as i32 - 1;
+        for i in 0..(pts.len() - 1) {
+            let x0 = px0 + (i as i32) * pw / n;
+            let x1 = px0 + ((i + 1) as i32) * pw / n;
+            let y0 = py0 + ph - ((pts[i] - lo) * ph) / span;
+            let y1 = py0 + ph - ((pts[i + 1] - lo) * ph) / span;
+            Line::new(Point::new(x0, y0), Point::new(x1, y1))
+                .into_styled(PrimitiveStyle::with_stroke(col, 2))
+                .draw(disp)?;
+        }
+    }
+    let ms = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
+    Text::new(label_hi, Point::new(x + 4, y + 10), ms).draw(disp)?;
+    Text::new(label_lo, Point::new(x + 4, y + (h as i32) - 3), ms).draw(disp)?;
+    Ok(())
+}
+
+fn draw_env<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+    env_hist: &crate::env::EnvHistory,
+) -> Result<(), D::Error> {
+    let lbl_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
+    match snap.env_page {
+        EnvPage::Overview => {
+            draw_card(disp, 6, 34, 308, 86)?;
+            fill_rect(disp, 7, 42, 3, 70, snap.accent)?;
+            let mut hdr: String<24> = String::new();
+            if snap.env.connected {
+                let _ = write!(hdr, "{} ROOM", snap.env.sensor.as_str());
+            } else {
+                let _ = hdr.push_str("ENV SENSOR");
+            }
+            Text::new(hdr.as_str(), Point::new(16, 48), lbl_style).draw(disp)?;
+
+            draw_card(disp, 6, 126, 98, 70)?;
+            fill_rect(disp, 14, 127, 82, 2, EMERALD)?;
+            draw_card(disp, 111, 126, 98, 70)?;
+            fill_rect(disp, 119, 127, 82, 2, GOLD)?;
+            draw_card(disp, 216, 126, 98, 70)?;
+            fill_rect(disp, 224, 127, 82, 2, BLUE)?;
+
+            Text::new("HUMIDITY", Point::new(14, 141), lbl_style).draw(disp)?;
+            Text::new("PRESSURE", Point::new(119, 141), lbl_style).draw(disp)?;
+            Text::new("ALTITUDE", Point::new(224, 141), lbl_style).draw(disp)?;
+        }
+        EnvPage::Temperature => {
+            draw_card(disp, 6, 34, 308, 162)?;
+            fill_rect(disp, 7, 42, 3, 146, AMBER)?;
+            Text::new("TEMPERATURE & 24H TREND", Point::new(16, 48), lbl_style).draw(disp)?;
+        }
+        EnvPage::Barometer => {
+            draw_card(disp, 6, 34, 308, 162)?;
+            fill_rect(disp, 7, 42, 3, 146, CYAN)?;
+            Text::new("BAROMETER & FORECAST", Point::new(16, 48), lbl_style).draw(disp)?;
+            // Static 970..1050 hPa color zones (x=20..300, w=280)
+            // 970..1000 (105px), 1000..1013 (46px), 1013..1022 (31px), 1022..1050 (98px)
+            fill_rect(disp, 20, 143, 105, 6, AMBER)?;
+            fill_rect(disp, 125, 143, 46, 6, GOLD)?;
+            fill_rect(disp, 171, 143, 31, 6, BLUE)?;
+            fill_rect(disp, 202, 143, 98, 6, EMERALD)?;
+        }
+        EnvPage::Extremes => {
+            draw_card(disp, 6, 34, 308, 50)?;
+            fill_rect(disp, 7, 40, 3, 38, AMBER)?;
+            Text::new("DAILY TEMPERATURE", Point::new(16, 47), lbl_style).draw(disp)?;
+
+            draw_card(disp, 6, 90, 308, 50)?;
+            fill_rect(disp, 7, 96, 3, 38, CYAN)?;
+            Text::new("DAILY PRESSURE", Point::new(16, 103), lbl_style).draw(disp)?;
+
+            draw_card(disp, 6, 146, 308, 50)?;
+            fill_rect(disp, 7, 152, 3, 38, EMERALD)?;
+            Text::new(
+                if snap.env.sensor.has_humidity_gas() {
+                    "DAILY HUMIDITY"
+                } else {
+                    "ALTITUDE & QNH"
+                },
+                Point::new(16, 159),
+                lbl_style,
+            )
+            .draw(disp)?;
+        }
+        EnvPage::Clock => {
+            draw_card(disp, 6, 34, 308, 162)?;
+            fill_rect(disp, 7, 42, 3, 146, snap.accent)?;
+            Text::new("CLOCK & ROOM", Point::new(16, 48), lbl_style).draw(disp)?;
+            fill_rect(disp, 18, 146, 284, 1, CARD_BORDER)?;
+        }
+    }
+    draw_env_values(disp, snap, env_hist)
+}
+
+fn draw_env_values<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+    env_hist: &crate::env::EnvHistory,
+) -> Result<(), D::Error> {
+    match snap.env_page {
+        EnvPage::Overview => draw_env_overview_values(disp, snap),
+        EnvPage::Temperature => draw_env_temp_values(disp, snap, env_hist),
+        EnvPage::Barometer => draw_env_baro_values(disp, snap, env_hist),
+        EnvPage::Extremes => draw_env_extremes_values(disp, snap),
+        EnvPage::Clock => draw_env_clock_values(disp, snap),
+    }
+}
+
+fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+) -> Result<(), D::Error> {
+    let e = &snap.env;
+    let disp_temp = |c: f32| if snap.use_fahrenheit { c * 1.8 + 32.0 } else { c };
+    let unit = if snap.use_fahrenheit { "F" } else { "C" };
+
+    // Top-right QNH + page indicator
+    fill_rect(disp, 125, 38, 185, 14, CARD_BG)?;
+    let mut q_str: String<30> = String::new();
+    let _ = write!(
+        q_str,
+        "QNH {:.1}{} | 1/5{}",
+        e.qnh_hpa,
+        if e.qnh_synced { "*" } else { "" },
+        if snap.env_auto_cycle { " A" } else { "" }
+    );
+    Text::with_alignment(
+        q_str.as_str(),
+        Point::new(306, 48),
+        MonoTextStyle::new(&FONT_6X10, GOLD),
+        Alignment::Right,
+    )
+    .draw(disp)?;
+
+    // Hero temperature + dew point / extremes
+    fill_rect(disp, 14, 54, 294, 60, CARD_BG)?;
+    if !e.connected {
+        Text::new(
+            "No sensor",
+            Point::new(16, 82),
+            MonoTextStyle::new(&FONT_10X20, TEXT_MUTED),
+        )
+        .draw(disp)?;
+        return Ok(());
+    }
+
+    let mut t_str: String<16> = String::new();
+    let _ = write!(t_str, "{:.1} {}", disp_temp(e.temp_c), unit);
+    Text::new(
+        t_str.as_str(),
+        Point::new(16, 82),
+        MonoTextStyle::new(&FONT_10X20, TEXT_PRIMARY),
+    )
+    .draw(disp)?;
+
+    let mut sub: String<30> = String::new();
+    if e.extremes_valid {
+        let _ = write!(
+            sub,
+            "L:{:.1} H:{:.1}{}",
+            disp_temp(e.min_temp_c),
+            disp_temp(e.max_temp_c),
+            unit
+        );
+    } else if e.sensor.has_humidity_gas() {
+        let _ = write!(sub, "Dew {:.1}{}", disp_temp(e.dew_point_c), unit);
+    }
+    Text::new(
+        sub.as_str(),
+        Point::new(16, 102),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+    )
+    .draw(disp)?;
+
+    // Right side of hero card: IAQ / Gas / Forecast
+    if e.sensor.has_humidity_gas() {
+        let iaq_col = if e.iaq_score >= 70 {
+            EMERALD
+        } else if e.iaq_score >= 45 {
+            GOLD
+        } else {
+            AMBER
+        };
+        let mut iaq_s: String<22> = String::new();
+        let _ = write!(
+            iaq_s,
+            "IAQ {} {}",
+            e.iaq_score,
+            crate::env::air_quality_desc(e.gas_kohm)
+        );
+        Text::with_alignment(
+            crate::prefix_chars(&iaq_s, 18),
+            Point::new(306, 72),
+            MonoTextStyle::new(&FONT_7X13_BOLD, iaq_col),
+            Alignment::Right,
+        )
+        .draw(disp)?;
+
+        let mut g_s: String<26> = String::new();
+        let _ = write!(
+            g_s,
+            "Gas {:.1}k | Dew {:.1}{}",
+            e.gas_kohm,
+            disp_temp(e.dew_point_c),
+            unit
+        );
+        Text::with_alignment(
+            g_s.as_str(),
+            Point::new(306, 90),
+            MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+            Alignment::Right,
+        )
+        .draw(disp)?;
+    }
+
+    let fc = crate::env::weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h);
+    Text::with_alignment(
+        fc,
+        Point::new(306, 108),
+        MonoTextStyle::new(&FONT_6X10, BLUE),
+        Alignment::Right,
+    )
+    .draw(disp)?;
+
+    // Card 1: Humidity
+    fill_rect(disp, 10, 146, 90, 44, CARD_BG)?;
+    let mut c1: String<14> = String::new();
+    let mut c1s: String<16> = String::new();
+    if e.sensor.has_humidity_gas() {
+        let _ = write!(c1, "{:.1}%", e.humidity_pct);
+        if e.extremes_valid {
+            let _ = write!(c1s, "L:{:.0} H:{:.0}%", e.min_hum_pct, e.max_hum_pct);
+        } else {
+            let _ = c1s.push_str("RH");
+        }
+    } else {
+        let _ = c1.push_str("--");
+        let _ = c1s.push_str("BMP280");
+    }
+    Text::new(
+        c1.as_str(),
+        Point::new(14, 168),
+        MonoTextStyle::new(&FONT_9X15_BOLD, TEXT_PRIMARY),
+    )
+    .draw(disp)?;
+    Text::new(
+        c1s.as_str(),
+        Point::new(14, 186),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+    )
+    .draw(disp)?;
+
+    // Card 2: Pressure
+    fill_rect(disp, 115, 146, 90, 44, CARD_BG)?;
+    let mut c2: String<14> = String::new();
+    let mut c2s: String<16> = String::new();
+    let _ = write!(c2, "{:.1}", e.pressure_hpa);
+    let _ = write!(c2s, "hPa {:+.1} 3h", e.pressure_delta_3h);
+    Text::new(
+        c2.as_str(),
+        Point::new(119, 168),
+        MonoTextStyle::new(&FONT_9X15_BOLD, TEXT_PRIMARY),
+    )
+    .draw(disp)?;
+    Text::new(
+        c2s.as_str(),
+        Point::new(119, 186),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+    )
+    .draw(disp)?;
+
+    // Card 3: Altitude
+    fill_rect(disp, 220, 146, 90, 44, CARD_BG)?;
+    let mut c3: String<14> = String::new();
+    let _ = write!(c3, "{:.0} m", e.altitude_m);
+    Text::new(
+        c3.as_str(),
+        Point::new(224, 168),
+        MonoTextStyle::new(&FONT_9X15_BOLD, TEXT_PRIMARY),
+    )
+    .draw(disp)?;
+    Text::new(
+        crate::prefix_chars(crate::env::pressure_tendency_desc(e.pressure_delta_3h), 14),
+        Point::new(224, 186),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+    )
+    .draw(disp)?;
+    Ok(())
+}
+
+fn draw_env_temp_values<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+    env_hist: &crate::env::EnvHistory,
+) -> Result<(), D::Error> {
+    let e = &snap.env;
+    fill_rect(disp, 210, 38, 100, 14, CARD_BG)?;
+    let mut badge: String<12> = String::new();
+    format_page_badge(EnvPage::Temperature, snap.env_auto_cycle, &mut badge);
+    Text::with_alignment(
+        badge.as_str(),
+        Point::new(306, 48),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        Alignment::Right,
+    )
+    .draw(disp)?;
+
+    fill_rect(disp, 14, 52, 294, 82, CARD_BG)?;
+    let to_disp = |c: f32| if snap.use_fahrenheit { c * 1.8 + 32.0 } else { c };
+    let (p_val, p_unit, s_val, s_unit) = if snap.use_fahrenheit {
+        (e.temp_c * 1.8 + 32.0, "F", e.temp_c, "C")
+    } else {
+        (e.temp_c, "C", e.temp_c * 1.8 + 32.0, "F")
+    };
+
+    let mut hero: String<16> = String::new();
+    let _ = write!(hero, "{:.1} {}", p_val, p_unit);
+    draw_text_2x_centered(disp, hero.as_str(), 160, 54, &FONT_10X20, AMBER)?;
+
+    let mut sec: String<16> = String::new();
+    let _ = write!(sec, "{:.1} {}", s_val, s_unit);
+    Text::with_alignment(
+        sec.as_str(),
+        Point::new(160, 110),
+        MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+
+    let mut stat: String<46> = String::new();
+    if e.extremes_valid && e.sensor.has_humidity_gas() {
+        let _ = write!(
+            stat,
+            "Min {:.1}{} | Max {:.1}{} | Dew {:.1}{}",
+            to_disp(e.min_temp_c),
+            p_unit,
+            to_disp(e.max_temp_c),
+            p_unit,
+            to_disp(e.dew_point_c),
+            p_unit
+        );
+    } else if e.extremes_valid {
+        let _ = write!(
+            stat,
+            "Min {:.1}{} | Max {:.1}{} | dT {:.1}{}",
+            to_disp(e.min_temp_c),
+            p_unit,
+            to_disp(e.max_temp_c),
+            p_unit,
+            to_disp(e.max_temp_c) - to_disp(e.min_temp_c),
+            p_unit
+        );
+    } else {
+        let _ = write!(stat, "Raw {:.2}C | Offset {:+.1}C", e.raw_temp_c, snap.env_temp_offset);
+    }
+    Text::with_alignment(
+        stat.as_str(),
+        Point::new(160, 128),
+        MonoTextStyle::new(&FONT_6X10, CYAN),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+
+    // Build chronological 24h temperature sparkline + live sample
+    let mut pts = [0i32; 49];
+    let cnt = (env_hist.spark_count as usize).min(48);
+    let start = if cnt < 48 {
+        0
+    } else {
+        (env_hist.spark_idx as usize) % 48
+    };
+    for (i, slot) in pts.iter_mut().enumerate().take(cnt) {
+        *slot = env_hist.temp_24h[(start + i) % 48] as i32;
+    }
+    let cur_t10 = (e.temp_c * 10.0 + if e.temp_c >= 0.0 { 0.5 } else { -0.5 }) as i32;
+    pts[cnt] = cur_t10;
+    let slice = &pts[..=cnt];
+    let mut lo = i32::MAX;
+    let mut hi = i32::MIN;
+    for &v in slice {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    let mut l_lo: String<12> = String::new();
+    let mut l_hi: String<12> = String::new();
+    let _ = write!(l_lo, "{:.1}{}", to_disp(lo as f32 / 10.0), p_unit);
+    let _ = write!(l_hi, "{:.1}{}", to_disp(hi as f32 / 10.0), p_unit);
+    draw_env_sparkline(disp, 16, 138, 288, 50, slice, 10, AMBER, l_lo.as_str(), l_hi.as_str())
+}
+
+fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+    env_hist: &crate::env::EnvHistory,
+) -> Result<(), D::Error> {
+    let e = &snap.env;
+    fill_rect(disp, 210, 38, 100, 14, CARD_BG)?;
+    let mut badge: String<12> = String::new();
+    format_page_badge(EnvPage::Barometer, snap.env_auto_cycle, &mut badge);
+    Text::with_alignment(
+        badge.as_str(),
+        Point::new(306, 48),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        Alignment::Right,
+    )
+    .draw(disp)?;
+
+    fill_rect(disp, 14, 51, 294, 82, CARD_BG)?;
+    let mut p_hero: String<18> = String::new();
+    let _ = write!(p_hero, "{:.1} hPa", e.pressure_hpa);
+    draw_text_2x_centered(disp, p_hero.as_str(), 160, 52, &FONT_9X15_BOLD, CYAN)?;
+
+    let mut units: String<36> = String::new();
+    let _ = write!(
+        units,
+        "{:.2} inHg  |  {:.1} mmHg",
+        e.pressure_hpa * 0.029529988,
+        e.pressure_hpa * 0.7500617
+    );
+    Text::with_alignment(
+        units.as_str(),
+        Point::new(160, 93),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+
+    // Forecast box (y=99..131)
+    RoundedRectangle::with_equal_corners(
+        Rectangle::new(Point::new(16, 99), Size::new(288, 32)),
+        Size::new(5, 5),
+    )
+    .into_styled(
+        embedded_graphics::primitives::PrimitiveStyleBuilder::new()
+            .fill_color(CARD_TOP)
+            .stroke_color(CARD_BORDER)
+            .stroke_width(1)
+            .build(),
+    )
+    .draw(disp)?;
+    let fc_col = if e.pressure_hpa >= 1022.0 {
+        EMERALD
+    } else if e.pressure_hpa >= 1013.0 {
+        BLUE
+    } else if e.pressure_hpa >= 1000.0 {
+        GOLD
+    } else {
+        AMBER
+    };
+    Text::with_alignment(
+        crate::env::weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h),
+        Point::new(160, 113),
+        MonoTextStyle::new(&FONT_7X13_BOLD, fc_col),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+    let mut tend: String<44> = String::new();
+    let _ = write!(
+        tend,
+        "{} ({:+.1} hPa/3h) | QNH {:.1}",
+        crate::env::pressure_tendency_desc(e.pressure_delta_3h),
+        e.pressure_delta_3h,
+        e.qnh_hpa
+    );
+    Text::with_alignment(
+        tend.as_str(),
+        Point::new(160, 126),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+
+    // Live white pointer above static 970..1050 hPa bar (y=135..143)
+    fill_rect(disp, 14, 134, 292, 9, CARD_BG)?;
+    let clamped = e.pressure_hpa.clamp(970.0, 1050.0);
+    let nx = 20 + (((clamped - 970.0) * 280.0) / 80.0) as i32;
+    Triangle::new(
+        Point::new(nx, 142),
+        Point::new(nx - 4, 135),
+        Point::new(nx + 4, 135),
+    )
+    .into_styled(PrimitiveStyle::with_fill(TEXT_PRIMARY))
+    .draw(disp)?;
+
+    // 24h Pressure sparkline (left) + altitude / range summary (right)
+    let mut pts = [0i32; 49];
+    let cnt = (env_hist.spark_count as usize).min(48);
+    let start = if cnt < 48 {
+        0
+    } else {
+        (env_hist.spark_idx as usize) % 48
+    };
+    for (i, slot) in pts.iter_mut().enumerate().take(cnt) {
+        *slot = env_hist.press_24h[(start + i) % 48] as i32;
+    }
+    pts[cnt] = (e.pressure_hpa * 10.0 + 0.5) as i32;
+    let slice = &pts[..=cnt];
+    let mut lo = i32::MAX;
+    let mut hi = i32::MIN;
+    for &v in slice {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    let mut l_lo: String<10> = String::new();
+    let mut l_hi: String<10> = String::new();
+    let _ = write!(l_lo, "{:.0}", lo as f32 / 10.0);
+    let _ = write!(l_hi, "{:.0}", hi as f32 / 10.0);
+    draw_env_sparkline(disp, 16, 154, 168, 36, slice, 15, CYAN, l_lo.as_str(), l_hi.as_str())?;
+
+    fill_rect(disp, 188, 154, 120, 36, CARD_BG)?;
+    let alt_ft = e.altitude_m * 3.28084;
+    let mut a_line: String<22> = String::new();
+    let _ = write!(a_line, "{:.0}m ({:.0}ft)", e.altitude_m, alt_ft);
+    Text::with_alignment(
+        a_line.as_str(),
+        Point::new(304, 168),
+        MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY),
+        Alignment::Right,
+    )
+    .draw(disp)?;
+    let mut r_line: String<22> = String::new();
+    if e.extremes_valid {
+        let _ = write!(r_line, "{:.1}-{:.1} hPa", e.min_press_hpa, e.max_press_hpa);
+    } else {
+        let _ = write!(r_line, "970 - 1050 hPa");
+    }
+    Text::with_alignment(
+        r_line.as_str(),
+        Point::new(304, 184),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        Alignment::Right,
+    )
+    .draw(disp)?;
+    Ok(())
+}
+
+fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+) -> Result<(), D::Error> {
+    let e = &snap.env;
+    let to_disp = |c: f32| if snap.use_fahrenheit { c * 1.8 + 32.0 } else { c };
+    let unit = if snap.use_fahrenheit { "F" } else { "C" };
+
+    fill_rect(disp, 210, 38, 100, 12, CARD_BG)?;
+    let mut badge: String<12> = String::new();
+    format_page_badge(EnvPage::Extremes, snap.env_auto_cycle, &mut badge);
+    Text::with_alignment(
+        badge.as_str(),
+        Point::new(306, 47),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        Alignment::Right,
+    )
+    .draw(disp)?;
+
+    let fmt_hm = |hm: (u8, u8), out: &mut String<8>| {
+        out.clear();
+        if e.extremes_has_time {
+            let _ = write!(out, "{:02}:{:02}", hm.0, hm.1);
+        } else {
+            let _ = out.push_str("--:--");
+        }
+    };
+
+    // Card 1: Temp extremes
+    fill_rect(disp, 14, 50, 294, 31, CARD_BG)?;
+    let mut t1: String<32> = String::new();
+    let mut t2: String<46> = String::new();
+    let mut h_lo: String<8> = String::new();
+    let mut h_hi: String<8> = String::new();
+    if e.extremes_valid {
+        let lo = to_disp(e.min_temp_c);
+        let hi = to_disp(e.max_temp_c);
+        let _ = write!(t1, "{:.1} - {:.1} {}", lo, hi, unit);
+        fmt_hm(e.min_temp_hhmm, &mut h_lo);
+        fmt_hm(e.max_temp_hhmm, &mut h_hi);
+        let _ = write!(t2, "Lo {} | Hi {} | dT {:.1}{}", h_lo, h_hi, (hi - lo).max(0.0), unit);
+    } else {
+        let _ = t1.push_str("--");
+    }
+    Text::new(t1.as_str(), Point::new(16, 65), MonoTextStyle::new(&FONT_9X15_BOLD, AMBER)).draw(disp)?;
+    Text::new(t2.as_str(), Point::new(16, 78), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED)).draw(disp)?;
+
+    // Card 2: Pressure extremes
+    fill_rect(disp, 14, 106, 294, 31, CARD_BG)?;
+    t1.clear();
+    t2.clear();
+    if e.extremes_valid {
+        let _ = write!(t1, "{:.1} - {:.1} hPa", e.min_press_hpa, e.max_press_hpa);
+        fmt_hm(e.min_press_hhmm, &mut h_lo);
+        fmt_hm(e.max_press_hhmm, &mut h_hi);
+        let _ = write!(
+            t2,
+            "Lo {} | Hi {} | dP {:.1} hPa",
+            h_lo,
+            h_hi,
+            (e.max_press_hpa - e.min_press_hpa).max(0.0)
+        );
+    } else {
+        let _ = t1.push_str("--");
+    }
+    Text::new(t1.as_str(), Point::new(16, 121), MonoTextStyle::new(&FONT_9X15_BOLD, CYAN)).draw(disp)?;
+    Text::new(t2.as_str(), Point::new(16, 134), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED)).draw(disp)?;
+
+    // Card 3: Humidity extremes (or Altitude/QNH on BMP280)
+    fill_rect(disp, 14, 162, 294, 31, CARD_BG)?;
+    t1.clear();
+    t2.clear();
+    if e.sensor.has_humidity_gas() && e.extremes_valid {
+        let _ = write!(t1, "{:.1}% - {:.1}%", e.min_hum_pct, e.max_hum_pct);
+        fmt_hm(e.min_hum_hhmm, &mut h_lo);
+        fmt_hm(e.max_hum_hhmm, &mut h_hi);
+        let _ = write!(
+            t2,
+            "Lo {} | Hi {} | dH {:.1}%",
+            h_lo,
+            h_hi,
+            (e.max_hum_pct - e.min_hum_pct).max(0.0)
+        );
+    } else {
+        let _ = write!(t1, "{:.0} m ({:.0} ft)", e.altitude_m, e.altitude_m * 3.28084);
+        let _ = write!(
+            t2,
+            "QNH {:.2} hPa ({})",
+            e.qnh_hpa,
+            if e.qnh_synced { "Open-Meteo" } else { "manual" }
+        );
+    }
+    Text::new(t1.as_str(), Point::new(16, 177), MonoTextStyle::new(&FONT_9X15_BOLD, EMERALD)).draw(disp)?;
+    Text::new(t2.as_str(), Point::new(16, 190), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED)).draw(disp)?;
+    Ok(())
+}
+
+fn draw_env_clock_values<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+) -> Result<(), D::Error> {
+    const DAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+
+    fill_rect(disp, 210, 38, 100, 14, CARD_BG)?;
+    let mut badge: String<12> = String::new();
+    format_page_badge(EnvPage::Clock, snap.env_auto_cycle, &mut badge);
+    Text::with_alignment(
+        badge.as_str(),
+        Point::new(306, 48),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        Alignment::Right,
+    )
+    .draw(disp)?;
+
+    fill_rect(disp, 14, 56, 294, 86, CARD_BG)?;
+    let mut t_str: String<12> = String::new();
+    let mut d_str: String<28> = String::new();
+    if let Some((y, m, d, wday, hh, mm, ss)) = snap.clock_dt {
+        let _ = write!(t_str, "{:02}:{:02}:{:02}", hh, mm, ss);
+        let dn = DAYS[(wday as usize).min(6)];
+        let mn = MONTHS[m.saturating_sub(1).min(11) as usize];
+        let _ = write!(d_str, "{}, {:02} {} {}", dn, d, mn, y);
+    } else {
+        let h = snap.uptime_secs / 3600;
+        let m = (snap.uptime_secs % 3600) / 60;
+        let s = snap.uptime_secs % 60;
+        let _ = write!(t_str, "{:02}:{:02}:{:02}", h, m, s);
+        let _ = d_str.push_str("SYNCING NTP...");
+    }
+    draw_text_2x_centered(disp, t_str.as_str(), 160, 62, &FONT_10X20, TEXT_PRIMARY)?;
+    Text::with_alignment(
+        d_str.as_str(),
+        Point::new(160, 128),
+        MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+
+    // Bottom room + mining strip (y=152..192)
+    fill_rect(disp, 14, 150, 294, 42, CARD_BG)?;
+    let e = &snap.env;
+    let disp_temp = if snap.use_fahrenheit {
+        e.temp_c * 1.8 + 32.0
+    } else {
+        e.temp_c
+    };
+    let unit = if snap.use_fahrenheit { "F" } else { "C" };
+    let mut l1: String<42> = String::new();
+    if e.sensor.has_humidity_gas() {
+        let _ = write!(
+            l1,
+            "{:.1}{} | {:.0}% | {:.1}hPa | IAQ {}",
+            disp_temp, unit, e.humidity_pct, e.pressure_hpa, e.iaq_score
+        );
+    } else {
+        let _ = write!(l1, "{:.1}{} | {:.1} hPa | {:.0}m", disp_temp, unit, e.pressure_hpa, e.altitude_m);
+    }
+    Text::with_alignment(
+        l1.as_str(),
+        Point::new(160, 166),
+        MonoTextStyle::new(&FONT_7X13_BOLD, TEXT_PRIMARY),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+
+    let mut l2: String<44> = String::new();
+    if snap.mining_enabled {
+        if snap.total_khs >= 1000.0 {
+            let _ = write!(
+                l2,
+                "{:.2} MH/s | Sh:{} | QNH {:.1}",
+                snap.total_khs / 1000.0,
+                snap.shares_ok,
+                e.qnh_hpa
+            );
+        } else {
+            let _ = write!(
+                l2,
+                "{:.0} KH/s | Sh:{} | QNH {:.1}",
+                snap.total_khs, snap.shares_ok, e.qnh_hpa
+            );
+        }
+    } else {
+        let _ = write!(l2, "Mining paused | QNH {:.1} hPa", e.qnh_hpa);
+    }
+    Text::with_alignment(
+        l2.as_str(),
+        Point::new(160, 184),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        Alignment::Center,
+    )
+    .draw(disp)?;
+    Ok(())
 }
 
 fn draw_bench<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
@@ -999,6 +1943,29 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
         let _ = write!(line, "IP  : {}", snap.ip_str);
         draw_info_line(disp, 134, line.as_str(), txt)?;
     }
+
+    if snap.env.connected {
+        fill_rect(disp, 14, 150, 292, 12, CARD_BG)?;
+        let mut el: String<52> = String::new();
+        let _ = write!(
+            el,
+            "Env:{} 0x{:02X} Off:{:+.1}C Cyc:{}",
+            snap.env.sensor.as_str(),
+            snap.env.i2c_addr,
+            snap.env_temp_offset,
+            if snap.env_auto_cycle {
+                snap.env_cycle_secs
+            } else {
+                0
+            }
+        );
+        Text::new(
+            crate::prefix_chars(&el, 48),
+            Point::new(16, 159),
+            MonoTextStyle::new(&FONT_6X10, CYAN),
+        )
+        .draw(disp)?;
+    }
     Ok(())
 }
 
@@ -1007,15 +1974,27 @@ fn draw_footer<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
     fill_rect(disp, 0, 205, 320, 35, CARD_TOP)?;
 
     let pool_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
-    Text::new(crate::prefix_chars(&snap.pool_host, 25), Point::new(8, 226), pool_style).draw(disp)?;
-
-    let tabs = [
-        (ScreenTab::Dash, "DASH", 174),
-        (ScreenTab::Bench, "BENCH", 222),
-        (ScreenTab::Info, "INFO", 270),
-    ];
-    for (tab, label, x) in tabs {
-        draw_pill_button(disp, x, 211, 44, 23, 5, label, snap.tab == tab, CARD_BG, snap.accent)?;
+    if snap.env.connected {
+        Text::new(crate::prefix_chars(&snap.pool_host, 19), Point::new(8, 226), pool_style).draw(disp)?;
+        let tabs = [
+            (ScreenTab::Dash, "DASH", 128),
+            (ScreenTab::Env, "ENV", 176),
+            (ScreenTab::Bench, "BNCH", 224),
+            (ScreenTab::Info, "INFO", 272),
+        ];
+        for (tab, label, x) in tabs {
+            draw_pill_button(disp, x, 211, 42, 23, 5, label, snap.tab == tab, CARD_BG, snap.accent)?;
+        }
+    } else {
+        Text::new(crate::prefix_chars(&snap.pool_host, 25), Point::new(8, 226), pool_style).draw(disp)?;
+        let tabs = [
+            (ScreenTab::Dash, "DASH", 174),
+            (ScreenTab::Bench, "BENCH", 222),
+            (ScreenTab::Info, "INFO", 270),
+        ];
+        for (tab, label, x) in tabs {
+            draw_pill_button(disp, x, 211, 44, 23, 5, label, snap.tab == tab, CARD_BG, snap.accent)?;
+        }
     }
     Ok(())
 }

@@ -1,9 +1,20 @@
 //! Low-level ESP32 hardware helpers: TSENS thermal ADC, reset-reason telemetry, and `rtc_fast` boot guard.
 
+use core::fmt::Write;
 use esp_hal::delay::Delay;
 use esp_hal::rtc_cntl::SocResetReason;
 use esp_hal::rtc_cntl::reset_reason;
 use esp_hal::system::Cpu;
+use heapless::String;
+
+/// 12-character lowercase hex base MAC address (matches AltiTemp `device_id` / Wotcha `sensorId`).
+pub fn device_mac_id() -> String<12> {
+    let mut out: String<12> = String::new();
+    for b in esp_hal::efuse::base_mac_address().as_bytes() {
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
 
 const FORCE_AP_TOKEN: u32 = 0xCAFE_A901;
 const BOOT_LOOP_TOKEN: u32 = 0xDEAD_C4D0;

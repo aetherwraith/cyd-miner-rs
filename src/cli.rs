@@ -10,6 +10,7 @@ pub struct CliStatus {
     pub shares_rej: u32,
     pub best_diff: f64,
     pub reset_reason: &'static str,
+    pub env: crate::env::EnvSnapshot,
 }
 
 #[derive(Default)]
@@ -35,8 +36,9 @@ fn say_fmt(args: core::fmt::Arguments<'_>) {
 
 const HELP_TEXT: &str = concat!(
     "Commands (quote args containing spaces):\n",
-    "  status | save | calibrate | reboot\n",
+    "  status | env | save | calibrate | reboot\n",
     "  set wifi <ssid> <password>\n",
+    "  set mining <on|off> | set qnh <hpa|auto> | set envoffset <-20..20> | set cycle <on|off> [secs]\n",
     "  set pool <host> <port> <wallet> [worker]\n",
     "  set backup <host> <port> [user] [pw] [sdiff]\n",
     "  set hostname <name> | set currency <gbp|usd|eur> | set coin <auto|btc|bch>\n",
@@ -60,6 +62,33 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
     };
     match cmd {
         "help" | "?" => say(HELP_TEXT),
+        "env" => {
+            let e = &st.env;
+            if e.connected {
+                say_fmt(format_args!(
+                    "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) Gas={:.1}kOhm IAQ={}({}) Dew={:.1}C 3h={:+.2}hPa Mining={}",
+                    e.sensor.as_str(),
+                    e.i2c_addr,
+                    e.sda_pin,
+                    e.scl_pin,
+                    e.temp_c,
+                    e.raw_temp_c,
+                    e.humidity_pct,
+                    e.pressure_hpa,
+                    e.altitude_m,
+                    e.qnh_hpa,
+                    e.qnh_synced,
+                    e.gas_kohm,
+                    e.iaq_score,
+                    crate::env::air_quality_desc(e.gas_kohm),
+                    e.dew_point_c,
+                    e.pressure_delta_3h,
+                    cfg.mining_enabled
+                ));
+            } else {
+                say("Env sensor: not detected");
+            }
+        }
         "status" => {
             let dot = if cfg.worker.is_empty() { "" } else { "." };
             say_fmt(format_args!(
@@ -81,6 +110,53 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
             ));
         }
         "set" => match next_arg() {
+            Some("mining") => match next_arg().and_then(parse_bool_flag) {
+                Some(en) => {
+                    cfg.mining_enabled = en;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: mining_enabled={}", en));
+                }
+                None => say("ERR: usage: set mining <on|off>"),
+            },
+            Some("qnh") => match next_arg() {
+                Some(v) if v.eq_ignore_ascii_case("auto") => {
+                    cfg.auto_qnh = true;
+                    fx.config_dirty = true;
+                    say("OK: auto_qnh=true");
+                }
+                Some(v) => match v.parse::<f32>() {
+                    Ok(hpa) if (850.0..=1100.0).contains(&hpa) => {
+                        cfg.qnh_hpa = hpa;
+                        cfg.auto_qnh = false;
+                        fx.config_dirty = true;
+                        say_fmt(format_args!("OK: qnh_hpa={:.2} (manual)", hpa));
+                    }
+                    _ => say("ERR: qnh must be 850..1100 or 'auto'"),
+                },
+                None => say("ERR: usage: set qnh <hpa|auto>"),
+            },
+            Some("envoffset") => match next_arg().and_then(|v| v.parse::<f32>().ok()) {
+                Some(off) if (-20.0..=20.0).contains(&off) => {
+                    cfg.env_temp_offset = off;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: env_temp_offset={:.2}C", off));
+                }
+                _ => say("ERR: usage: set envoffset <-20..20>"),
+            },
+            Some("cycle") => match next_arg().and_then(parse_bool_flag) {
+                Some(en) => {
+                    cfg.env_auto_cycle = en;
+                    if let Some(s) = next_arg().and_then(|v| v.parse::<u16>().ok()) {
+                        cfg.env_cycle_secs = s.clamp(3, 300);
+                    }
+                    fx.config_dirty = true;
+                    say_fmt(format_args!(
+                        "OK: env_auto_cycle={} interval={}s",
+                        cfg.env_auto_cycle, cfg.env_cycle_secs
+                    ));
+                }
+                None => say("ERR: usage: set cycle <on|off> [3-300]"),
+            },
             Some("wifi") => {
                 if let (Some(ssid), Some(pw)) = (next_arg(), next_arg()) {
                     if ssid.len() > cfg.ssid.capacity() || pw.len() > cfg.wifi_pw.capacity() {

@@ -42,8 +42,10 @@ const NVS_PAGE_STATE_FULL: u32 = 0xFFFF_FFFC;
 const NVS_PAGE_STATE_FREEING: u32 = 0xFFFF_FFF8;
 
 const NVS_TYPE_U8: u8 = 0x01;
+const NVS_TYPE_U16: u8 = 0x02;
 const NVS_TYPE_U32: u8 = 0x04;
 const NVS_TYPE_U64: u8 = 0x08;
+const NVS_TYPE_STR: u8 = 0x21;
 const NVS_TYPE_BLOB: u8 = 0x41;
 const NVS_TYPE_BLOB_DATA: u8 = 0x42;
 
@@ -894,32 +896,229 @@ fn find_legacy_partitions<F: FlashRead>(flash: &mut F) -> ((u32, u32), (u32, u32
     )
 }
 
-/// Detect and migrate `NerdMiner-Modded` SPIFFS `/config.json` and NVS `"state"` stats on first boot.
+/// Scan ESP-IDF NVS for `nvs.net80211` Wi-Fi credentials (`sta.ssid`/`sta.pswd`) and/or
+/// legacy `AltiTemp` Preferences (`altitemp` namespace), populating a `MinerConfig`.
+pub fn scan_nvs_altitemp_and_wifi<F: FlashRead>(
+    flash: &mut F,
+    nvs_off: u32,
+    nvs_len: u32,
+) -> Option<MinerConfig> {
+    let total_pages = ((nvs_len as usize) / NVS_PAGE_SIZE).min(NVS_MAX_PAGES);
+    if total_pages == 0 {
+        return None;
+    }
+
+    let mut words = [0u32; NVS_PAGE_SIZE / 4];
+    let mut pages: [(u32, u8); NVS_MAX_PAGES] = [(0, 0); NVS_MAX_PAGES];
+    let mut valid_count = 0usize;
+    let mut wifi_ns: Option<u8> = None;
+    let mut alti_ns: Option<u8> = None;
+
+    for p_idx in 0..total_pages {
+        let addr = nvs_off + (p_idx as u32) * (NVS_PAGE_SIZE as u32);
+        if !flash.read_words(addr, &mut words) {
+            continue;
+        }
+        let page = words_as_bytes(&words);
+        let Some(seq) = nvs_page_valid_seq(page) else {
+            continue;
+        };
+        pages[valid_count] = (seq, p_idx as u8);
+        valid_count += 1;
+        walk_nvs_written_items(page, |item, _| {
+            if item[0] == 0 && item[1] == NVS_TYPE_U8 && item[2] == 1 && nvs_item_crc_valid(item) {
+                let ns_name = cstr_bytes(&item[8..24]);
+                if ns_name == b"nvs.net80211" {
+                    wifi_ns = Some(item[24]);
+                } else if ns_name == b"altitemp" {
+                    alti_ns = Some(item[24]);
+                }
+            }
+        });
+    }
+    if valid_count == 0 || (wifi_ns.is_none() && alti_ns.is_none()) {
+        return None;
+    }
+    pages[..valid_count].sort_unstable_by_key(|&(seq, _)| seq);
+
+    let mut cfg = MinerConfig::default();
+    let mut net_ssid: String<32> = String::new();
+    let mut net_pw: String<64> = String::new();
+    let mut alti_ssid: String<32> = String::new();
+    let mut alti_pw: String<64> = String::new();
+    let mut found_any = false;
+
+    for &(_, p_idx) in &pages[..valid_count] {
+        let addr = nvs_off + (p_idx as u32) * (NVS_PAGE_SIZE as u32);
+        if !flash.read_words(addr, &mut words) {
+            continue;
+        }
+        let page = words_as_bytes(&words);
+        walk_nvs_written_items(page, |item, off| {
+            let ns = item[0];
+            if Some(ns) != wifi_ns && Some(ns) != alti_ns {
+                return;
+            }
+            if !nvs_item_crc_valid(item) {
+                return;
+            }
+            let dtype = item[1];
+            let span = item[2].max(1) as usize;
+            let key = cstr_bytes(&item[8..24]);
+
+            // Extract validated variable-length payload for STR/BLOB/BLOB_DATA
+            let var_payload = if matches!(dtype, NVS_TYPE_STR | NVS_TYPE_BLOB | NVS_TYPE_BLOB_DATA)
+                && span > 1
+            {
+                let data_size = u16_le(&item[24..26]) as usize;
+                let data_crc = u32_le(&item[28..32]);
+                let avail = (span - 1) * 32;
+                if data_size > 0 && data_size <= avail && off + 32 + data_size <= NVS_PAGE_SIZE {
+                    let payload = &page[off + 32..off + 32 + data_size];
+                    (esp_rom_crc32_le(0xFFFF_FFFF, payload) == data_crc).then_some(payload)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if Some(ns) == wifi_ns {
+                if let Some(payload) = var_payload {
+                    if key == b"sta.ssid" && payload.len() >= 4 {
+                        let slen = (u32_le(&payload[0..4]) as usize).min(payload.len() - 4).min(32);
+                        if slen > 0
+                            && let Ok(s) = core::str::from_utf8(&payload[4..4 + slen])
+                            && !s.trim_ascii().is_empty()
+                        {
+                            net_ssid = crate::hstr(s);
+                            found_any = true;
+                        }
+                    } else if key == b"sta.pswd"
+                        && let Ok(s) = core::str::from_utf8(cstr_bytes(payload))
+                    {
+                        net_pw = crate::hstr(s);
+                    }
+                }
+            } else if Some(ns) == alti_ns {
+                if let Some(payload) = var_payload {
+                    if dtype == NVS_TYPE_STR {
+                        if let Ok(s) = core::str::from_utf8(cstr_bytes(payload)) {
+                            match key {
+                                b"wifi_ssid" if !s.trim_ascii().is_empty() => {
+                                    alti_ssid = crate::hstr(s);
+                                    found_any = true;
+                                }
+                                b"wifi_pass" => alti_pw = crate::hstr(s),
+                                b"name" if !s.trim_ascii().is_empty() => {
+                                    let clean = MinerConfig::sanitize_hostname(s);
+                                    if !clean.is_empty() {
+                                        cfg.hostname = clean.clone();
+                                        cfg.worker = clean;
+                                        found_any = true;
+                                    }
+                                }
+                                b"tz" if !s.trim_ascii().is_empty() => {
+                                    cfg.timezone = crate::hstr(s.trim_ascii());
+                                    cfg.tz_offset_mins = 0;
+                                    found_any = true;
+                                }
+                                b"mqtt_host" => cfg.mqtt_host = crate::hstr(s.trim_ascii()),
+                                b"mqtt_user" => cfg.mqtt_user = crate::hstr(s),
+                                b"mqtt_pass" => cfg.mqtt_pass = crate::hstr(s),
+                                _ => {}
+                            }
+                        }
+                    } else if payload.len() == 4
+                        && let Ok(raw) = payload.try_into()
+                    {
+                        let v = f32::from_le_bytes(raw);
+                        if v.is_finite() {
+                            match key {
+                                b"t_offset" if (-20.0..=20.0).contains(&v) => cfg.env_temp_offset = v,
+                                b"sealevel" if (850.0..=1100.0).contains(&v) => cfg.qnh_hpa = v,
+                                b"qnh_lat" if (-90.0..=90.0).contains(&v) && v != 0.0 => cfg.latitude = v,
+                                b"qnh_lon" if (-180.0..=180.0).contains(&v) && v != 0.0 => cfg.longitude = v,
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if dtype == NVS_TYPE_U8 {
+                    let v = item[24];
+                    match key {
+                        b"invert" => cfg.invert_colors = v != 0,
+                        b"use_f" => cfg.use_fahrenheit = v != 0,
+                        b"rotation" => cfg.flip_display = v == 3,
+                        b"auto_bl" => cfg.auto_brightness = v != 0,
+                        b"man_bl" => cfg.brightness = scale_255_to_pct(v as i32, 1),
+                        b"auto_qnh" => cfg.auto_qnh = v != 0,
+                        b"auto_cycle" => cfg.env_auto_cycle = v != 0,
+                        b"mqtt_en" => cfg.mqtt_enabled = v != 0,
+                        _ => {}
+                    }
+                } else if dtype == NVS_TYPE_U16 {
+                    let v = u16_le(&item[24..26]);
+                    match key {
+                        b"mqtt_port" if v > 0 => cfg.mqtt_port = v,
+                        b"cycle_sec" if (3..=300).contains(&v) => cfg.env_cycle_secs = v,
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
+
+    if !alti_ssid.is_empty() {
+        cfg.ssid = alti_ssid;
+        cfg.wifi_pw = alti_pw;
+    } else if !net_ssid.is_empty() {
+        cfg.ssid = net_ssid;
+        cfg.wifi_pw = net_pw;
+    }
+
+    if !found_any || cfg.ssid.is_empty() {
+        return None;
+    }
+    Some(cfg)
+}
+
+/// Detect and migrate `NerdMiner-Modded` SPIFFS `/config.json` and NVS `"state"` stats,
+/// or fall back to ESP-IDF NVS `nvs.net80211` / `AltiTemp` Preferences on first boot.
 pub fn try_migrate_legacy_from<F: FlashRead>(flash: &mut F) -> Option<MinerConfig> {
     let ((spiffs_off, spiffs_len), (nvs_off, nvs_len)) = find_legacy_partitions(flash);
     // Scope 3 KB SPIFFS buffer before 4 KB NVS scan to save 3,072 B peak boot stack.
-    let (mut cfg, save_stats) = {
+    let spiffs_res = {
         let mut json_buf = [0u8; MAX_LEGACY_JSON_LEN];
-        let json = read_spiffs_config_json(flash, spiffs_off, spiffs_len, &mut json_buf)?;
-        parse_legacy_config_json(json)?
+        read_spiffs_config_json(flash, spiffs_off, spiffs_len, &mut json_buf)
+            .and_then(parse_legacy_config_json)
     };
 
-    if save_stats && let Some(stats) = scan_nvs_stats(flash, nvs_off, nvs_len) {
-        cfg.sync_stats(stats.best_diff, stats.shares_ok, stats.shares_rej, 0);
-        cfg.blocks_found = stats.blocks_found;
+    if let Some((mut cfg, save_stats)) = spiffs_res {
+        if save_stats && let Some(stats) = scan_nvs_stats(flash, nvs_off, nvs_len) {
+            cfg.sync_stats(stats.best_diff, stats.shares_ok, stats.shares_rej, 0);
+            cfg.blocks_found = stats.blocks_found;
+        }
+        info!(
+            "Migrated legacy NerdMiner config from SPIFFS@{:#x}: ssid='{}' worker='{}' accent=#{:06x} best_diff={:.4} shares={} blocks={}",
+            spiffs_off,
+            cfg.ssid,
+            cfg.worker,
+            cfg.accent_rgb & 0x00FF_FFFF,
+            cfg.best_diff,
+            cfg.shares_ok_total,
+            cfg.blocks_found,
+        );
+        return Some(cfg);
     }
 
-    info!(
-        "Migrated legacy NerdMiner config from SPIFFS@{:#x}: ssid='{}' worker='{}' accent=#{:06x} best_diff={:.4} shares={} blocks={}",
-        spiffs_off,
-        cfg.ssid,
-        cfg.worker,
-        cfg.accent_rgb & 0x00FF_FFFF,
-        cfg.best_diff,
-        cfg.shares_ok_total,
-        cfg.blocks_found,
-    );
-    Some(cfg)
+    if let Some(cfg) = scan_nvs_altitemp_and_wifi(flash, nvs_off, nvs_len) {
+        info!(
+            "Migrated WiFi/AltiTemp config from NVS@{:#x}: ssid='{}' host='{}' tz='{}' qnh={:.1} auto_qnh={}",
+            nvs_off, cfg.ssid, cfg.hostname, cfg.timezone, cfg.qnh_hpa, cfg.auto_qnh
+        );
+        return Some(cfg);
+    }
+    None
 }
 
 /// Convenience wrapper for hardware `Flash` boot path.

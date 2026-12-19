@@ -124,6 +124,21 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <button type="button" class="sec sm" onclick="rebootDev()">Retry Normal Boot</button>
   </div>
 </div>
+<div id="env_box" class="card" style="display:none;margin-bottom:14px">
+  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+    <b style="font-size:12px;color:var(--cyan);letter-spacing:.5px">ENVIRONMENT <span id="env_mod" style="color:var(--mut);font-weight:400"></span></b>
+    <div style="display:flex;gap:6px">
+      <button type="button" class="sec sm" onclick="syncQnh()">Sync QNH</button>
+      <button type="button" class="sec sm" onclick="resetExt()">Reset Min/Max</button>
+    </div>
+  </div>
+  <div class="grid" style="margin-bottom:0">
+    <div class="card"><div class="lbl">Room Temp</div><div class="val" id="e_tmp">--</div><div class="sub" id="e_ext">--</div></div>
+    <div class="card ok"><div class="lbl">Humidity &amp; IAQ</div><div class="val" id="e_hum">--</div><div class="sub" id="e_iaq">--</div></div>
+    <div class="card gold"><div class="lbl">Pressure</div><div class="val" id="e_prs">--</div><div class="sub" id="e_trd">--</div></div>
+    <div class="card blue"><div class="lbl">Altitude &amp; QNH</div><div class="val" id="e_alt">--</div><div class="sub" id="e_qnh">--</div></div>
+  </div>
+</div>
 <div class="grid">
   <div class="card">
     <div class="lbl">Hashrate <span id="sse_m" style="float:right;color:var(--ok);font-size:10px"></span></div>
@@ -206,6 +221,15 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_city">Location Preset (sets coords &amp; TZ)</label><select id="f_city" onchange="pickCity()"><option value="">Custom coordinates...</option></select></div>
     <div><label for="f_lat">Latitude</label><input id="f_lat" type="number" step="0.0001" onchange="syncCitySelect()"></div>
     <div><label for="f_lon">Longitude</label><input id="f_lon" type="number" step="0.0001" onchange="syncCitySelect()"></div>
+
+    <div class="sec-h"><span>Environmental Sensor &amp; Mining Control</span></div>
+    <div class="chk"><input id="f_min" type="checkbox" checked><label for="f_min" style="margin:0">Mining Enabled (disable for sensor-only / thermal test)</label></div>
+    <div><label for="f_eto">Env Temp Offset (&deg;C)</label><input id="f_eto" type="number" step="0.1" min="-20" max="20" value="0"></div>
+    <div><label for="f_qnh">Manual QNH Sea-Level (hPa)</label><input id="f_qnh" type="number" step="0.1" min="850" max="1100" value="1013.25"></div>
+    <div class="chk"><input id="f_aqn" type="checkbox" checked><label for="f_aqn" style="margin:0">Auto-Sync QNH (Open-Meteo)</label></div>
+    <div class="chk"><input id="f_fah" type="checkbox"><label for="f_fah" style="margin:0">Display Env Temp in &deg;F</label></div>
+    <div class="chk"><input id="f_cyc" type="checkbox"><label for="f_cyc" style="margin:0">Auto-Cycle Views (Dash + Env Pages)</label></div>
+    <div><label for="f_cys">Cycle Interval (secs, 3-300)</label><input id="f_cys" type="number" min="3" max="300" value="10"></div>
 
     <div class="sec-h"><span>Local Control Security (Optional)</span></div>
     <div class="chk"><input id="f_auth" type="checkbox"><label for="f_auth" style="margin:0">Require Password for Saves / OTA / Reboot</label></div>
@@ -301,6 +325,20 @@ function applyTel(d){
   const odds=fmtOdds(d.rate_khs,d.net_diff);
   $('ip').textContent=d.ip+(odds?' \u2022 '+odds:'');
   if(d.ip&&!$('fl_sub').value&&d.ip!=='--')$('fl_sub').value=d.ip.split('.').slice(0,3).join('.')+'.';
+  const eb=$('env_box');
+  if(d.env&&d.env.connected){
+    const e=d.env,uf=!!d.use_fahrenheit,ft=c=>uf?(c*1.8+32).toFixed(1)+'\u00b0F':c.toFixed(1)+'\u00b0C';
+    eb.style.display='';
+    $('env_mod').textContent=e.sensor+' (0x'+Number(e.addr||0).toString(16)+' GPIO'+e.sda+'/'+e.scl+')';
+    $('e_tmp').textContent=ft(e.temp_c);
+    $('e_ext').textContent=(e.extremes?'L:'+ft(e.min_temp_c)+' H:'+ft(e.max_temp_c)+' \u2022 ':'')+'Dew '+ft(e.dew_point_c);
+    $('e_hum').textContent=e.sensor==='BMP280'?'--':e.humidity.toFixed(1)+'%';
+    $('e_iaq').textContent=e.sensor==='BMP280'?'Temp/Baro only':'IAQ '+e.iaq+' ('+e.iaq_desc+') \u2022 '+e.gas_kohm.toFixed(1)+'k\u03a9';
+    $('e_prs').textContent=e.pressure_hpa.toFixed(1)+' hPa';
+    $('e_trd').textContent=(e.trend_3h>=0?'+':'')+e.trend_3h.toFixed(1)+' 3h \u2022 '+e.forecast;
+    $('e_alt').textContent=e.altitude_m.toFixed(0)+' m';
+    $('e_qnh').textContent='QNH '+e.qnh_hpa.toFixed(1)+' hPa'+(e.qnh_synced?' (Open-Meteo)':' (manual)')+' \u2022 '+e.tendency;
+  }else{eb.style.display='none';}
 }
 function setTok(){
   const t=prompt('Enter admin password/token (blank to clear):',localStorage.getItem('cyd_tok')||'');
@@ -395,8 +433,8 @@ function onSyncToggle(){
 function numOr(v,d){const n=parseFloat(v);return Number.isFinite(n)?n:d;}
 let hasAuth=false,lastBody=null,isImported=false;
 const SFIELDS=[['f_hn','hostname'],['f_ssid','ssid'],['f_bw','backup_wallet'],['f_bk','backup_worker'],['f_mqh','mqtt_host'],['f_mqt','mqtt_topic'],['f_mqu','mqtt_user'],['f_sip','static_ip'],['f_sgw','static_gw'],['f_smk','static_mask'],['f_sdn','static_dns']];
-const NFIELDS=[['f_sd','pool_suggest_diff',0,0,4294967295],['f_bsd','backup_suggest_diff',0,0,4294967295],['f_tz','tz_offset_mins',0,-720,840],['f_to','screen_timeout_mins',0,0,255],['f_br','brightness',25,1,100],['f_lb','led_brightness',40,1,100],['f_tl','temp_limit',85,0,95],['f_toff','temp_offset',0,-30,30],['f_nbr','night_brightness',8,0,100],['f_nf','night_fade_mins',30,0,120]];
-const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_nd','night_dim',false],['f_auth','auth_enabled',false]];
+const NFIELDS=[['f_sd','pool_suggest_diff',0,0,4294967295],['f_bsd','backup_suggest_diff',0,0,4294967295],['f_tz','tz_offset_mins',0,-720,840],['f_to','screen_timeout_mins',0,0,255],['f_br','brightness',25,1,100],['f_lb','led_brightness',40,1,100],['f_tl','temp_limit',85,0,95],['f_toff','temp_offset',0,-30,30],['f_nbr','night_brightness',8,0,100],['f_nf','night_fade_mins',30,0,120],['f_cys','env_cycle_secs',10,3,300]];
+const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_nd','night_dim',false],['f_auth','auth_enabled',false],['f_min','mining_enabled',true],['f_aqn','auto_qnh',true],['f_fah','use_fahrenheit',false],['f_cyc','env_auto_cycle',false]];
 function buildBody(){
   const acNum=parseInt($('f_ac').value.slice(1),16),lcNum=parseInt($('f_lc').value.slice(1),16);
   const clampP=(id,def)=>Math.min(65535,Math.max(1,numOr($(id).value,def)|0));
@@ -406,7 +444,9 @@ function buildBody(){
     mqtt_port:clampP('f_mqp',1883),timezone:$('f_tzs').value.trim()||'UTC0',
     led_mode:$('f_lm').value,led_color:Number.isFinite(lcNum)?lcNum:0xf2fe,
     accent_rgb:Number.isFinite(acNum)?acNum:0xf2fe,currency:$('f_cur').value,coin:$('f_coin').value,
-    latitude:numOr($('f_lat').value,51.5074),longitude:numOr($('f_lon').value,-0.1278)
+    latitude:numOr($('f_lat').value,51.5074),longitude:numOr($('f_lon').value,-0.1278),
+    env_temp_offset:Math.min(20,Math.max(-20,numOr($('f_eto').value,0))),
+    qnh_hpa:Math.min(1100,Math.max(850,numOr($('f_qnh').value,1013.25)))
   };
   SFIELDS.forEach(([id,k])=>b[k]=id==='f_ssid'?$('f_ssid').value:$(id).value.trim());
   NFIELDS.forEach(([id,k,def,lo,hi])=>{let v=Math.trunc(numOr($(id).value,def));if(lo!=null)v=Math.max(lo,v);if(hi!=null)v=Math.min(hi,v);b[k]=v;});
@@ -436,6 +476,7 @@ function fillForm(c,imported=false){
   $('f_lc').value=lcHex;
   $('f_cls').checked=(ac===lcHex);
   $('f_lat').value=c.latitude??51.5074;$('f_lon').value=c.longitude??-0.1278;
+  $('f_eto').value=c.env_temp_offset??0;$('f_qnh').value=c.qnh_hpa??1013.25;
   isImported=imported;
   if(!imported){hasAuth=!!c.auth_enabled;lastBody=buildBody();}
   syncCitySelect();
@@ -587,6 +628,8 @@ async function fleetCmd(ep){
   await Promise.all(fleet.map(d=>fetch('http://'+(d._ip||d.ip)+ep,{method:'POST',headers:h}).catch(()=>{})));
   $('fl_sum').textContent='Sent '+ep+' to '+fleet.length+' nodes';
 }
+async function syncQnh(){try{const r=await apiPost('/api/env/qnh');$('msg').textContent=r.ok?'QNH sync requested...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',2500);}
+async function resetExt(){try{const r=await apiPost('/api/env/reset_extremes');$('msg').textContent=r.ok?'Daily extremes reset':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',2500);}
 async function toggleScr(){try{const r=await apiPost('/api/screen');if(r.ok){const d=await r.json();$('scrBtn').textContent=d.screen_on?'Screen: ON':'Screen: OFF';}}catch(e){}}
 async function calTouch(){try{const r=await apiPost('/api/touch/calibrate');$('msg').textContent=r.ok?'Tap corners on CYD screen...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',4000);}
 async function ident(){try{const r=await apiPost('/api/identify');$('msg').textContent=r.ok?'Identifying 10s...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',2500);}

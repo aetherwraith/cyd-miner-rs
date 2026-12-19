@@ -141,6 +141,22 @@ fn civil_from_days(z: i64) -> (i32, u32, u32, u16, u8) {
     (year, m as u32, d as u32, yday, wday)
 }
 
+/// Convert local Unix timestamp seconds into `(year, month 1..=12, day 1..=31, wday 0=Sun..=6=Sat, hh, mm, ss)`.
+pub fn local_datetime(local_secs: i64) -> (i32, u8, u8, u8, u8, u8, u8) {
+    let days = local_secs.div_euclid(86_400);
+    let tod = local_secs.rem_euclid(86_400);
+    let (y, m, d, _, wday) = civil_from_days(days);
+    (
+        y,
+        m as u8,
+        d as u8,
+        wday,
+        (tod / 3600) as u8,
+        ((tod % 3600) / 60) as u8,
+        (tod % 60) as u8,
+    )
+}
+
 fn parse_tz_abbr<'a>(s: &'a str) -> Option<&'a str> {
     if let Some(rest) = s.strip_prefix('<') {
         let end = rest.find('>')?;

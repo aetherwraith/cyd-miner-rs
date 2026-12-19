@@ -96,6 +96,13 @@ pub struct MinerConfig {
     pub static_dns: String<16>,
     pub auth_enabled: bool,
     pub auth_pass: String<32>,
+    pub env_temp_offset: f32,
+    pub qnh_hpa: f32,
+    pub auto_qnh: bool,
+    pub use_fahrenheit: bool,
+    pub mining_enabled: bool,
+    pub env_auto_cycle: bool,
+    pub env_cycle_secs: u16,
 }
 
 impl Default for MinerConfig {
@@ -158,6 +165,13 @@ impl Default for MinerConfig {
             static_dns: String::new(),
             auth_enabled: false,
             auth_pass: String::new(),
+            env_temp_offset: 0.0,
+            qnh_hpa: 1013.25,
+            auto_qnh: true,
+            use_fahrenheit: false,
+            mining_enabled: true,
+            env_auto_cycle: false,
+            env_cycle_secs: 10,
         }
     }
 }
@@ -508,6 +522,15 @@ impl MinerConfig {
                 "static_dns" => cfg.static_dns = json_val_str(raw, false)?,
                 "auth_enabled" => cfg.auth_enabled = json_val_bool(raw)?,
                 "auth_pass" => cfg.auth_pass = json_val_str(raw, false)?,
+                "env_temp_offset" => cfg.env_temp_offset = json_val_f32(raw)?.clamp(-25.0, 25.0),
+                "qnh_hpa" | "sealevel_hpa" => cfg.qnh_hpa = json_val_f32(raw)?.clamp(850.0, 1100.0),
+                "auto_qnh" => cfg.auto_qnh = json_val_bool(raw)?,
+                "use_fahrenheit" => cfg.use_fahrenheit = json_val_bool(raw)?,
+                "mining_enabled" => cfg.mining_enabled = json_val_bool(raw)?,
+                "env_auto_cycle" => cfg.env_auto_cycle = json_val_bool(raw)?,
+                "env_cycle_secs" => {
+                    cfg.env_cycle_secs = json_val_num::<u16>(raw)?.clamp(3, 300);
+                }
                 _ => {}
             }
             Ok(())
@@ -620,6 +643,27 @@ impl MinerConfig {
         w_str(out, false, "static_dns", &self.static_dns)?;
         write!(out, ",\"auth_enabled\":{}", self.auth_enabled)?;
         w_str(out, false, "auth_pass", mask_or(masked_web, &self.auth_pass))?;
+        let env_off = if self.env_temp_offset.is_finite() {
+            self.env_temp_offset.clamp(-25.0, 25.0)
+        } else {
+            0.0
+        };
+        let qnh = if self.qnh_hpa.is_finite() && (850.0..=1100.0).contains(&self.qnh_hpa) {
+            self.qnh_hpa
+        } else {
+            1013.25
+        };
+        write!(
+            out,
+            ",\"env_temp_offset\":{:.2},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{}",
+            env_off,
+            qnh,
+            self.auto_qnh,
+            self.use_fahrenheit,
+            self.mining_enabled,
+            self.env_auto_cycle,
+            self.env_cycle_secs
+        )?;
         if !masked_web {
             let bd = if self.best_diff.is_finite() && self.best_diff >= 0.0 {
                 self.best_diff

@@ -3,6 +3,7 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::Ordering;
 use cyd_miner_rs::chain::{ChainStats, run_chain_task};
 use cyd_miner_rs::dns::{run_ap_dhcp_server, run_captive_dns};
+use cyd_miner_rs::env::run_env_sensor_task;
 use cyd_miner_rs::hw::set_force_ap;
 use cyd_miner_rs::mdns::run_mdns_responder;
 use cyd_miner_rs::mqtt::run_mqtt_client;
@@ -13,6 +14,7 @@ use cyd_miner_rs::stratum::{
     compact_nbits_to_diff, format_authorize, format_configure, format_extranonce_subscribe,
     format_pong, format_submit, format_subscribe, format_suggest_difficulty,
 };
+use cyd_miner_rs::time::local_offset_secs;
 use cyd_miner_rs::web::{NotableShare, WebAction, last_http_activity_secs, run_http_server};
 use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::TcpSocket;
@@ -20,6 +22,8 @@ use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{Runner, Stack};
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as AsyncWrite;
+use esp_hal::gpio::AnyPin;
+use esp_hal::peripherals::I2C0;
 use esp_hal::rng::Rng;
 use esp_radio::wifi::ap::AccessPointConfig;
 use esp_radio::wifi::scan::ScanConfig;
@@ -194,6 +198,53 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
             }
         }
     }
+}
+
+#[embassy_executor::task]
+pub async fn env_task(
+    i2c0: I2C0<'static>,
+    pin_a: AnyPin<'static>,
+    pin_b: AnyPin<'static>,
+    stack: Stack<'static>,
+) {
+    run_env_sensor_task(
+        i2c0,
+        pin_a,
+        pin_b,
+        stack,
+        || {
+            with_config(|c| {
+                (
+                    c.env_temp_offset,
+                    c.qnh_hpa,
+                    c.auto_qnh,
+                    c.latitude,
+                    c.longitude,
+                )
+            })
+        },
+        || {
+            let boot_epoch = BOOT_EPOCH_SECS.load(Ordering::Relaxed);
+            if boot_epoch == 0 {
+                return None;
+            }
+            let utc_now = boot_epoch.saturating_add(Instant::now().as_secs() as u32);
+            let off_s = with_config(|c| local_offset_secs(utc_now, &c.timezone, c.tz_offset_mins));
+            let local_secs = (utc_now as i64) + (off_s as i64);
+            let day = local_secs.div_euclid(86_400) as i32;
+            let tod = local_secs.rem_euclid(86_400);
+            Some((day, (tod / 3600) as u8, ((tod % 3600) / 60) as u8))
+        },
+        || ENV_QNH_SYNC_REQ.swap(false, Ordering::AcqRel),
+        || ENV_RESET_EXT_REQ.swap(false, Ordering::AcqRel),
+        |snap, hist| {
+            critical_section::with(|cs| {
+                *SHARED_ENV.borrow(cs).borrow_mut() = snap;
+                *SHARED_ENV_HIST.borrow(cs).borrow_mut() = hist;
+            });
+        },
+    )
+    .await
 }
 
 #[embassy_executor::task]
@@ -389,6 +440,14 @@ pub async fn http_task(stack: Stack<'static>) {
             }
             WebAction::CalibrateTouch => {
                 TOUCH_CAL_REQ.store(true, Ordering::Relaxed);
+                true
+            }
+            WebAction::SyncQnh => {
+                ENV_QNH_SYNC_REQ.store(true, Ordering::Release);
+                true
+            }
+            WebAction::ResetEnvExtremes => {
+                ENV_RESET_EXT_REQ.store(true, Ordering::Release);
                 true
             }
             WebAction::Reboot => {

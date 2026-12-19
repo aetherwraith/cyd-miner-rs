@@ -7,6 +7,7 @@ pub mod chain;
 pub mod cli;
 pub mod config;
 pub mod dns;
+pub mod env;
 pub mod https;
 pub mod hw;
 pub mod logs;

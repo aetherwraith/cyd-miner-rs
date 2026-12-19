@@ -179,50 +179,63 @@ const HA_ENTITIES: &[HaEntity] = &[
     ("button", "reboot", "Reboot", "", "", "restart", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"reboot\""),
 ];
 
+const HA_ENV_ENTITIES: &[HaEntity] = &[
+    ("sensor", "env_temp_c", "Room Temperature", "{{ value_json.env_temp_c }}", "°C", "temperature", "measurement", ""),
+    ("sensor", "env_humidity", "Room Humidity", "{{ value_json.env_humidity }}", "%", "humidity", "measurement", ""),
+    ("sensor", "env_pressure", "Barometric Pressure", "{{ value_json.env_pressure_hpa }}", "hPa", "atmospheric_pressure", "measurement", ""),
+    ("sensor", "env_altitude", "Pressure Altitude", "{{ value_json.env_altitude_m }}", "m", "", "measurement", ""),
+    ("sensor", "env_gas", "VOC Gas Resistance", "{{ value_json.env_gas_kohm }}", "kOhm", "", "measurement", ""),
+    ("sensor", "env_iaq", "Air Quality Score", "{{ value_json.env_iaq }}", "", "", "measurement", ""),
+];
+
 async fn publish_ha_discovery(
     sock: &mut TcpSocket<'_>,
     node_id: &str,
     base_topic: &str,
+    has_env: bool,
     topic_buf: &mut String<80>,
-    payload_buf: &mut String<512>,
+    payload_buf: &mut String<640>,
 ) -> bool {
-    for &(comp, key, label, tmpl, unit, dev_cls, st_cls, extra) in HA_ENTITIES {
-        topic_buf.clear();
-        let _ = write!(topic_buf, "homeassistant/{}/{}/{}/config", comp, node_id, key);
-        payload_buf.clear();
-        let _ = write!(payload_buf, "{{\"~\":");
-        let _ = crate::write_json_str(payload_buf, base_topic);
-        let _ = write!(payload_buf, ",\"name\":\"{}\",\"uniq_id\":", label);
-        let mut uid: String<64> = String::new();
-        let _ = write!(uid, "{}_{}", node_id, key);
-        let _ = crate::write_json_str(payload_buf, &uid);
-        let _ = write!(payload_buf, ",\"avty_t\":\"~/status\"");
-        if !tmpl.is_empty() {
-            let _ = write!(payload_buf, ",\"stat_t\":\"~/state\",\"val_tpl\":\"{}\"", tmpl);
-        }
-        if !st_cls.is_empty() {
-            let _ = write!(payload_buf, ",\"stat_cla\":\"{}\"", st_cls);
-        }
-        if !unit.is_empty() {
-            let _ = write!(payload_buf, ",\"unit_of_meas\":\"{}\"", unit);
-        }
-        if !dev_cls.is_empty() {
-            let _ = write!(payload_buf, ",\"dev_cla\":\"{}\"", dev_cls);
-        }
-        if !extra.is_empty() {
-            let _ = payload_buf.push_str(extra);
-        }
-        let _ = write!(payload_buf, ",\"dev\":{{\"ids\":[");
-        let _ = crate::write_json_str(payload_buf, node_id);
-        let _ = write!(payload_buf, "],\"name\":");
-        let _ = crate::write_json_str(payload_buf, node_id);
-        let _ = write!(
-            payload_buf,
-            ",\"mdl\":\"ESP32-2432S028R\",\"sw\":\"{}-rs\"}}}}",
-            env!("CARGO_PKG_VERSION")
-        );
-        if !stream_publish(sock, topic_buf, payload_buf.as_bytes(), true).await {
-            return false;
+    let groups: [&[HaEntity]; 2] = [HA_ENTITIES, if has_env { HA_ENV_ENTITIES } else { &[] }];
+    for group in groups {
+        for &(comp, key, label, tmpl, unit, dev_cls, st_cls, extra) in group {
+            topic_buf.clear();
+            let _ = write!(topic_buf, "homeassistant/{}/{}/{}/config", comp, node_id, key);
+            payload_buf.clear();
+            let _ = write!(payload_buf, "{{\"~\":");
+            let _ = crate::write_json_str(payload_buf, base_topic);
+            let _ = write!(payload_buf, ",\"name\":\"{}\",\"uniq_id\":", label);
+            let mut uid: String<64> = String::new();
+            let _ = write!(uid, "{}_{}", node_id, key);
+            let _ = crate::write_json_str(payload_buf, &uid);
+            let _ = write!(payload_buf, ",\"avty_t\":\"~/status\"");
+            if !tmpl.is_empty() {
+                let _ = write!(payload_buf, ",\"stat_t\":\"~/state\",\"val_tpl\":\"{}\"", tmpl);
+            }
+            if !st_cls.is_empty() {
+                let _ = write!(payload_buf, ",\"stat_cla\":\"{}\"", st_cls);
+            }
+            if !unit.is_empty() {
+                let _ = write!(payload_buf, ",\"unit_of_meas\":\"{}\"", unit);
+            }
+            if !dev_cls.is_empty() {
+                let _ = write!(payload_buf, ",\"dev_cla\":\"{}\"", dev_cls);
+            }
+            if !extra.is_empty() {
+                let _ = payload_buf.push_str(extra);
+            }
+            let _ = write!(payload_buf, ",\"dev\":{{\"ids\":[");
+            let _ = crate::write_json_str(payload_buf, node_id);
+            let _ = write!(payload_buf, "],\"name\":");
+            let _ = crate::write_json_str(payload_buf, node_id);
+            let _ = write!(
+                payload_buf,
+                ",\"mdl\":\"ESP32-2432S028R\",\"sw\":\"{}-rs\"}}}}",
+                env!("CARGO_PKG_VERSION")
+            );
+            if !stream_publish(sock, topic_buf, payload_buf.as_bytes(), true).await {
+                return false;
+            }
         }
     }
     true
@@ -294,7 +307,7 @@ where
     let mut tx_buf = [0u8; 512];
     let mut rx_stream = [0u8; 256];
     let mut topic_buf: String<80> = String::new();
-    let mut payload_buf: String<512> = String::new();
+    let mut payload_buf: String<640> = String::new();
 
     let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
     sock.set_timeout(Some(Duration::from_secs(30)));
@@ -365,10 +378,12 @@ where
     if !stream_publish(&mut sock, &topic_buf, b"online", true).await {
         return 5;
     }
+    let has_env = get_tel().env.connected;
     if !publish_ha_discovery(
         &mut sock,
         host_name,
         base_topic,
+        has_env,
         &mut topic_buf,
         &mut payload_buf,
     )
@@ -416,9 +431,9 @@ where
             let fmt_ok = {
                 let tel = get_tel();
                 payload_buf.clear();
-                write!(
+                let mut ok = write!(
                     payload_buf,
-                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"brightness\":{}}}",
+                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"brightness\":{}",
                     tel.total_khs,
                     tel.shares_ok,
                     tel.shares_rej,
@@ -437,7 +452,21 @@ where
                     tel.night_dim_cfg,
                     tel.brightness
                 )
-                .is_ok()
+                .is_ok();
+                if ok && tel.env.connected {
+                    ok = write!(
+                        payload_buf,
+                        ",\"env_temp_c\":{:.2},\"env_humidity\":{:.1},\"env_pressure_hpa\":{:.2},\"env_altitude_m\":{:.1},\"env_gas_kohm\":{:.1},\"env_iaq\":{}",
+                        tel.env.temp_c,
+                        tel.env.humidity_pct,
+                        tel.env.pressure_hpa,
+                        tel.env.altitude_m,
+                        tel.env.gas_kohm,
+                        tel.env.iaq_score
+                    )
+                    .is_ok();
+                }
+                ok && payload_buf.push('}').is_ok()
             };
             if fmt_ok && !stream_publish(&mut sock, &topic_buf, payload_buf.as_bytes(), false).await
             {

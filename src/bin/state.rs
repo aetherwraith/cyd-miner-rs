@@ -2,6 +2,7 @@ use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, Ordering};
 use critical_section::Mutex as CsMutex;
 use cyd_miner_rs::config::MinerConfig;
+use cyd_miner_rs::env::{EnvHistory, EnvSnapshot};
 use cyd_miner_rs::mqtt::{MqttCmd, MqttConnCfg};
 use cyd_miner_rs::sha256_miner::{abort_hw_mining, hash_to_difficulty};
 use cyd_miner_rs::stratum::{PreparedWork, hash_meets_nbits};
@@ -81,6 +82,9 @@ pub static ROLL_EN2_REQ: AtomicBool = AtomicBool::new(false);
 pub static WIFI_SCAN_REQ: AtomicBool = AtomicBool::new(false);
 pub static WIFI_SCAN_DONE: AtomicU32 = AtomicU32::new(0);
 pub static SAFE_MODE_AP: AtomicBool = AtomicBool::new(false);
+pub static MINING_ENABLED: AtomicBool = AtomicBool::new(true);
+pub static ENV_QNH_SYNC_REQ: AtomicBool = AtomicBool::new(false);
+pub static ENV_RESET_EXT_REQ: AtomicBool = AtomicBool::new(false);
 
 pub static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, String<512>> = Mutex::new(String::new());
 pub static OTA_SLOT: Mutex<CriticalSectionRawMutex, &'static str> = Mutex::new("factory");
@@ -110,9 +114,51 @@ pub static CURRENT_WORK: CsMutex<RefCell<Option<PreparedWork>>> = CsMutex::new(R
 pub static SHARE_QUEUE: CsMutex<RefCell<Vec<ShareSubmit, 8>>> = CsMutex::new(RefCell::new(Vec::new()));
 pub static SHARE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static UDP_CELEBRATE_SIG: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static SHARED_ENV: CsMutex<RefCell<EnvSnapshot>> = CsMutex::new(RefCell::new(EnvSnapshot {
+    connected: false,
+    sensor: cyd_miner_rs::env::SensorKind::None,
+    i2c_addr: 0,
+    sda_pin: 22,
+    scl_pin: 27,
+    raw_temp_c: 0.0,
+    temp_c: 0.0,
+    humidity_pct: 0.0,
+    pressure_hpa: 0.0,
+    altitude_m: 0.0,
+    qnh_hpa: 1013.25,
+    gas_kohm: 0.0,
+    iaq_score: 0,
+    dew_point_c: 0.0,
+    pressure_delta_3h: 0.0,
+    min_temp_c: 999.0,
+    max_temp_c: -999.0,
+    min_temp_hhmm: (0, 0),
+    max_temp_hhmm: (0, 0),
+    min_press_hpa: 9999.0,
+    max_press_hpa: 0.0,
+    min_press_hhmm: (0, 0),
+    max_press_hhmm: (0, 0),
+    min_hum_pct: 100.0,
+    max_hum_pct: 0.0,
+    min_hum_hhmm: (0, 0),
+    max_hum_hhmm: (0, 0),
+    extremes_valid: false,
+    extremes_has_time: false,
+    qnh_synced: false,
+    sample_count: 0,
+}));
+pub static SHARED_ENV_HIST: CsMutex<RefCell<EnvHistory>> = CsMutex::new(RefCell::new(EnvHistory {
+    press_5m: [0; 36],
+    press_count: 0,
+    press_idx: 0,
+    temp_24h: [0; 48],
+    press_24h: [0; 48],
+    spark_count: 0,
+    spark_idx: 0,
+}));
 
 pub static mut APP_CORE_STACK: CoreStack<4096> = CoreStack::new();
-pub static NET_RESOURCES: StaticCell<StackResources<13>> = StaticCell::new();
+pub static NET_RESOURCES: StaticCell<StackResources<14>> = StaticCell::new();
 
 pub const fn disp_rotation(flip: bool) -> Rotation {
     if flip {
@@ -255,6 +301,14 @@ pub fn read_mqtt_conn() -> Option<MqttConnCfg> {
 
 pub fn read_history() -> HistorySnapshot {
     critical_section::with(|cs| SHARED_HISTORY.borrow(cs).borrow().clone())
+}
+
+pub fn read_env() -> EnvSnapshot {
+    critical_section::with(|cs| *SHARED_ENV.borrow(cs).borrow())
+}
+
+pub fn read_env_history() -> EnvHistory {
+    critical_section::with(|cs| *SHARED_ENV_HIST.borrow(cs).borrow())
 }
 
 pub fn read_scan_json() -> String<512> {

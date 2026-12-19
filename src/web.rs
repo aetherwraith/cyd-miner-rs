@@ -78,6 +78,10 @@ pub struct WebTelemetry {
     pub night_dim_cfg: bool,
     pub hw_false_hits: u32,
     pub pool_luck_pct: u16,
+    pub env: crate::env::EnvSnapshot,
+    pub mac_id: String<12>,
+    pub use_fahrenheit: bool,
+    pub mining_enabled: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -166,6 +170,13 @@ pub struct ConfigPatch {
     pub static_dns: Option<String<16>>,
     pub auth_enabled: Option<bool>,
     pub auth_pass: Option<String<32>>,
+    pub env_temp_offset: Option<f32>,
+    pub qnh_hpa: Option<f32>,
+    pub auto_qnh: Option<bool>,
+    pub use_fahrenheit: Option<bool>,
+    pub mining_enabled: Option<bool>,
+    pub env_auto_cycle: Option<bool>,
+    pub env_cycle_secs: Option<u16>,
 }
 
 impl ConfigPatch {
@@ -266,6 +277,13 @@ impl ConfigPatch {
                 "static_dns" => p.static_dns = Some(json_val_str(raw, true)?),
                 "auth_enabled" => p.auth_enabled = Some(json_val_bool(raw)?),
                 "auth_pass" => p.auth_pass = Some(json_val_str(raw, true)?),
+                "env_temp_offset" | "temp_offset_c" => p.env_temp_offset = Some(json_val_f32(raw)?),
+                "qnh_hpa" | "sealevel_hpa" => p.qnh_hpa = Some(json_val_f32(raw)?),
+                "auto_qnh" => p.auto_qnh = Some(json_val_bool(raw)?),
+                "use_fahrenheit" => p.use_fahrenheit = Some(json_val_bool(raw)?),
+                "mining_enabled" => p.mining_enabled = Some(json_val_bool(raw)?),
+                "env_auto_cycle" | "auto_cycle" => p.env_auto_cycle = Some(json_val_bool(raw)?),
+                "env_cycle_secs" | "cycle_sec" => p.env_cycle_secs = Some(json_val_num(raw)?),
                 _ => {}
             }
             Ok(())
@@ -288,6 +306,8 @@ pub enum WebAction {
     SetScreen(bool),
     Identify,
     CalibrateTouch,
+    SyncQnh,
+    ResetEnvExtremes,
     Reboot,
     FactoryReset,
 }
@@ -474,7 +494,18 @@ fn append_status_json(t: &WebTelemetry, out: &mut dyn Write) {
     let _ = write_json_str(out, &t.currency);
     let _ = out.write_str(",\"coin\":");
     let _ = write_json_str(out, t.coin);
-    let _ = write!(out, ",\"accent\":\"#{:06x}\"}}", t.accent_rgb & 0x00FF_FFFF);
+    let _ = write!(
+        out,
+        ",\"accent\":\"#{:06x}\",\"mining_enabled\":{},\"use_fahrenheit\":{}",
+        t.accent_rgb & 0x00FF_FFFF,
+        t.mining_enabled,
+        t.use_fahrenheit
+    );
+    if t.env.connected {
+        let _ = out.write_str(",\"env\":");
+        crate::env::write_env_json(out, &t.env);
+    }
+    let _ = out.write_char('}');
 }
 
 pub fn format_history_json(h: &HistorySnapshot, uptime_s: u32, out: &mut dyn Write) {
@@ -891,6 +922,43 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> PatchAp
     {
         res.any |= set_str_bounded(&mut cfg.auth_pass, v.trim());
     }
+    if let Some(v) = patch.env_temp_offset
+        && v.is_finite()
+    {
+        let c = v.clamp(-20.0, 20.0);
+        if (cfg.env_temp_offset - c).abs() > 0.001 {
+            cfg.env_temp_offset = c;
+            res.any = true;
+        }
+    }
+    if let Some(v) = patch.qnh_hpa
+        && v.is_finite()
+    {
+        let c = v.clamp(850.0, 1100.0);
+        if (cfg.qnh_hpa - c).abs() > 0.005 {
+            cfg.qnh_hpa = c;
+            res.any = true;
+        }
+    }
+    if let Some(v) = patch.auto_qnh {
+        set_bool(&mut cfg.auto_qnh, v, &mut res.any);
+    }
+    if let Some(v) = patch.use_fahrenheit {
+        set_bool(&mut cfg.use_fahrenheit, v, &mut res.any);
+    }
+    if let Some(v) = patch.mining_enabled {
+        set_bool(&mut cfg.mining_enabled, v, &mut res.any);
+    }
+    if let Some(v) = patch.env_auto_cycle {
+        set_bool(&mut cfg.env_auto_cycle, v, &mut res.any);
+    }
+    if let Some(v) = patch.env_cycle_secs {
+        let c = v.clamp(3, 300);
+        if cfg.env_cycle_secs != c {
+            cfg.env_cycle_secs = c;
+            res.any = true;
+        }
+    }
 
     res
 }
@@ -972,6 +1040,61 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
         t.blocks_found,
         t.uptime_secs
     );
+    if t.env.connected {
+        let _ = write!(
+            out,
+            "# TYPE cyd_env_temp_c gauge\ncyd_env_temp_c {:.2}\n\
+             # TYPE cyd_env_humidity_pct gauge\ncyd_env_humidity_pct {:.1}\n\
+             # TYPE cyd_env_pressure_hpa gauge\ncyd_env_pressure_hpa {:.2}\n\
+             # TYPE cyd_env_altitude_m gauge\ncyd_env_altitude_m {:.1}\n\
+             # TYPE cyd_env_gas_kohm gauge\ncyd_env_gas_kohm {:.1}\n\
+             # TYPE cyd_env_iaq gauge\ncyd_env_iaq {}\n",
+            t.env.temp_c,
+            t.env.humidity_pct,
+            t.env.pressure_hpa,
+            t.env.altitude_m,
+            t.env.gas_kohm,
+            t.env.iaq_score
+        );
+    }
+}
+
+#[inline(never)]
+fn build_env_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usize {
+    let tel = get_tel();
+    let mut f = ByteFmt::new(buf);
+    crate::env::write_env_json(&mut f, &tel.env);
+    f.len
+}
+
+/// Wotcha `ambient_manager.js`-compatible `/api/sensor` & `/api/temp` JSON (only served when a sensor is attached).
+#[inline(never)]
+fn build_ambient_sensor_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> Option<usize> {
+    let tel = get_tel();
+    if !tel.env.connected {
+        return None;
+    }
+    let e = &tel.env;
+    let mut f = ByteFmt::new(buf);
+    let _ = f.write_str("{\"device_id\":");
+    let _ = write_json_str(&mut f, &tel.mac_id);
+    let _ = f.write_str(",\"name\":");
+    let _ = write_json_str(&mut f, &tel.hostname);
+    let _ = write!(
+        f,
+        ",\"location\":\"Mining Rig Area\",\"sensor_type\":\"{}\",\"connected\":true,\"temp_c\":{:.2},\"humidity\":{:.1},\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"qnh_synced\":{},\"gas_kohm\":{:.1},\"iaq\":{},\"dew_point_c\":{:.1}}}",
+        e.sensor.as_str(),
+        e.temp_c,
+        e.humidity_pct,
+        e.pressure_hpa,
+        e.altitude_m,
+        e.qnh_hpa,
+        e.qnh_synced,
+        e.gas_kohm,
+        e.iaq_score,
+        e.dew_point_c
+    );
+    Some(f.len)
 }
 
 #[inline(never)]
@@ -1388,6 +1511,34 @@ where
                 ("GET", "/api/status") => {
                     let n = build_status_buf(&get_tel, &mut io_buf);
                     write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                }
+                ("GET", "/api/env") => {
+                    let n = build_env_buf(&get_tel, &mut io_buf);
+                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                }
+                ("GET", "/api/sensor") | ("GET", "/api/temp") => {
+                    if let Some(n) = build_ambient_sensor_buf(&get_tel, &mut io_buf) {
+                        write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n])
+                            .await;
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"no env sensor\"}",
+                        )
+                        .await;
+                    }
+                }
+                ("POST", "/api/env/qnh") => {
+                    let _ = on_action(WebAction::SyncQnh);
+                    write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
+                        .await;
+                }
+                ("POST", "/api/env/reset_extremes") => {
+                    let _ = on_action(WebAction::ResetEnvExtremes);
+                    write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
+                        .await;
                 }
                 ("GET", "/api/config") => {
                     let n = build_config_buf(&get_cfg, &mut io_buf);
