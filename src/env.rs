@@ -97,8 +97,8 @@ pub struct EnvSnapshot {
     pub sample_count: u32,
 }
 
-impl Default for EnvSnapshot {
-    fn default() -> Self {
+impl EnvSnapshot {
+    pub const fn new() -> Self {
         Self {
             connected: false,
             sensor: SensorKind::None,
@@ -136,6 +136,12 @@ impl Default for EnvSnapshot {
     }
 }
 
+impl Default for EnvSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 3-hour barometric pressure ring (36 × 5 min) + 24-hour temp/pressure sparkline rings (48 × 30 min).
 #[derive(Clone, Copy)]
 pub struct EnvHistory {
@@ -148,8 +154,8 @@ pub struct EnvHistory {
     pub spark_idx: u8,
 }
 
-impl Default for EnvHistory {
-    fn default() -> Self {
+impl EnvHistory {
+    pub const fn new() -> Self {
         Self {
             press_5m: [0; 36],
             press_count: 0,
@@ -159,6 +165,12 @@ impl Default for EnvHistory {
             spark_count: 0,
             spark_idx: 0,
         }
+    }
+}
+
+impl Default for EnvHistory {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -250,22 +262,6 @@ pub const fn iaq_rating_desc(gas_kohm: f32, iaq_score: u8) -> &'static str {
     } else if iaq_score >= 50 {
         "MODERATE"
     } else if iaq_score >= 30 {
-        "POOR"
-    } else {
-        "VERY POOR"
-    }
-}
-
-pub const fn air_quality_desc(gas_kohm: f32) -> &'static str {
-    if gas_kohm <= 0.1 {
-        "WARMING"
-    } else if gas_kohm >= 200.0 {
-        "EXCELLENT"
-    } else if gas_kohm >= 100.0 {
-        "GOOD"
-    } else if gas_kohm >= 50.0 {
-        "MODERATE"
-    } else if gas_kohm >= 20.0 {
         "POOR"
     } else {
         "VERY POOR"
@@ -1000,15 +996,18 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
     let mut prev_cfg_qnh = 1013.25f32;
     let mut last_heater_amb_c: f32 = 25.0;
     let mut consec_err: u8 = 0;
+    let mut paused_saved = false;
 
     loop {
         if is_paused() {
-            if snap.sample_count > 0 {
+            if !paused_saved && snap.sample_count > 0 {
                 save_rtc(&snap, &hist, last_local_day, voc_baseline);
+                paused_saved = true;
             }
             Timer::after(Duration::from_millis(100)).await;
             continue;
         }
+        paused_saved = false;
 
         // Runtime disconnect / re-probe path (if sensor was lost mid-run)
         if active.is_none() {

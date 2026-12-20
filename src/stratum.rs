@@ -285,7 +285,9 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
         return StratumEvent::Unknown;
     }
 
-    if let Some(method) = crate::json_str(trimmed, &["method"]) {
+    if let Some(method) = crate::json_str(trimmed, &["method"])
+        && !method.is_empty()
+    {
         match method {
             "mining.set_difficulty" => {
                 if let Some(params) = find_array_after(trimmed, "params") {
@@ -332,7 +334,9 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
                         .trim_ascii_start();
                     if let Some(after_null) = cur.strip_prefix("null") {
                         cur = after_null;
-                    } else if let Some(h) = next_quoted_str(&mut cur) {
+                    } else if cur.starts_with('"')
+                        && let Some(h) = next_quoted_str(&mut cur)
+                    {
                         if !h.is_empty() {
                             let mut hs = String::new();
                             if hs.push_str(h).is_ok() {

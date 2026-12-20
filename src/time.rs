@@ -378,7 +378,12 @@ fn signed_minute_diff(a: f32, b: f32) -> f32 {
 pub fn parse_hhmm_mins(s: &str) -> Option<i16> {
     let t = s.trim();
     let (hh, mm) = t.split_once(':')?;
-    if hh.is_empty() || hh.len() > 2 || mm.len() != 2 {
+    if hh.is_empty()
+        || hh.len() > 2
+        || mm.len() != 2
+        || !hh.bytes().all(|b| b.is_ascii_digit())
+        || !mm.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let h: u16 = hh.parse().ok()?;
@@ -391,7 +396,7 @@ pub fn parse_hhmm_mins(s: &str) -> Option<i16> {
 }
 
 /// Fixed local-time night dimming fraction (`0.0` = day, `1.0` = night) with midnight wrap
-/// (e.g. `22:00..07:00`) and symmetric linear `fade_mins` ramp around start/end boundaries.
+/// (e.g. `22:00..07:00`) and symmetric linear `fade_mins` ramp clamped to avoid short-window jumps.
 pub fn fixed_night_fraction(
     local_mins: f32,
     start_mins: i16,
@@ -404,18 +409,23 @@ pub fn fixed_night_fraction(
     let now = wrap_minutes(local_mins);
     let start = start_mins as f32;
     let end = end_mins as f32;
+    let night_len = wrap_minutes(end - start);
+    let day_len = 1440.0 - night_len;
     if fade_mins > 0 {
-        let half = (fade_mins as f32) * 0.5;
-        let past_start = signed_minute_diff(now, start);
-        if past_start.abs() <= half {
-            return (0.5 + past_start / (2.0 * half)).clamp(0.0, 1.0);
-        }
-        let past_end = signed_minute_diff(now, end);
-        if past_end.abs() <= half {
-            return (0.5 - past_end / (2.0 * half)).clamp(0.0, 1.0);
+        let half = ((fade_mins as f32) * 0.5)
+            .min(night_len * 0.5)
+            .min(day_len * 0.5);
+        if half > 0.0 {
+            let past_start = signed_minute_diff(now, start);
+            if past_start.abs() <= half {
+                return (0.5 + past_start / (2.0 * half)).clamp(0.0, 1.0);
+            }
+            let past_end = signed_minute_diff(now, end);
+            if past_end.abs() <= half {
+                return (0.5 - past_end / (2.0 * half)).clamp(0.0, 1.0);
+            }
         }
     }
-    let night_len = wrap_minutes(end - start);
     let since_start = wrap_minutes(now - start);
     if since_start < night_len { 1.0 } else { 0.0 }
 }
@@ -504,18 +514,23 @@ impl SolarCache {
             3 => 1.0,
             _ => {
                 let now = (tod_secs as f32) / 60.0;
+                let day_len = wrap_minutes(self.sunset_min - self.sunrise_min);
+                let night_len = 1440.0 - day_len;
                 if fade_mins > 0 {
-                    let half = (fade_mins as f32) * 0.5;
-                    let past_sunset = signed_minute_diff(now, self.sunset_min);
-                    if past_sunset.abs() <= half {
-                        return (0.5 + past_sunset / (2.0 * half)).clamp(0.0, 1.0);
-                    }
-                    let past_sunrise = signed_minute_diff(now, self.sunrise_min);
-                    if past_sunrise.abs() <= half {
-                        return (0.5 - past_sunrise / (2.0 * half)).clamp(0.0, 1.0);
+                    let half = ((fade_mins as f32) * 0.5)
+                        .min(day_len * 0.5)
+                        .min(night_len * 0.5);
+                    if half > 0.0 {
+                        let past_sunset = signed_minute_diff(now, self.sunset_min);
+                        if past_sunset.abs() <= half {
+                            return (0.5 + past_sunset / (2.0 * half)).clamp(0.0, 1.0);
+                        }
+                        let past_sunrise = signed_minute_diff(now, self.sunrise_min);
+                        if past_sunrise.abs() <= half {
+                            return (0.5 - past_sunrise / (2.0 * half)).clamp(0.0, 1.0);
+                        }
                     }
                 }
-                let day_len = wrap_minutes(self.sunset_min - self.sunrise_min);
                 let since_rise = wrap_minutes(now - self.sunrise_min);
                 if since_rise < day_len { 0.0 } else { 1.0 }
             }

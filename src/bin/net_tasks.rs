@@ -48,14 +48,15 @@ async fn update_wifi_scan(controller: &mut WifiController<'static>) {
             if ap.ssid.is_empty() {
                 continue;
             }
-            if js.len() > 1 {
-                let _ = js.push(',');
-            }
             let mut item: String<96> = String::new();
             let _ = item.push_str("{\"ssid\":\"");
             let _ = cyd_miner_rs::write_json_escaped(&mut item, ap.ssid.as_str());
             let _ = write!(item, "\",\"rssi\":{}}}", ap.signal_strength);
-            if js.len() + item.len() + 1 < js.capacity() {
+            let need_comma = js.len() > 1;
+            if js.len() + usize::from(need_comma) + item.len() + 1 <= js.capacity() {
+                if need_comma {
+                    let _ = js.push(',');
+                }
                 let _ = js.push_str(&item);
             } else {
                 break;
@@ -141,6 +142,8 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                 boot_sta_fails = 0;
                 WIFI_CONNECTED.store(true, Ordering::Relaxed);
                 let mut tx_low_power = false;
+                let mut tx_next_eval = Instant::now() + Duration::from_secs(5);
+                let mut tx_streak: u8 = 0;
                 loop {
                     let mut rssi_sample: Option<i8> = None;
                     let disconnected = {
@@ -153,14 +156,24 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                                 {
                                     break;
                                 }
-                                if ticks.is_multiple_of(20)
+                                if ticks > 0
+                                    && ticks.is_multiple_of(20)
                                     && let Ok(r) = controller.rssi()
                                 {
                                     let r8 = r.clamp(-127, 0) as i8;
                                     WIFI_RSSI.store(r8, Ordering::Relaxed);
-                                    if (!tx_low_power && r8 > -58) || (tx_low_power && r8 < -66) {
-                                        rssi_sample = Some(r8);
-                                        break;
+                                    if r8 < 0 && Instant::now() >= tx_next_eval {
+                                        let want_switch = (!tx_low_power && r8 > -58)
+                                            || (tx_low_power && r8 < -66);
+                                        if want_switch {
+                                            tx_streak = tx_streak.saturating_add(1);
+                                            if tx_streak >= 2 {
+                                                rssi_sample = Some(r8);
+                                                break;
+                                            }
+                                        } else {
+                                            tx_streak = 0;
+                                        }
                                     }
                                 }
                                 ticks = ticks.wrapping_add(1);
@@ -176,6 +189,8 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                         break;
                     }
                     if let Some(r8) = rssi_sample {
+                        tx_streak = 0;
+                        tx_next_eval = Instant::now() + Duration::from_secs(30);
                         if !tx_low_power && r8 > -58 {
                             if controller.set_max_tx_power(52).is_ok() {
                                 tx_low_power = true;
@@ -268,7 +283,11 @@ pub async fn env_task(
         |snap, hist| {
             critical_section::with(|cs| {
                 *SHARED_ENV.borrow(cs).borrow_mut() = snap;
-                *SHARED_ENV_HIST.borrow(cs).borrow_mut() = hist;
+                let mut h_slot = SHARED_ENV_HIST.borrow(cs).borrow_mut();
+                match *h_slot {
+                    Some(ref mut b) => **b = hist,
+                    None => *h_slot = Some(alloc::boxed::Box::new(hist)),
+                }
             });
         },
     )
@@ -382,17 +401,21 @@ pub async fn udp_celebration_task(stack: Stack<'static>) {
                     drop(msg);
                     let _ = sock.send_to(&pkt[..len], (Ipv4Addr::BROADCAST, 33339)).await;
                 }
-                embassy_futures::select::Either3::Third(Ok((n, _))) if n > 0 => {
-                    if let Ok(s) = core::str::from_utf8(&pkt[..n]) {
-                        let own = with_config(|c| c.resolved_hostname());
-                        let sender = cyd_miner_rs::json_str(s, &["host"]).unwrap_or("");
-                        if sender != own.as_str() {
-                            if cyd_miner_rs::json_str(s, &["event"]) == Some("block") {
+                embassy_futures::select::Either3::Third(Ok((n, ep))) if n > 0 => {
+                    let local_ip = stack.config_v4().map(|c| embassy_net::IpAddress::Ipv4(c.address.address()));
+                    if local_ip != Some(ep.endpoint.addr)
+                        && let Ok(s) = core::str::from_utf8(&pkt[..n])
+                    {
+                        match cyd_miner_rs::json_str(s, &["event"]) {
+                            Some("block") => {
+                                let sender = cyd_miner_rs::json_str(s, &["host"]).unwrap_or("peer");
                                 info!("Fleet block celebration received from {}", sender);
                                 BLOCK_FOUND_FLASH.store(true, Ordering::Relaxed);
-                            } else {
+                            }
+                            Some("share") => {
                                 SHARE_FLASH.store(true, Ordering::Relaxed);
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -418,6 +441,13 @@ enum OtaJob<'a, 's> {
     Url(Stack<'static>, &'a str),
 }
 
+struct OtaActiveGuard;
+impl Drop for OtaActiveGuard {
+    fn drop(&mut self) {
+        OTA_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<usize, &'static str> {
     if OTA_ACTIVE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -425,6 +455,7 @@ async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<u
     {
         return Err("ota already in progress");
     }
+    let _ota_guard = OtaActiveGuard;
     let _gate = cyd_miner_rs::TLS_GATE.lock().await;
     let _tls_active = cyd_miner_rs::TlsActiveGuard::enter();
     cyd_miner_rs::hw::record_phase(
@@ -433,7 +464,6 @@ async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<u
     );
     let mut fguard = SHARED_FLASH.lock().await;
     let Some(ref mut flash) = *fguard else {
-        OTA_ACTIVE.store(false, Ordering::Release);
         return Err("flash busy");
     };
     OTA_PROGRESS_PCT.store(0, Ordering::Release);
@@ -468,7 +498,6 @@ async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<u
     if res.is_err() {
         OTA_PROGRESS_PCT.store(255, Ordering::Release);
     }
-    OTA_ACTIVE.store(false, Ordering::Release);
     res
 }
 
@@ -479,15 +508,13 @@ async fn run_ota_rollback() -> Result<&'static str, &'static str> {
     {
         return Err("ota already in progress");
     }
+    let _ota_guard = OtaActiveGuard;
     let _gate = cyd_miner_rs::TLS_GATE.lock().await;
     let mut fguard = SHARED_FLASH.lock().await;
     let Some(ref mut flash) = *fguard else {
-        OTA_ACTIVE.store(false, Ordering::Release);
         return Err("flash busy");
     };
-    let res = rollback_ota_slot(flash, enter_flash_pause, exit_flash_pause).await;
-    OTA_ACTIVE.store(false, Ordering::Release);
-    res
+    rollback_ota_slot(flash, enter_flash_pause, exit_flash_pause).await
 }
 
 #[embassy_executor::task(pool_size = 4)]
@@ -583,34 +610,41 @@ pub async fn sntp_task(stack: Stack<'static>) {
             }
         };
 
-        let mut sock = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
-        if sock.bind(0).is_err() {
-            Timer::after(Duration::from_secs(30)).await;
-            continue;
-        }
-
-        let mut pkt = [0u8; 48];
-        pkt[0] = 0x1B; // LI=0, VN=3, Mode=3 (client)
-        if sock.send_to(&pkt, (addr, 123)).await.is_ok()
-            && let Ok(Ok((n, _))) =
-                embassy_time::with_timeout(Duration::from_secs(4), sock.recv_from(&mut pkt)).await
-            && n >= 48
-            && (pkt[0] >> 6) != 3
-            && (1..=15).contains(&pkt[1])
-        {
-            let ntp_secs = u32::from_be_bytes([pkt[40], pkt[41], pkt[42], pkt[43]]);
-            const NTP_UNIX_DELTA: u32 = 2_208_988_800;
-            // Wrapping delta handles NTP Era 0 (2023..2036) and Era 1 (2036..2106)
-            let unix = ntp_secs.wrapping_sub(NTP_UNIX_DELTA);
-            if ntp_secs != 0 && unix >= 1_700_000_000 {
-                let boot_epoch = unix.saturating_sub(Instant::now().as_secs() as u32);
-                BOOT_EPOCH_SECS.store(boot_epoch, Ordering::Relaxed);
-                info!("SNTP synced (unix={})", unix);
-                Timer::after(Duration::from_secs(6 * 3600)).await;
-                continue;
+        let synced = {
+            let mut sock =
+                UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+            if sock.bind(0).is_err() {
+                false
+            } else {
+                let mut pkt = [0u8; 48];
+                pkt[0] = 0x1B; // LI=0, VN=3, Mode=3 (client)
+                if sock.send_to(&pkt, (addr, 123)).await.is_ok()
+                    && let Ok(Ok((n, ep))) =
+                        embassy_time::with_timeout(Duration::from_secs(4), sock.recv_from(&mut pkt))
+                            .await
+                    && ep.endpoint.addr == addr
+                    && n >= 48
+                    && (pkt[0] >> 6) != 3
+                    && (pkt[0] & 0x07) == 4
+                    && (1..=15).contains(&pkt[1])
+                {
+                    let ntp_secs = u32::from_be_bytes([pkt[40], pkt[41], pkt[42], pkt[43]]);
+                    const NTP_UNIX_DELTA: u32 = 2_208_988_800;
+                    let unix = ntp_secs.wrapping_sub(NTP_UNIX_DELTA);
+                    if ntp_secs != 0 && unix >= 1_700_000_000 {
+                        let boot_epoch = unix.saturating_sub(Instant::now().as_secs() as u32);
+                        BOOT_EPOCH_SECS.store(boot_epoch, Ordering::Relaxed);
+                        info!("SNTP synced (unix={})", unix);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             }
-        }
-        Timer::after(Duration::from_secs(30)).await;
+        };
+        Timer::after(Duration::from_secs(if synced { 6 * 3600 } else { 30 })).await;
     }
 }
 
@@ -1023,6 +1057,14 @@ pub async fn stratum_task(stack: Stack<'static>) {
                             StratumEvent::SetExtranonce(info) => {
                                 info!("Stratum extranonce updated (en2_size={})", info.extranonce2_size);
                                 sub_info = Some(info);
+                                // Always drop shares mined under the old extranonce1
+                                critical_section::with(|cs| {
+                                    let mut q = SHARE_QUEUE.borrow(cs).borrow_mut();
+                                    if !q.is_empty() {
+                                        SHARES_STALE.fetch_add(q.len() as u32, Ordering::Relaxed);
+                                        q.clear();
+                                    }
+                                });
                                 if let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_deref()) {
                                     publish_stratum_job(
                                         job,
@@ -1030,7 +1072,7 @@ pub async fn stratum_task(stack: Stack<'static>) {
                                         &mut en2_counter,
                                         version_mask,
                                         pool_diff,
-                                        true,
+                                        false,
                                     );
                                 }
                             }
@@ -1167,7 +1209,6 @@ pub async fn stratum_task(stack: Stack<'static>) {
                                                     &mut backup_started_at,
                                                     "rej_10x",
                                                 );
-                                                intentional_break = true;
                                                 break 'session;
                                             }
                                         }
@@ -1201,7 +1242,8 @@ pub async fn stratum_task(stack: Stack<'static>) {
         abort_hw_mining();
         let wait_s = next_backoff(
             &mut reconnect_backoff_s,
-            (authorized && got_job && fail_tag != "silence_180s") || intentional_break,
+            (authorized && got_job && fail_tag != "silence_180s" && fail_tag != "rej_10x")
+                || intentional_break,
         );
         warn!("Stratum disconnected; reconnecting in {}s...", wait_s);
         wait_pool_backoff(wait_s).await;

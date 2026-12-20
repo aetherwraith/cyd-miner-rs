@@ -165,14 +165,8 @@ pub struct RtcEnvBackup {
     pub press_24h: [u16; 48],
 }
 
-#[repr(C)]
-struct RtcEnvSlot {
-    magic: u32,
-    crc: u32,
-    data: RtcEnvBackup,
-}
-
-const RTC_ENV_SLOT_WORDS: usize = core::mem::size_of::<RtcEnvSlot>().div_ceil(4);
+const RTC_ENV_DATA_WORDS: usize = core::mem::size_of::<RtcEnvBackup>().div_ceil(4);
+const RTC_ENV_SLOT_WORDS: usize = 2 + RTC_ENV_DATA_WORDS;
 
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut RTC_ENV_WORDS: [u32; RTC_ENV_SLOT_WORDS] = [0; RTC_ENV_SLOT_WORDS];
@@ -187,27 +181,36 @@ fn rtc_env_crc(b: &RtcEnvBackup) -> u32 {
     crate::config::crc32(bytes)
 }
 
-/// Persist environmental 24h charts, daily extremes, and VOC baseline in `rtc_fast` RAM.
+/// Persist environmental 24h charts, daily extremes, and VOC baseline in `rtc_fast` RAM
+/// using word-by-word 32-bit bus writes (safe on ESP32 `RTC_FAST_MEM`, minimal stack).
 pub fn save_rtc_env(b: &RtcEnvBackup) {
     let crc = rtc_env_crc(b);
+    let src = (b as *const RtcEnvBackup).cast::<u32>();
     unsafe {
-        let slot = (&raw mut RTC_ENV_WORDS).cast::<RtcEnvSlot>();
-        core::ptr::write_volatile(&raw mut (*slot).magic, 0);
-        core::ptr::write_volatile(&raw mut (*slot).crc, crc);
-        core::ptr::write_volatile(&raw mut (*slot).data, *b);
-        core::ptr::write_volatile(&raw mut (*slot).magic, RTC_ENV_MAGIC);
+        let base = (&raw mut RTC_ENV_WORDS).cast::<u32>();
+        core::ptr::write_volatile(base, 0);
+        core::ptr::write_volatile(base.add(1), crc);
+        for i in 0..RTC_ENV_DATA_WORDS {
+            core::ptr::write_volatile(base.add(2 + i), core::ptr::read_unaligned(src.add(i)));
+        }
+        core::ptr::write_volatile(base, RTC_ENV_MAGIC);
     }
 }
 
 /// Restore `rtc_fast` environmental history/extremes if magic + CRC32 match (survives OTA/sw_reset).
 pub fn load_rtc_env() -> Option<RtcEnvBackup> {
     unsafe {
-        let slot = (&raw const RTC_ENV_WORDS).cast::<RtcEnvSlot>();
-        if core::ptr::read_volatile(&raw const (*slot).magic) != RTC_ENV_MAGIC {
+        let base = (&raw const RTC_ENV_WORDS).cast::<u32>();
+        if core::ptr::read_volatile(base) != RTC_ENV_MAGIC {
             return None;
         }
-        let stored_crc = core::ptr::read_volatile(&raw const (*slot).crc);
-        let data = core::ptr::read_volatile(&raw const (*slot).data);
+        let stored_crc = core::ptr::read_volatile(base.add(1));
+        let mut data = core::mem::MaybeUninit::<RtcEnvBackup>::zeroed();
+        let dst = data.as_mut_ptr().cast::<u32>();
+        for i in 0..RTC_ENV_DATA_WORDS {
+            core::ptr::write_unaligned(dst.add(i), core::ptr::read_volatile(base.add(2 + i)));
+        }
+        let data = data.assume_init();
         if rtc_env_crc(&data) == stored_crc {
             Some(data)
         } else {

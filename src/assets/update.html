@@ -122,8 +122,9 @@ document.getElementById('f').onsubmit=e=>{
     xhr.send(fd);
   };
   if(!sha){
+    btn.disabled=true;
     st.textContent='Computing SHA-256...';
-    file.arrayBuffer().then(ab=>{sha=sha256Hex(new Uint8Array(ab));document.getElementById('sha').value=sha;sendUpload(true);});
+    file.arrayBuffer().then(ab=>{sha=sha256Hex(new Uint8Array(ab));sendUpload(true);}).catch(()=>{btn.disabled=false;st.textContent='File read error';});
   }else{sendUpload(true);}
 };
 document.getElementById('fu').onsubmit=async e=>{
@@ -152,20 +153,19 @@ document.getElementById('fu').onsubmit=async e=>{
 };
 document.getElementById('rbBtn').onclick=async()=>{
   if(!confirm('Switch boot partition to the alternate OTA slot and reboot?'))return;
-  if(needAuth&&!localStorage.getItem('cyd_tok')){
-    const t=prompt('Admin password required:');
-    if(!t)return;
-    localStorage.setItem('cyd_tok',t);
-  }
+  const rbBtn=document.getElementById('rbBtn');
+  rbBtn.disabled=true;
   const st=document.getElementById('st');
   st.textContent='Validating alternate OTA slot...';
   try{
-    const h={};const tok=localStorage.getItem('cyd_tok');if(tok)h['Authorization']='Bearer '+tok;
-    const r=await fetch('/api/ota/rollback',{method:'POST',headers:h});
+    const sendRb=()=>{const h={};const tok=localStorage.getItem('cyd_tok');if(tok)h['Authorization']='Bearer '+tok;return fetch('/api/ota/rollback',{method:'POST',headers:h});};
+    let r=await sendRb();
+    if(r.status===401){const t=prompt('Admin password required:');if(t){localStorage.setItem('cyd_tok',t);r=await sendRb();}}
     const d=await r.json().catch(()=>({}));
-    if(r.ok&&d.ok){st.textContent='Rolled back to '+d.slot+'! Rebooting...';setTimeout(()=>location.href='/',8000);}
-    else{st.textContent='Rollback failed: '+(d.error||r.status);}
+    if(r.ok&&d.ok){st.textContent='Rolled back to '+d.slot+'! Rebooting...';setTimeout(()=>location.href='/',8000);return;}
+    st.textContent='Rollback failed: '+(d.error||r.status);
   }catch(e){st.textContent='Rollback error';}
+  rbBtn.disabled=false;
 };
 </script>
 </body>

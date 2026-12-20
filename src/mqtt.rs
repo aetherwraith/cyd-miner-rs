@@ -621,42 +621,51 @@ where
                             let _ = sock.write_all(&rec).await;
                         }
                         if 2 + tlen + pid_bytes <= body.len() {
+                            let retained = (hdr & 0x01) != 0;
                             let pub_topic = core::str::from_utf8(&body[2..2 + tlen]).unwrap_or("");
                             let payload = &body[2 + tlen + pid_bytes..];
                             if let Ok(text) = core::str::from_utf8(payload) {
                                 let cmd = text.trim_ascii();
                                 if pub_topic == "homeassistant/status" {
-                                    if cmd.eq_ignore_ascii_case("online") {
+                                    // Per MQTT 3.1.1 §3.3.1.3, retained birth on initial subscribe has RETAIN=1;
+                                    // only re-publish HA discovery on live HA restart (RETAIN=0).
+                                    if !retained && cmd.eq_ignore_ascii_case("online") {
                                         ha_birth = true;
                                     }
-                                } else if cmd.eq_ignore_ascii_case("identify") {
-                                    on_cmd(MqttCmd::Identify);
-                                } else if cmd.eq_ignore_ascii_case("screen_off") {
-                                    on_cmd(MqttCmd::ScreenOff);
-                                } else if cmd.eq_ignore_ascii_case("screen_on") {
-                                    on_cmd(MqttCmd::ScreenOn);
-                                } else if cmd.eq_ignore_ascii_case("reboot") {
-                                    on_cmd(MqttCmd::Reboot);
-                                } else if let Some(val) =
-                                    crate::strip_prefix_ascii_case(cmd, "night_dim:")
-                                    && let Some(b) = crate::parse_bool_flag(val)
-                                {
-                                    on_cmd(MqttCmd::NightDim(b));
-                                } else if let Some(val) =
-                                    crate::strip_prefix_ascii_case(cmd, "auto_brightness:")
-                                    && let Some(b) = crate::parse_bool_flag(val)
-                                {
-                                    on_cmd(MqttCmd::AutoBrightness(b));
-                                } else if let Some(val) =
-                                    crate::strip_prefix_ascii_case(cmd, "mining:")
-                                    && let Some(b) = crate::parse_bool_flag(val)
-                                {
-                                    on_cmd(MqttCmd::Mining(b));
-                                } else if let Some(val) =
-                                    crate::strip_prefix_ascii_case(cmd, "brightness:")
-                                    && let Ok(b) = val.trim_ascii().parse::<u8>()
-                                {
-                                    on_cmd(MqttCmd::Brightness(b.clamp(1, 100)));
+                                } else if pub_topic.strip_prefix(base_topic) == Some("/cmd") {
+                                    if cmd.eq_ignore_ascii_case("identify") {
+                                        if !retained {
+                                            on_cmd(MqttCmd::Identify);
+                                        }
+                                    } else if cmd.eq_ignore_ascii_case("screen_off") {
+                                        on_cmd(MqttCmd::ScreenOff);
+                                    } else if cmd.eq_ignore_ascii_case("screen_on") {
+                                        on_cmd(MqttCmd::ScreenOn);
+                                    } else if cmd.eq_ignore_ascii_case("reboot") {
+                                        if !retained {
+                                            on_cmd(MqttCmd::Reboot);
+                                        }
+                                    } else if let Some(val) =
+                                        crate::strip_prefix_ascii_case(cmd, "night_dim:")
+                                        && let Some(b) = crate::parse_bool_flag(val)
+                                    {
+                                        on_cmd(MqttCmd::NightDim(b));
+                                    } else if let Some(val) =
+                                        crate::strip_prefix_ascii_case(cmd, "auto_brightness:")
+                                        && let Some(b) = crate::parse_bool_flag(val)
+                                    {
+                                        on_cmd(MqttCmd::AutoBrightness(b));
+                                    } else if let Some(val) =
+                                        crate::strip_prefix_ascii_case(cmd, "mining:")
+                                        && let Some(b) = crate::parse_bool_flag(val)
+                                    {
+                                        on_cmd(MqttCmd::Mining(b));
+                                    } else if let Some(val) =
+                                        crate::strip_prefix_ascii_case(cmd, "brightness:")
+                                        && let Ok(b) = val.trim_ascii().parse::<u8>()
+                                    {
+                                        on_cmd(MqttCmd::Brightness(b.clamp(1, 100)));
+                                    }
                                 }
                             }
                         }

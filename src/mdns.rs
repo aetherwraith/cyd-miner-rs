@@ -70,6 +70,7 @@ fn append_a_record_compressed(
     hostname: &[u8],
     ip: [u8; 4],
     ttl: u32,
+    cache_flush: bool,
     out: &mut [u8],
     pos: &mut usize,
 ) -> bool {
@@ -81,16 +82,24 @@ fn append_a_record_compressed(
         return false;
     }
     let tb = ttl.to_be_bytes();
-    // TYPE=A (1), CLASS=IN+cache-flush (0x8001), TTL, RDLENGTH=4, RDATA=ip
+    let cls_hi = if cache_flush { 0x80 } else { 0x00 };
+    // TYPE=A (1), CLASS=IN (+optional cache-flush), TTL, RDLENGTH=4, RDATA=ip
     out[*pos..*pos + 10]
-        .copy_from_slice(&[0x00, 0x01, 0x80, 0x01, tb[0], tb[1], tb[2], tb[3], 0x00, 0x04]);
+        .copy_from_slice(&[0x00, 0x01, cls_hi, 0x01, tb[0], tb[1], tb[2], tb[3], 0x00, 0x04]);
     *pos += 10;
     out[*pos..*pos + 4].copy_from_slice(&ip);
     *pos += 4;
     true
 }
 
-fn build_a_response(txid: [u8; 2], hostname: &[u8], ip: [u8; 4], ttl: u32, out: &mut [u8]) -> usize {
+fn build_a_response(
+    txid: [u8; 2],
+    hostname: &[u8],
+    ip: [u8; 4],
+    ttl: u32,
+    cache_flush: bool,
+    out: &mut [u8],
+) -> usize {
     if hostname.is_empty() || out.len() < 64 {
         return 0;
     }
@@ -99,7 +108,7 @@ fn build_a_response(txid: [u8; 2], hostname: &[u8], ip: [u8; 4], ttl: u32, out: 
         txid[0], txid[1], 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
     ]);
     let mut pos = 12;
-    if append_a_record_compressed(None, hostname, ip, ttl, out, &mut pos) {
+    if append_a_record_compressed(None, hostname, ip, ttl, cache_flush, out, &mut pos) {
         pos
     } else {
         0
@@ -195,18 +204,20 @@ fn build_txt_rdata(meta: &MdnsMeta, out: &mut [u8; 128]) -> usize {
 
 /// Build compressed DNS-SD response:
 /// AN=2 (PTR `_nerdminer._tcp.local`, PTR `_http._tcp.local`), AR=5 (2× SRV + 2× rich TXT + A).
-fn build_ptr_response(
+pub fn build_ptr_response(
     txid: [u8; 2],
     meta: &MdnsMeta,
     ip: [u8; 4],
     ttl: u32,
+    cache_flush: bool,
     out: &mut [u8],
 ) -> usize {
     let hostname = meta.hostname.as_bytes();
-    if hostname.is_empty() || out.len() < 360 {
+    if hostname.is_empty() || out.len() < 400 {
         return 0;
     }
     let tb = ttl.to_be_bytes();
+    let cls_hi = if cache_flush { 0x80 } else { 0x00 };
     out[0..12].copy_from_slice(&[
         txid[0], txid[1], 0x84, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05,
     ]);
@@ -258,7 +269,7 @@ fn build_ptr_response(
         return 0;
     }
     let rd_pos = pos + 8;
-    out[pos..pos + 8].copy_from_slice(&[0x00, 0x21, 0x80, 0x01, tb[0], tb[1], tb[2], tb[3]]);
+    out[pos..pos + 8].copy_from_slice(&[0x00, 0x21, cls_hi, 0x01, tb[0], tb[1], tb[2], tb[3]]);
     pos += 10;
     let srv_start = pos;
     out[pos..pos + 6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x50]);
@@ -273,7 +284,7 @@ fn build_ptr_response(
     if !push_ptr(http_inst_off, out, &mut pos) || pos + 18 > out.len() {
         return 0;
     }
-    out[pos..pos + 8].copy_from_slice(&[0x00, 0x21, 0x80, 0x01, tb[0], tb[1], tb[2], tb[3]]);
+    out[pos..pos + 8].copy_from_slice(&[0x00, 0x21, cls_hi, 0x01, tb[0], tb[1], tb[2], tb[3]]);
     out[pos + 8..pos + 10].copy_from_slice(&8u16.to_be_bytes()); // 6 B hdr + 2 B ptr
     out[pos + 10..pos + 16].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x50]);
     pos += 16;
@@ -288,7 +299,7 @@ fn build_ptr_response(
         if !push_ptr(inst_off, out, &mut pos) || pos + 10 + txt_len > out.len() {
             return 0;
         }
-        out[pos..pos + 8].copy_from_slice(&[0x00, 0x10, 0x80, 0x01, tb[0], tb[1], tb[2], tb[3]]);
+        out[pos..pos + 8].copy_from_slice(&[0x00, 0x10, cls_hi, 0x01, tb[0], tb[1], tb[2], tb[3]]);
         out[pos + 8..pos + 10].copy_from_slice(&(txt_len as u16).to_be_bytes());
         pos += 10;
         out[pos..pos + txt_len].copy_from_slice(&txt_buf[..txt_len]);
@@ -296,7 +307,8 @@ fn build_ptr_response(
     }
 
     // 7. A `<host>.local` -> ip
-    if !append_a_record_compressed(Some(host_local_off), hostname, ip, ttl, out, &mut pos) {
+    if !append_a_record_compressed(Some(host_local_off), hostname, ip, ttl, cache_flush, out, &mut pos)
+    {
         return 0;
     }
     pos
@@ -423,6 +435,14 @@ pub async fn run_mdns_responder<F>(stack: Stack<'static>, get_meta: F) -> !
 where
     F: Fn() -> MdnsMeta,
 {
+    // Heap-box mDNS buffers so Soft-AP mode pays ~0 B static .bss when mDNS is never spawned.
+    alloc::boxed::Box::pin(run_mdns_responder_inner(stack, get_meta)).await
+}
+
+async fn run_mdns_responder_inner<F>(stack: Stack<'static>, get_meta: F) -> !
+where
+    F: Fn() -> MdnsMeta,
+{
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
     let mut rx_buf = [0u8; 512];
     let mut tx_meta = [PacketMetadata::EMPTY; 2];
@@ -454,9 +474,10 @@ where
             meta.hostname, ip[0], ip[1], ip[2], ip[3]
         );
 
-        // Unsolicited announcement on boot/connect
+        // Unsolicited announcement on boot/connect (build_ptr_response already includes A record)
         let mut buf = [0u8; 512];
-        send_mdns_records(&sock, None, [0, 0], &meta, ip, 120, true, true, true, &mut buf).await;
+        send_mdns_records(&sock, None, [0, 0], &meta, ip, 120, true, false, true, true, &mut buf)
+            .await;
 
         let mut last_meta = meta;
         let mut last_ip = ip;
@@ -470,6 +491,22 @@ where
                 .unwrap_or(last_ip);
             let m_now = get_meta();
             if (m_now != last_meta && !m_now.hostname.is_empty()) || cur_ip != last_ip {
+                if m_now.hostname != last_meta.hostname && !last_meta.hostname.is_empty() {
+                    send_mdns_records(
+                        &sock,
+                        None,
+                        [0, 0],
+                        &last_meta,
+                        last_ip,
+                        0,
+                        true,
+                        false,
+                        true,
+                        false,
+                        &mut buf,
+                    )
+                    .await;
+                }
                 if !m_now.hostname.is_empty() {
                     last_meta = m_now;
                 }
@@ -482,6 +519,7 @@ where
                     last_ip,
                     120,
                     true,
+                    false,
                     true,
                     false,
                     &mut buf,
@@ -498,8 +536,11 @@ where
                 embassy_futures::select::Either3::First(()) => {}
                 embassy_futures::select::Either3::Second(()) => {
                     let m = get_meta();
-                    send_mdns_records(&sock, None, [0, 0], &m, cur_ip, 0, true, true, false, &mut buf)
-                        .await;
+                    // Single atomic TTL=0 goodbye packet covering PTR + SRV + TXT + A
+                    send_mdns_records(
+                        &sock, None, [0, 0], &m, cur_ip, 0, true, false, true, false, &mut buf,
+                    )
+                    .await;
                     Timer::after(Duration::from_secs(5)).await;
                 }
                 embassy_futures::select::Either3::Third(Ok((n, ep))) => {
@@ -516,6 +557,7 @@ where
                             &m,
                             cur_ip,
                             120,
+                            !legacy,
                             qm.want_a && !qm.want_ptr,
                             qm.want_ptr,
                             qm.want_services,
@@ -533,6 +575,20 @@ where
     }
 }
 
+async fn send_to_dst(sock: &UdpSocket<'_>, unicast_dst: Option<UdpMetadata>, pkt: &[u8]) {
+    if pkt.is_empty() {
+        return;
+    }
+    match unicast_dst {
+        Some(ep) => {
+            let _ = sock.send_to(pkt, ep).await;
+        }
+        None => {
+            let _ = sock.send_to(pkt, (MDNS_ADDR, MDNS_PORT)).await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_mdns_records(
     sock: &UdpSocket<'_>,
@@ -541,6 +597,7 @@ async fn send_mdns_records(
     meta: &MdnsMeta,
     ip: [u8; 4],
     ttl: u32,
+    cache_flush: bool,
     send_a: bool,
     send_ptr: bool,
     send_services: bool,
@@ -548,29 +605,14 @@ async fn send_mdns_records(
 ) {
     if send_services {
         let len = build_services_response(txid, ttl, resp);
-        if len > 0 {
-            match unicast_dst {
-                Some(ep) => { let _ = sock.send_to(&resp[..len], ep).await; }
-                None => { let _ = sock.send_to(&resp[..len], (MDNS_ADDR, MDNS_PORT)).await; }
-            }
-        }
+        send_to_dst(sock, unicast_dst, &resp[..len]).await;
     }
     if send_a {
-        let len = build_a_response(txid, meta.hostname.as_bytes(), ip, ttl, resp);
-        if len > 0 {
-            match unicast_dst {
-                Some(ep) => { let _ = sock.send_to(&resp[..len], ep).await; }
-                None => { let _ = sock.send_to(&resp[..len], (MDNS_ADDR, MDNS_PORT)).await; }
-            }
-        }
+        let len = build_a_response(txid, meta.hostname.as_bytes(), ip, ttl, cache_flush, resp);
+        send_to_dst(sock, unicast_dst, &resp[..len]).await;
     }
     if send_ptr {
-        let len = build_ptr_response(txid, meta, ip, ttl, resp);
-        if len > 0 {
-            match unicast_dst {
-                Some(ep) => { let _ = sock.send_to(&resp[..len], ep).await; }
-                None => { let _ = sock.send_to(&resp[..len], (MDNS_ADDR, MDNS_PORT)).await; }
-            }
-        }
+        let len = build_ptr_response(txid, meta, ip, ttl, cache_flush, resp);
+        send_to_dst(sock, unicast_dst, &resp[..len]).await;
     }
 }

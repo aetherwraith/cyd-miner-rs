@@ -47,44 +47,80 @@ async fn gated_https_get_many<P: Fn() -> bool>(
     stack: Stack<'static>,
     host: &str,
     paths: &[&str],
-    tls_rx: &mut [u8],
-    tls_tx: &mut [u8],
     resp_buf: &mut [u8],
     is_paused: &P,
     on_resp: &mut dyn FnMut(usize, &str),
-) {
+) -> bool {
     if is_paused() {
-        return;
+        return false;
     }
     let _gate = crate::TLS_GATE.lock().await;
     if is_paused() {
-        return;
+        return false;
     }
     let _tls_active = crate::TlsActiveGuard::enter();
-    https_get_many(stack, host, paths, tls_rx, tls_tx, resp_buf, on_resp).await;
+    let Some((mut tls_rx, mut tls_tx)) = alloc_tls_bufs() else {
+        return false;
+    };
+    https_get_many(stack, host, paths, &mut tls_rx, &mut tls_tx, resp_buf, on_resp).await;
+    true
+}
+
+fn is_discord_host(host: &str) -> bool {
+    let mut low: String<64> = String::new();
+    for b in host.bytes().take(64) {
+        let _ = low.push((b.to_ascii_lowercase()) as char);
+    }
+    let h = low.as_str();
+    h == "discord.com"
+        || h.ends_with(".discord.com")
+        || h == "discordapp.com"
+        || h.ends_with(".discordapp.com")
+}
+
+async fn post_webhook_stream<S: embedded_io_async::Read + embedded_io_async::Write>(
+    stream: &mut S,
+    req: &[u8],
+    payload: &[u8],
+    title: &str,
+) -> bool {
+    if send_all(stream, req).await.is_ok() && send_all(stream, payload).await.is_ok() {
+        let mut bs = BufferedStream::new(stream, Duration::from_secs(4));
+        if let Ok(head) = read_http_head(&mut bs, None).await {
+            if head.status >= 200 && head.status < 300 {
+                info!("Alert webhook '{}' -> HTTP {}", title, head.status);
+                return true;
+            }
+            warn!("Alert webhook '{}' -> HTTP {}", title, head.status);
+            return false;
+        }
+    }
+    warn!("Alert webhook '{}' send/read failed", title);
+    false
 }
 
 /// Send a lightweight webhook POST alert (`ntfy.sh`-compatible plain text or Discord JSON webhook).
 /// Callers should `Box::pin(...)` this future so it never bloats permanent task `.bss`.
 #[inline(never)]
-pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, body: &str) {
+pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, body: &str) -> bool {
     let Ok(u) = parse_http_url(url) else {
-        return;
+        warn!("Alert webhook URL invalid");
+        return false;
     };
     let Ok(Some(ip)) =
         embassy_time::with_timeout(Duration::from_secs(5), crate::resolve_host(stack, u.host)).await
     else {
         warn!("Alert webhook DNS failed for {}", u.host);
-        return;
+        return false;
     };
     let Some(mut rx_buf) = try_alloc_vec(1024, 0u8) else {
-        return;
+        return false;
     };
     let Some(mut tx_buf) = try_alloc_vec(512, 0u8) else {
-        return;
+        return false;
     };
 
-    let is_discord = u.host.contains("discord.com") || u.host.contains("discordapp.com");
+    let is_discord = is_discord_host(u.host);
     let mut payload: String<256> = String::new();
     if is_discord {
         let _ = payload.push_str("{\"content\":\"**");
@@ -96,11 +132,7 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
         let _ = payload.push_str(body);
     }
 
-    let hdr_host = if u.port != u.default_port || u.host.contains(':') {
-        u.host_port
-    } else {
-        u.host
-    };
+    let hdr_host = u.header_host();
     let slash = if u.prepend_slash { "/" } else { "" };
     let mut req: String<512> = String::new();
     let ct = if is_discord {
@@ -119,11 +151,19 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
     )
     .is_err()
     {
-        return;
+        return false;
     }
     if !is_discord {
-        let clean_title: String<48> = crate::hstr(title);
-        let _ = write!(req, "Title: {}\r\n", clean_title.replace(['\r', '\n'], " "));
+        let mut clean_title: String<48> = String::new();
+        for ch in title.chars() {
+            let c = if matches!(ch, '\r' | '\n') { ' ' } else { ch };
+            if clean_title.push(c).is_err() {
+                break;
+            }
+        }
+        if write!(req, "Title: {}\r\n", clean_title).is_err() {
+            return false;
+        }
     }
     if write!(
         req,
@@ -132,43 +172,32 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
     )
     .is_err()
     {
-        return;
+        return false;
     }
 
     if u.is_tls {
         let _gate = crate::TLS_GATE.lock().await;
         let _tls_active = crate::TlsActiveGuard::enter();
         let Some((mut tls_rx, mut tls_tx)) = alloc_tls_bufs() else {
-            return;
+            return false;
         };
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         if open_tcp_with_timeout(&mut sock, ip, u.port, 4, 8).await.is_err() {
-            return;
+            warn!("Alert webhook connect failed ({})", u.host);
+            return false;
         }
         let Ok(mut tls) = open_tls(sock, u.host, &mut tls_rx, &mut tls_tx, 6).await else {
-            return;
+            warn!("Alert webhook TLS failed ({})", u.host);
+            return false;
         };
-        if send_all(&mut tls, req.as_bytes()).await.is_ok()
-            && send_all(&mut tls, payload.as_bytes()).await.is_ok()
-        {
-            let mut bs = BufferedStream::new(&mut tls, Duration::from_secs(4));
-            if let Ok(head) = read_http_head(&mut bs, None).await {
-                info!("Alert webhook '{}' -> HTTP {}", title, head.status);
-            }
-        }
+        post_webhook_stream(&mut tls, req.as_bytes(), payload.as_bytes(), title).await
     } else {
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         if open_tcp_with_timeout(&mut sock, ip, u.port, 4, 6).await.is_err() {
-            return;
+            warn!("Alert webhook connect failed ({})", u.host);
+            return false;
         }
-        if send_all(&mut sock, req.as_bytes()).await.is_ok()
-            && send_all(&mut sock, payload.as_bytes()).await.is_ok()
-        {
-            let mut bs = BufferedStream::new(&mut sock, Duration::from_secs(4));
-            if let Ok(head) = read_http_head(&mut bs, None).await {
-                info!("Alert webhook '{}' -> HTTP {}", title, head.status);
-            }
-        }
+        post_webhook_stream(&mut sock, req.as_bytes(), payload.as_bytes(), title).await
     }
 }
 
@@ -196,17 +225,16 @@ async fn poll_chain_once<P: Fn() -> bool>(
         && let Ok(u) = parse_http_url(chain_url)
         && !u.is_tls
     {
-        let base = u.path.trim_end_matches('/');
+        let raw_base = u.path.split('?').next().unwrap_or("").trim_end_matches('/');
+        let base = raw_base.strip_suffix("/api").unwrap_or(raw_base);
         let mut p_h: String<96> = String::new();
         let mut p_f: String<96> = String::new();
+        let mut p_e: String<96> = String::new();
         if write!(p_h, "{}/api/blocks/tip/height", base).is_ok()
             && write!(p_f, "{}/api/v1/fees/recommended", base).is_ok()
+            && write!(p_e, "{}/api/fee-estimates", base).is_ok()
         {
-            let hdr_host = if u.port != u.default_port || u.host.contains(':') {
-                u.host_port
-            } else {
-                u.host
-            };
+            let hdr_host = u.header_host();
             http_get_many(
                 stack,
                 u.host,
@@ -230,25 +258,33 @@ async fn poll_chain_once<P: Fn() -> bool>(
                 },
             )
             .await;
+            // Self-hosted Esplora/Electrs serves fees at /api/fee-estimates rather than /api/v1/fees/recommended
+            if got_h && !got_fee {
+                http_get_many(
+                    stack,
+                    u.host,
+                    u.port,
+                    hdr_host,
+                    &[p_e.as_str()],
+                    &mut resp_buf,
+                    &mut |_, body| {
+                        if let Some(f) = parse_u32_field(body, "1") {
+                            stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
+                            got_fee = true;
+                        }
+                    },
+                )
+                .await;
+            }
         }
     }
 
-    // Allocate TLS buffers once while checking TLS_GATE per-host so OTA/QNH/WiFi scan never starve.
-    let (mut tls_rx, mut tls_tx) = {
-        let _gate = crate::TLS_GATE.lock().await;
-        if is_paused() {
-            return Some(round_ok);
-        }
-        alloc_tls_bufs()?
-    };
-
+    let mut alloc_ok = true;
     if coin == "bch" {
-        gated_https_get_many(
+        alloc_ok &= gated_https_get_many(
             stack,
             "api.bitcore.io",
             &["/api/BCH/mainnet/block/tip", "/api/BCH/mainnet/fee/2"],
-            &mut tls_rx,
-            &mut tls_tx,
             &mut resp_buf,
             is_paused,
             &mut |idx, body| {
@@ -264,16 +300,20 @@ async fn poll_chain_once<P: Fn() -> bool>(
         )
         .await;
     } else if !got_h || !got_fee {
-        gated_https_get_many(
+        let bs_paths: &[&str] = match (got_h, got_fee) {
+            (false, false) => &["/api/blocks/tip/height", "/api/fee-estimates"],
+            (false, true) => &["/api/blocks/tip/height"],
+            (true, false) => &["/api/fee-estimates"],
+            (true, true) => &[],
+        };
+        alloc_ok &= gated_https_get_many(
             stack,
             "blockstream.info",
-            &["/api/blocks/tip/height", "/api/fee-estimates"],
-            &mut tls_rx,
-            &mut tls_tx,
+            bs_paths,
             &mut resp_buf,
             is_paused,
             &mut |idx, body| {
-                if idx == 0 {
+                if bs_paths[idx].ends_with("height") {
                     if let Ok(h) = body.trim_ascii().parse::<u32>() {
                         stats.block_height = h;
                         got_h = true;
@@ -293,12 +333,10 @@ async fn poll_chain_once<P: Fn() -> bool>(
                 (true, false) => &["/api/v1/fees/recommended"],
                 (true, true) => &[],
             };
-            gated_https_get_many(
+            alloc_ok &= gated_https_get_many(
                 stack,
                 "mempool.space",
                 mempool_paths,
-                &mut tls_rx,
-                &mut tls_tx,
                 &mut resp_buf,
                 is_paused,
                 &mut |idx, body| {
@@ -321,12 +359,10 @@ async fn poll_chain_once<P: Fn() -> bool>(
     if !is_paused() {
         let mut path: String<48> = String::new();
         let _ = write!(path, "/v2/prices/{}-{}/spot", coin_upper, cur_upper);
-        gated_https_get_many(
+        alloc_ok &= gated_https_get_many(
             stack,
             "api.coinbase.com",
             &[&path],
-            &mut tls_rx,
-            &mut tls_tx,
             &mut resp_buf,
             is_paused,
             &mut |_, body| {
@@ -354,12 +390,10 @@ async fn poll_chain_once<P: Fn() -> bool>(
             "/api/v3/simple/price?ids={}&vs_currencies={}",
             cg_id, cg_cur
         );
-        gated_https_get_many(
+        alloc_ok &= gated_https_get_many(
             stack,
             "api.coingecko.com",
             &[&cg_path],
-            &mut tls_rx,
-            &mut tls_tx,
             &mut resp_buf,
             is_paused,
             &mut |_, body| {
@@ -372,7 +406,11 @@ async fn poll_chain_once<P: Fn() -> bool>(
         .await;
     }
 
-    Some(round_ok)
+    if !alloc_ok && !round_ok {
+        None
+    } else {
+        Some(round_ok)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,7 +428,7 @@ where
     F: Fn() -> String<8>,
     C: Fn() -> &'static str,
     U: Fn() -> String<96>,
-    A: Fn() -> String<96>,
+    A: Fn() -> String<160>,
     W: FnMut() -> Option<(String<32>, String<96>)>,
     P: Fn() -> bool,
     G: FnMut(ChainStats),
@@ -400,7 +438,7 @@ where
     let mut last_coin = get_coin();
     let mut fail_streak: u8 = 0;
 
-    async fn drain_alerts<A: Fn() -> String<96>, W: FnMut() -> Option<(String<32>, String<96>)>, P: Fn() -> bool>(
+    async fn drain_alerts<A: Fn() -> String<160>, W: FnMut() -> Option<(String<32>, String<96>)>, P: Fn() -> bool>(
         stack: Stack<'static>,
         get_alert_url: &A,
         pop_alert: &mut W,
@@ -412,13 +450,24 @@ where
             };
             let url = get_alert_url();
             if !url.is_empty() {
-                alloc::boxed::Box::pin(send_webhook_alert(
+                let sent = alloc::boxed::Box::pin(send_webhook_alert(
                     stack,
                     url.as_str(),
                     title.as_str(),
                     body.as_str(),
                 ))
                 .await;
+                if !sent && !is_paused() && stack.is_link_up() {
+                    // Single delayed retry for transient WAN blips (e.g. during pool failover)
+                    Timer::after(Duration::from_secs(3)).await;
+                    let _ = alloc::boxed::Box::pin(send_webhook_alert(
+                        stack,
+                        url.as_str(),
+                        title.as_str(),
+                        body.as_str(),
+                    ))
+                    .await;
+                }
             }
         }
     }
@@ -478,44 +527,31 @@ where
         if !get_currency().as_str().eq_ignore_ascii_case(cur.as_str()) || get_coin() != coin {
             continue;
         }
-        if round_ok && (stats.block_height > 0 || stats.btc_price > 0) {
+        let total_steps = if round_ok && (stats.block_height > 0 || stats.btc_price > 0) {
             fail_streak = 0;
             info!(
                 "Chain stats ({}): height={} fee={} sat/vB price={}",
                 coin_upper, stats.block_height, stats.fast_fee_sat, stats.btc_price
             );
             on_update(stats.clone());
-            let total_steps = if stats.block_height > 0 && stats.btc_price > 0 { 60 } else { 15 };
-            for _ in 0..total_steps {
-                drain_alerts(stack, &get_alert_url, &mut pop_alert, &is_paused).await;
-                Timer::after(Duration::from_secs(2)).await;
-                let now_cur = get_currency();
-                let now_coin = get_coin();
-                if !now_cur.as_str().eq_ignore_ascii_case(last_cur.as_str())
-                    || now_coin != last_coin
-                {
-                    break;
-                }
-            }
+            if stats.block_height > 0 && stats.btc_price > 0 { 60 } else { 15 }
         } else {
             fail_streak = fail_streak.saturating_add(1);
-            let wait_s = match fail_streak {
-                1 => 10,
-                2 => 20,
-                3 => 60,
-                _ => 120,
-            };
-            for _ in 0..(wait_s / 2) {
-                drain_alerts(stack, &get_alert_url, &mut pop_alert, &is_paused).await;
-                Timer::after(Duration::from_secs(2)).await;
-                let now_cur = get_currency();
-                let now_coin = get_coin();
-                if !now_cur.as_str().eq_ignore_ascii_case(last_cur.as_str())
-                    || now_coin != last_coin
-                {
-                    fail_streak = 0;
-                    break;
-                }
+            match fail_streak {
+                1 => 5,
+                2 => 10,
+                3 => 30,
+                _ => 60,
+            }
+        };
+        for _ in 0..total_steps {
+            drain_alerts(stack, &get_alert_url, &mut pop_alert, &is_paused).await;
+            Timer::after(Duration::from_secs(2)).await;
+            let now_cur = get_currency();
+            let now_coin = get_coin();
+            if !now_cur.as_str().eq_ignore_ascii_case(last_cur.as_str()) || now_coin != last_coin {
+                fail_streak = 0;
+                break;
             }
         }
     }

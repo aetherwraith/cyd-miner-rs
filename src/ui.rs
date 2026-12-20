@@ -790,7 +790,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     let wlbl = match snap.spark_window {
                         1 => "15m",
                         2 => "1h",
-                        _ => "2m",
+                        _ => "48s",
                     };
                     Text::with_alignment(
                         wlbl,
@@ -2389,10 +2389,11 @@ fn draw_ip_qr<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) ->
     let mut url: String<32> = String::new();
     let _ = write!(url, "http://{}/", snap.ip_str);
     if let Some(qr) = encode_qr_v2_l(url.as_str()) {
-        fill_rect(disp, 18, 46, 112, 6, Rgb565::WHITE)?;
-        fill_rect(disp, 18, 152, 112, 6, Rgb565::WHITE)?;
-        fill_rect(disp, 18, 52, 6, 100, Rgb565::WHITE)?;
-        fill_rect(disp, 124, 52, 6, 100, Rgb565::WHITE)?;
+        // 12px (3-module) white quiet zone around 25x25 QR at 4px/module (100x100 inside 124x124)
+        fill_rect(disp, 14, 42, 124, 12, Rgb565::WHITE)?;
+        fill_rect(disp, 14, 154, 124, 12, Rgb565::WHITE)?;
+        fill_rect(disp, 14, 54, 12, 100, Rgb565::WHITE)?;
+        fill_rect(disp, 126, 54, 12, 100, Rgb565::WHITE)?;
         let qr_pixels = (0..(100usize * 100usize)).map(|i| {
             let r = (i / 100) / 4;
             let c = (i % 100) / 4;
@@ -2402,23 +2403,23 @@ fn draw_ip_qr<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) ->
                 Rgb565::WHITE
             }
         });
-        disp.fill_contiguous(&Rectangle::new(Point::new(24, 52), Size::new(100, 100)), qr_pixels)?;
+        disp.fill_contiguous(&Rectangle::new(Point::new(26, 54), Size::new(100, 100)), qr_pixels)?;
     }
     Text::new(
         "DASHBOARD QR",
-        Point::new(142, 62),
+        Point::new(148, 62),
         MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent),
     )
     .draw(disp)?;
     Text::new(
         "Scan to open Web UI:",
-        Point::new(142, 86),
+        Point::new(148, 86),
         MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
     )
     .draw(disp)?;
     Text::new(
         url.as_str(),
-        Point::new(142, 106),
+        Point::new(148, 106),
         MonoTextStyle::new(&FONT_7X13_BOLD, EMERALD),
     )
     .draw(disp)?;
@@ -2426,13 +2427,13 @@ fn draw_ip_qr<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) ->
     let _ = write!(mdns_s, "{}.local", crate::prefix_chars(&snap.hostname, 18));
     Text::new(
         mdns_s.as_str(),
-        Point::new(142, 128),
+        Point::new(148, 128),
         MonoTextStyle::new(&FONT_6X10, TEXT_PRIMARY),
     )
     .draw(disp)?;
     Text::new(
         "Tap anywhere to close",
-        Point::new(142, 166),
+        Point::new(148, 166),
         MonoTextStyle::new(&FONT_6X10, GOLD),
     )
     .draw(disp)?;

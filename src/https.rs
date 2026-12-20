@@ -59,10 +59,25 @@ pub struct ParsedHttpUrl<'a> {
     pub prepend_slash: bool,
 }
 
+impl<'a> ParsedHttpUrl<'a> {
+    /// Formatted `Host:` header value (includes `:port` when non-default or IPv6 literal).
+    pub fn header_host(&self) -> &'a str {
+        if self.port != self.default_port || self.host.contains(':') {
+            self.host_port
+        } else {
+            self.host
+        }
+    }
+}
+
 /// Parse `http://` or `https://` URLs (case-insensitive scheme, strips `#fragment`,
+/// rejects control/whitespace bytes to prevent HTTP request/header injection,
 /// handles IPv6 `[host]:port` literals, `?query` without `/`, rejects port `0`).
 pub fn parse_http_url<'a>(url: &'a str) -> Result<ParsedHttpUrl<'a>, &'static str> {
     let no_frag = url.trim_ascii().split('#').next().unwrap_or("");
+    if no_frag.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("url contains invalid whitespace or control chars");
+    }
     let (is_tls, default_port, rest) =
         if let Some(r) = crate::strip_prefix_ascii_case(no_frag, "https://") {
             (true, 443u16, r)
@@ -139,11 +154,7 @@ pub fn write_get_request_range(
     keep_alive: bool,
     range_start: Option<u32>,
 ) -> core::fmt::Result {
-    let hdr_host = if u.port != u.default_port || u.host.contains(':') {
-        u.host_port
-    } else {
-        u.host
-    };
+    let hdr_host = u.header_host();
     let slash = if u.prepend_slash { "/" } else { "" };
     let conn = if keep_alive { "keep-alive" } else { "close" };
     write!(
@@ -338,11 +349,15 @@ pub async fn read_http_head<R: AsyncRead>(
                         head.content_range_start = start_s.trim_ascii().parse::<u32>().ok();
                     }
                 } else if kt.eq_ignore_ascii_case("transfer-encoding")
-                    && vt.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                    && vt
+                        .split(',')
+                        .any(|tok| tok.trim_ascii().eq_ignore_ascii_case("chunked"))
                 {
                     head.chunked = true;
                 } else if kt.eq_ignore_ascii_case("connection")
-                    && vt.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"close"))
+                    && vt
+                        .split(',')
+                        .any(|tok| tok.trim_ascii().eq_ignore_ascii_case("close"))
                 {
                     head.close_conn = true;
                 }
@@ -572,6 +587,48 @@ pub async fn send_all<W: AsyncWrite>(stream: &mut W, req: &[u8]) -> Result<(), &
     Ok(())
 }
 
+async fn run_get_batch<S: AsyncRead + AsyncWrite>(
+    stream: &mut S,
+    hdr_host: &str,
+    paths: &[&str],
+    idx: &mut usize,
+    req: &mut String<256>,
+    body_buf: &mut [u8],
+    on_resp: &mut dyn FnMut(usize, &str),
+) -> bool {
+    let mut bs = BufferedStream::new(stream, Duration::from_secs(4));
+    let mut reused = false;
+    while *idx < paths.len() {
+        req.clear();
+        let keep_alive = *idx + 1 < paths.len();
+        if write_http_get(req, hdr_host, paths[*idx], false, keep_alive).is_err() {
+            return false;
+        }
+        if send_all(bs.inner, req.as_bytes()).await.is_err() {
+            return reused;
+        }
+        let Ok(head) = read_http_head(&mut bs, None).await else {
+            return reused;
+        };
+        if head.status != 200 {
+            return false;
+        }
+        let Some(n) = read_body_into(&mut bs, &head, body_buf).await else {
+            return false;
+        };
+        if let Ok(body) = core::str::from_utf8(&body_buf[..n]) {
+            on_resp(*idx, body);
+        }
+        *idx += 1;
+        reused = true;
+        let closed = head.close_conn || (!head.chunked && head.content_length.is_none());
+        if closed {
+            return true;
+        }
+    }
+    false
+}
+
 /// Plain-HTTP sibling to `https_get_many` for local LAN servers (zero TLS RAM).
 pub async fn http_get_many(
     stack: Stack<'static>,
@@ -601,41 +658,8 @@ pub async fn http_get_many(
         if open_tcp_with_timeout(&mut sock, ip, port, 3, 5).await.is_err() {
             return;
         }
-        let mut bs = BufferedStream::new(&mut sock, Duration::from_secs(4));
-        let mut reused = false;
-        while idx < paths.len() {
-            req.clear();
-            let keep_alive = idx + 1 < paths.len();
-            if write_http_get(&mut req, hdr_host, paths[idx], false, keep_alive).is_err() {
-                return;
-            }
-            if send_all(bs.inner, req.as_bytes()).await.is_err() {
-                if reused {
-                    break;
-                }
-                return;
-            }
-            let Ok(head) = read_http_head(&mut bs, None).await else {
-                if reused {
-                    break;
-                }
-                return;
-            };
-            if head.status != 200 {
-                return;
-            }
-            let Some(n) = read_body_into(&mut bs, &head, body_buf).await else {
-                return;
-            };
-            if let Ok(body) = core::str::from_utf8(&body_buf[..n]) {
-                on_resp(idx, body);
-            }
-            idx += 1;
-            reused = true;
-            let closed = head.close_conn || (!head.chunked && head.content_length.is_none());
-            if closed {
-                break;
-            }
+        if !run_get_batch(&mut sock, hdr_host, paths, &mut idx, &mut req, body_buf, on_resp).await {
+            return;
         }
     }
 }
@@ -651,7 +675,7 @@ pub async fn https_get_many(
     body_buf: &mut [u8],
     on_resp: &mut dyn FnMut(usize, &str),
 ) {
-    let Ok(Some(embassy_net::IpAddress::Ipv4(ip))) =
+    let Ok(Some(ip)) =
         embassy_time::with_timeout(Duration::from_secs(5), crate::resolve_host(stack, host)).await
     else {
         log::warn!("TLS {}: DNS failed/timeout", host);
@@ -669,7 +693,7 @@ pub async fn https_get_many(
     let mut req: String<256> = String::new();
     while idx < paths.len() {
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        if let Err(e) = open_tcp_with_timeout(&mut sock, embassy_net::IpAddress::Ipv4(ip), 443, 4, 8).await {
+        if let Err(e) = open_tcp_with_timeout(&mut sock, ip, 443, 4, 8).await {
             log::warn!("TLS {}: {}", host, e);
             return;
         }
@@ -680,42 +704,8 @@ pub async fn https_get_many(
                 return;
             }
         };
-
-        let mut bs = BufferedStream::new(&mut tls, Duration::from_secs(4));
-        let mut reused = false;
-        while idx < paths.len() {
-            req.clear();
-            let keep_alive = idx + 1 < paths.len();
-            if write_http_get(&mut req, host, paths[idx], false, keep_alive).is_err() {
-                return;
-            }
-            if send_all(bs.inner, req.as_bytes()).await.is_err() {
-                if reused {
-                    break; // Peer closed keep-alive socket; retry once on fresh connection
-                }
-                return;
-            }
-            let Ok(head) = read_http_head(&mut bs, None).await else {
-                if reused {
-                    break;
-                }
-                return;
-            };
-            if head.status != 200 {
-                return;
-            }
-            let Some(n) = read_body_into(&mut bs, &head, body_buf).await else {
-                return;
-            };
-            if let Ok(body) = core::str::from_utf8(&body_buf[..n]) {
-                on_resp(idx, body);
-            }
-            idx += 1;
-            reused = true;
-            let closed = head.close_conn || (!head.chunked && head.content_length.is_none());
-            if closed {
-                break;
-            }
+        if !run_get_batch(&mut tls, host, paths, &mut idx, &mut req, body_buf, on_resp).await {
+            return;
         }
     }
 }

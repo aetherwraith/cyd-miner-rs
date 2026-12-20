@@ -90,6 +90,7 @@ pub static WIFI_RECONNECTS: AtomicU32 = AtomicU32::new(0);
 pub static LAST_JOB_UPTIME_S: AtomicU32 = AtomicU32::new(0);
 pub static HW_STALLS: AtomicU32 = AtomicU32::new(0);
 pub static STATS_RESET_REQ: AtomicBool = AtomicBool::new(false);
+pub static CORE1_RESET_BEST: AtomicBool = AtomicBool::new(false);
 
 pub static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, String<512>> = Mutex::new(String::new());
 pub static OTA_SLOT: Mutex<CriticalSectionRawMutex, &'static str> = Mutex::new("factory");
@@ -116,7 +117,7 @@ pub static PENDING_PREVIEW: Channel<CriticalSectionRawMutex, PreviewPatch, 4> = 
 pub static RECONNECT_TARGET: Mutex<CriticalSectionRawMutex, Option<(String<64>, u16)>> =
     Mutex::new(None);
 pub static CURRENT_WORK: CsMutex<RefCell<Option<PreparedWork>>> = CsMutex::new(RefCell::new(None));
-pub static SHARE_QUEUE: CsMutex<RefCell<Vec<ShareSubmit, 8>>> = CsMutex::new(RefCell::new(Vec::new()));
+pub static SHARE_QUEUE: CsMutex<RefCell<Vec<ShareSubmit, 4>>> = CsMutex::new(RefCell::new(Vec::new()));
 pub static SHARE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static UDP_CELEBRATE_SIG: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static UDP_CELEBRATE_BLOCK: AtomicBool = AtomicBool::new(false);
@@ -129,49 +130,9 @@ pub fn queue_alert(title: &str, body: &str) {
         let _ = ALERT_QUEUE.try_send((cyd_miner_rs::hstr(title), cyd_miner_rs::hstr(body)));
     }
 }
-pub static SHARED_ENV: CsMutex<RefCell<EnvSnapshot>> = CsMutex::new(RefCell::new(EnvSnapshot {
-    connected: false,
-    sensor: cyd_miner_rs::env::SensorKind::None,
-    i2c_addr: 0,
-    sda_pin: 22,
-    scl_pin: 27,
-    raw_temp_c: 0.0,
-    temp_c: 0.0,
-    humidity_pct: 0.0,
-    pressure_hpa: 0.0,
-    altitude_m: 0.0,
-    qnh_hpa: 1013.25,
-    gas_kohm: 0.0,
-    voc_baseline_kohm: 0.0,
-    iaq_score: 0,
-    dew_point_c: 0.0,
-    pressure_delta_3h: 0.0,
-    storm_alert: false,
-    min_temp_c: 999.0,
-    max_temp_c: -999.0,
-    min_temp_hhmm: cyd_miner_rs::env::NO_HHMM,
-    max_temp_hhmm: cyd_miner_rs::env::NO_HHMM,
-    min_press_hpa: 9999.0,
-    max_press_hpa: 0.0,
-    min_press_hhmm: cyd_miner_rs::env::NO_HHMM,
-    max_press_hhmm: cyd_miner_rs::env::NO_HHMM,
-    min_hum_pct: 100.0,
-    max_hum_pct: 0.0,
-    min_hum_hhmm: cyd_miner_rs::env::NO_HHMM,
-    max_hum_hhmm: cyd_miner_rs::env::NO_HHMM,
-    extremes_valid: false,
-    qnh_synced: false,
-    sample_count: 0,
-}));
-pub static SHARED_ENV_HIST: CsMutex<RefCell<EnvHistory>> = CsMutex::new(RefCell::new(EnvHistory {
-    press_5m: [0; 36],
-    press_count: 0,
-    press_idx: 0,
-    temp_24h: [0; 48],
-    press_24h: [0; 48],
-    spark_count: 0,
-    spark_idx: 0,
-}));
+pub static SHARED_ENV: CsMutex<RefCell<EnvSnapshot>> = CsMutex::new(RefCell::new(EnvSnapshot::new()));
+pub static SHARED_ENV_HIST: CsMutex<RefCell<Option<alloc::boxed::Box<EnvHistory>>>> =
+    CsMutex::new(RefCell::new(None));
 
 pub static mut APP_CORE_STACK: CoreStack<4096> = CoreStack::new();
 pub static NET_RESOURCES: StaticCell<StackResources<14>> = StaticCell::new();
@@ -332,7 +293,14 @@ pub fn read_env() -> EnvSnapshot {
 }
 
 pub fn read_env_history() -> EnvHistory {
-    critical_section::with(|cs| *SHARED_ENV_HIST.borrow(cs).borrow())
+    critical_section::with(|cs| {
+        SHARED_ENV_HIST
+            .borrow(cs)
+            .borrow()
+            .as_deref()
+            .copied()
+            .unwrap_or_else(EnvHistory::new)
+    })
 }
 
 pub fn read_scan_json() -> String<512> {

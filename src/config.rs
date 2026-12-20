@@ -106,7 +106,7 @@ pub struct MinerConfig {
     pub env_auto_cycle: bool,
     pub env_cycle_secs: u16,
     pub chain_api_url: String<96>,
-    pub alert_url: String<96>,
+    pub alert_url: String<160>,
     pub night_start_mins: i16,
     pub night_end_mins: i16,
     pub ota_require_sha256: bool,
@@ -860,40 +860,42 @@ fn read_verified_slot<'a>(
 }
 
 pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
-    let mut words = [0u32; CONFIG_BUF_WORDS];
-    let seq_a = read_verified_slot(flash, CONFIG_FLASH_OFFSET, &mut words).map(|(s, _)| s);
-    let mut tried_b = false;
-    let b_wins = if let Some((sb, s_b)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET_B, &mut words)
     {
-        let prefer_b = seq_a.is_none_or(|sa| (sb.wrapping_sub(sa) as i32) >= 0);
-        if prefer_b {
-            tried_b = true;
-            if let Ok(cfg) = MinerConfig::from_json(s_b) {
-                ACTIVE_SLOT.store(1, Ordering::Relaxed);
-                NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
-                return cfg;
-            }
+        let mut words = [0u32; CONFIG_BUF_WORDS];
+        let seq_a = read_verified_slot(flash, CONFIG_FLASH_OFFSET, &mut words).map(|(s, _)| s);
+        let mut tried_b = false;
+        let b_wins =
+            if let Some((sb, s_b)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET_B, &mut words) {
+                let prefer_b = seq_a.is_none_or(|sa| (sb.wrapping_sub(sa) as i32) >= 0);
+                if prefer_b {
+                    tried_b = true;
+                    if let Ok(cfg) = MinerConfig::from_json(s_b) {
+                        ACTIVE_SLOT.store(1, Ordering::Relaxed);
+                        NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
+                        return cfg;
+                    }
+                }
+                true
+            } else {
+                false
+            };
+        if seq_a.is_some()
+            && let Some((sa, s_a)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET, &mut words)
+            && let Ok(cfg) = MinerConfig::from_json(s_a)
+        {
+            ACTIVE_SLOT.store(0, Ordering::Relaxed);
+            NEXT_SEQ.store(sa.wrapping_add(1), Ordering::Relaxed);
+            return cfg;
         }
-        true
-    } else {
-        false
-    };
-    if seq_a.is_some()
-        && let Some((sa, s_a)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET, &mut words)
-        && let Ok(cfg) = MinerConfig::from_json(s_a)
-    {
-        ACTIVE_SLOT.store(0, Ordering::Relaxed);
-        NEXT_SEQ.store(sa.wrapping_add(1), Ordering::Relaxed);
-        return cfg;
-    }
-    if b_wins
-        && !tried_b
-        && let Some((sb, s_b)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET_B, &mut words)
-        && let Ok(cfg) = MinerConfig::from_json(s_b)
-    {
-        ACTIVE_SLOT.store(1, Ordering::Relaxed);
-        NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
-        return cfg;
+        if b_wins
+            && !tried_b
+            && let Some((sb, s_b)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET_B, &mut words)
+            && let Ok(cfg) = MinerConfig::from_json(s_b)
+        {
+            ACTIVE_SLOT.store(1, Ordering::Relaxed);
+            NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
+            return cfg;
+        }
     }
     if let Some(cfg) = crate::migrate::try_migrate_legacy(flash) {
         ACTIVE_SLOT.store(1, Ordering::Relaxed);

@@ -10,7 +10,7 @@ use core::ptr::read_volatile;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 pub static HW_FALSE_HITS: AtomicU32 = AtomicU32::new(0);
-static HW_RUN_PTR: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
+static HW_RUN_PTR: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
 static HW_LOOP_TIER: AtomicU8 = AtomicU8::new(0); // 0=fast (247c), 1=margin (257c), 2=wide (317c)
 
 /// Signal any active Core 1 `cyd_hw_mine_v2` loop to stop on the very next nonce check.
@@ -18,7 +18,7 @@ static HW_LOOP_TIER: AtomicU8 = AtomicU8::new(0); // 0=fast (247c), 1=margin (25
 pub fn abort_hw_mining() {
     let ptr = HW_RUN_PTR.load(Ordering::Acquire);
     if !ptr.is_null() {
-        unsafe { core::ptr::write_volatile(ptr, 0) };
+        unsafe { (*ptr).store(0, Ordering::Release) };
     }
 }
 
@@ -386,7 +386,7 @@ pub struct PlCtx {
     _pad0: u32,
     nonce: u32,
     budget: u32,
-    run: u32,
+    run: AtomicU32,
     pad80: u32,
 }
 
@@ -568,7 +568,7 @@ fn pl_selftest_fn(pl_fn: PlMineFn) -> bool {
         _pad0: 0,
         nonce: FIRST,
         budget: 262_144,
-        run: 1,
+        run: AtomicU32::new(1),
         pad80: 0x8000_0000,
     };
     for i in 0..19 {
@@ -610,7 +610,7 @@ impl PlCtx {
             _pad0: 0,
             nonce: 0x8000_0000,
             budget: 0,
-            run: 1,
+            run: AtomicU32::new(1),
             pad80: 0x8000_0000,
         };
         for i in 0..19 {
@@ -718,14 +718,14 @@ where
     F: FnMut(u32, &[u8; 32]),
 {
     sctx.ctx.budget = count;
-    sctx.ctx.run = 1;
+    sctx.ctx.run.store(1, Ordering::Release);
     let mut prev_budget = count;
     let tail12_be = [sctx.ctx.hdr[16], sctx.ctx.hdr[17], sctx.ctx.hdr[18]];
 
     unsafe {
         while read_volatile(SHA_SHA256_BUSY_REG) != 0 {}
         HW_RUN_PTR.store(&raw mut sctx.ctx.run, Ordering::Release);
-        while sctx.ctx.run != 0 && sctx.ctx.budget > 0 {
+        while sctx.ctx.run.load(Ordering::Acquire) != 0 && sctx.ctx.budget > 0 {
             let pl_fn = active_pl_fn(HW_LOOP_TIER.load(Ordering::Relaxed));
             let hit = pl_fn(SHA_TEXT_BASE as *mut u32, sctx.ctx as *mut PlCtx);
             let cur_budget = sctx.ctx.budget;
@@ -766,7 +766,7 @@ pub fn mine_chunk_hw(
     let mut ctx = PlCtx::from_header(header);
     ctx.nonce = start_nonce.swap_bytes();
     ctx.budget = count;
-    ctx.run = 1;
+    ctx.run.store(1, Ordering::Relaxed);
     let mid = ctx.compute_midstate();
     let tail12_be = [ctx.hdr[16], ctx.hdr[17], ctx.hdr[18]];
     unsafe {

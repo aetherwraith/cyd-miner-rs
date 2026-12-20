@@ -36,6 +36,24 @@ fn say_fmt(args: core::fmt::Arguments<'_>) {
     esp_println::println!("{}", args);
 }
 
+#[inline(never)]
+fn print_logs() {
+    let mut buf = [0u8; 2048];
+    let n = {
+        let mut sw = crate::SliceWriter::new(&mut buf);
+        crate::logs::read_logs(&mut sw);
+        sw.len
+    };
+    if n == 0 {
+        say("(no buffered logs)");
+    } else if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+        esp_println::print!("{}", s);
+        if !s.ends_with('\n') {
+            say("");
+        }
+    }
+}
+
 const HELP_TEXT: &str = concat!(
     "Commands (quote args containing spaces):\n",
     "  status | show | logs | env [qnh|reset] | save | calibrate | reboot\n",
@@ -143,8 +161,26 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 cfg.backup_pool_port,
                 cfg.backup_wallet
             ));
+            let mut win_s: heapless::String<16> = heapless::String::new();
+            if (0..1440).contains(&cfg.night_start_mins)
+                && (0..1440).contains(&cfg.night_end_mins)
+                && cfg.night_start_mins != cfg.night_end_mins
+            {
+                let _ = core::fmt::write(
+                    &mut win_s,
+                    format_args!(
+                        "{:02}:{:02}..{:02}:{:02}",
+                        cfg.night_start_mins / 60,
+                        cfg.night_start_mins % 60,
+                        cfg.night_end_mins / 60,
+                        cfg.night_end_mins % 60
+                    ),
+                );
+            } else {
+                let _ = win_s.push_str("solar");
+            }
             say_fmt(format_args!(
-                "Display: br={}% auto={} accent=#{:06x} flip={} invert={} timeout={}m night={} (br={}% fade={}m win={}..{})",
+                "Display: br={}% auto={} accent=#{:06x} flip={} invert={} timeout={}m night={} (br={}% fade={}m win={})",
                 cfg.brightness,
                 cfg.auto_brightness,
                 cfg.accent_rgb & 0x00FF_FFFF,
@@ -154,8 +190,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 cfg.night_dim,
                 cfg.night_brightness,
                 cfg.night_fade_mins,
-                cfg.night_start_mins,
-                cfg.night_end_mins
+                win_s
             ));
             say_fmt(format_args!(
                 "LED: mode={} color=#{:06x} br={}% scrOff={} | Temp: lim={}C off={}C | TZ={} ({:.4},{:.4})",
@@ -193,22 +228,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 cfg.env_cycle_secs
             ));
         }
-        "logs" => {
-            let mut buf = [0u8; 2048];
-            let n = {
-                let mut sw = crate::SliceWriter::new(&mut buf);
-                crate::logs::read_logs(&mut sw);
-                sw.len
-            };
-            if n == 0 {
-                say("(no buffered logs)");
-            } else if let Ok(s) = core::str::from_utf8(&buf[..n]) {
-                esp_println::print!("{}", s);
-                if !s.ends_with('\n') {
-                    say("");
-                }
-            }
-        }
+        "logs" => print_logs(),
         "status" => {
             let dot = if cfg.worker.is_empty() { "" } else { "." };
             say_fmt(format_args!(
@@ -365,13 +385,19 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     fx.wifi_reconnect = true;
                     say("OK: DHCP enabled (static IPv4 cleared; reboot/reconnect)");
                 }
-                Some(ip) => {
-                    if let (Some(gw), Some(mask)) = (next_arg(), next_arg()) {
-                        let dns = next_arg().unwrap_or("");
-                        let ok = crate::is_valid_ipv4(ip)
-                            && crate::is_valid_ipv4(gw)
+                Some(ip_raw) => {
+                    if let (Some(gw_raw), Some(mask_raw)) = (next_arg(), next_arg()) {
+                        let ip = ip_raw.trim();
+                        let gw = gw_raw.trim();
+                        let mask = mask_raw.trim();
+                        let dns = next_arg().unwrap_or("").trim();
+                        let host_ok = |s: &str| {
+                            crate::is_valid_ipv4(s) && s != "0.0.0.0" && !s.starts_with("127.")
+                        };
+                        let ok = host_ok(ip)
+                            && host_ok(gw)
                             && crate::mask_to_prefix(mask).is_some_and(|p| p > 0 && p <= 30)
-                            && (dns.is_empty() || crate::is_valid_ipv4(dns));
+                            && (dns.is_empty() || host_ok(dns));
                         if ok {
                             cfg.static_ip = crate::hstr(ip);
                             cfg.static_gw = crate::hstr(gw);
@@ -552,7 +578,6 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
             Some("mqtt") => match next_arg() {
                 Some(first) if first.eq_ignore_ascii_case("off") => {
                     cfg.mqtt_enabled = false;
-                    cfg.mqtt_host.clear();
                     fx.config_dirty = true;
                     say("OK: MQTT disabled");
                 }
@@ -657,8 +682,10 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
             Some("city") => {
                 let q = rest.trim_ascii().trim_matches('"');
                 if !q.is_empty() {
-                    if cfg.set_city(q, true) {
-                        fx.config_dirty = true;
+                    if crate::time::lookup_city(q).is_some() {
+                        if cfg.set_city(q, true) {
+                            fx.config_dirty = true;
+                        }
                         say_fmt(format_args!(
                             "OK: city ({:.4}, {:.4}, {})",
                             cfg.latitude, cfg.longitude, cfg.timezone
@@ -708,12 +735,19 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     fx.config_dirty = true;
                     say("OK: chain_api_url cleared (using public HTTPS)");
                 }
-                Some(url) if url.starts_with("http://") && url.len() <= cfg.chain_api_url.capacity() => {
-                    cfg.chain_api_url = crate::hstr(url.trim_end_matches('/'));
-                    fx.config_dirty = true;
-                    say_fmt(format_args!("OK: chain_api_url={}", cfg.chain_api_url));
+                Some(url) => {
+                    let t = url.trim().trim_end_matches('/');
+                    if t.len() <= cfg.chain_api_url.capacity()
+                        && crate::https::parse_http_url(t).is_ok_and(|u| !u.is_tls)
+                    {
+                        cfg.chain_api_url = crate::hstr(t);
+                        fx.config_dirty = true;
+                        say_fmt(format_args!("OK: chain_api_url={}", cfg.chain_api_url));
+                    } else {
+                        say("ERR: usage: set chainurl <http://host[:port]|off>");
+                    }
                 }
-                _ => say("ERR: usage: set chainurl <http://host[:port]|off>"),
+                None => say("ERR: usage: set chainurl <http://host[:port]|off>"),
             },
             Some("alerturl") => match next_arg() {
                 Some(v) if v.eq_ignore_ascii_case("off") => {
@@ -721,15 +755,19 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     fx.config_dirty = true;
                     say("OK: webhook alerts disabled");
                 }
-                Some(url)
-                    if (url.starts_with("http://") || url.starts_with("https://"))
-                        && url.len() <= cfg.alert_url.capacity() =>
-                {
-                    cfg.alert_url = crate::hstr(url);
-                    fx.config_dirty = true;
-                    say_fmt(format_args!("OK: alert_url={}", cfg.alert_url));
+                Some(url) => {
+                    let t = url.trim();
+                    if t.len() <= cfg.alert_url.capacity()
+                        && crate::https::parse_http_url(t).is_ok()
+                    {
+                        cfg.alert_url = crate::hstr(t);
+                        fx.config_dirty = true;
+                        say_fmt(format_args!("OK: alert_url={}", cfg.alert_url));
+                    } else {
+                        say("ERR: usage: set alerturl <http(s)://...|off>");
+                    }
                 }
-                _ => say("ERR: usage: set alerturl <http(s)://...|off>"),
+                None => say("ERR: usage: set alerturl <http(s)://...|off>"),
             },
             Some("otasha") => match next_arg().and_then(parse_bool_flag) {
                 Some(en) => {

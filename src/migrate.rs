@@ -786,7 +786,6 @@ pub fn scan_nvs_stats<F: FlashRead>(
                 && item[1] == NVS_TYPE_U8
                 && item[2] == 1
                 && cstr_bytes(&item[8..24]) == b"state"
-                && nvs_item_crc_valid(item)
             {
                 state_ns = Some(item[24]);
             }
@@ -811,7 +810,7 @@ pub fn scan_nvs_stats<F: FlashRead>(
         }
         let page = words_as_bytes(&words);
         walk_nvs_written_items(page, |item, off| {
-            if item[0] != target_ns || !nvs_item_crc_valid(item) {
+            if item[0] != target_ns {
                 return;
             }
             let dtype = item[1];

@@ -113,7 +113,12 @@ impl ByteRing {
             let _ = push_valid(p2);
             return;
         }
-        let take2 = p2.len().min(4 - tail1.len());
+        // Only pull leading UTF-8 continuation bytes (`10xxxxxx`, at most 3) from `p2` so we
+        // never slice a subsequent multi-byte character in `p2` in half.
+        let mut take2 = 0usize;
+        while take2 < p2.len() && take2 < 3 && (p2[take2] & 0xC0) == 0x80 {
+            take2 += 1;
+        }
         let mut seam = [0u8; 7];
         seam[..tail1.len()].copy_from_slice(tail1);
         seam[tail1.len()..tail1.len() + take2].copy_from_slice(&p2[..take2]);

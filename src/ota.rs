@@ -185,63 +185,97 @@ where
         let host_port: String<128> = crate::hstr(parsed.host_port);
         let range_start = resume_ckpt.as_ref().map(|c| c.flash_off);
 
-        let ip = embassy_time::with_timeout(
-            Duration::from_secs(6),
-            crate::resolve_host(stack, parsed.host),
-        )
-        .await
-        .ok()
-        .flatten()
-        .ok_or("ota dns failed")?;
-
-        let mut rx_buf = try_alloc_vec(2048, 0u8).ok_or("low heap for ota rx")?;
-        let mut tx_buf = try_alloc_vec(512, 0u8).ok_or("low heap for ota tx")?;
-        let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        open_tcp_with_timeout(&mut sock, ip, parsed.port, 10, 15)
+        let attempt_res: Result<HdrStreamRes, &'static str> = async {
+            let ip = embassy_time::with_timeout(
+                Duration::from_secs(6),
+                crate::resolve_host(stack, parsed.host),
+            )
             .await
-            .map_err(|e| if e.contains("timeout") { "ota connect timeout" } else { "ota connect failed" })?;
+            .ok()
+            .flatten()
+            .ok_or("ota dns failed")?;
 
-        let out = if parsed.is_tls {
-            if tls_bufs.is_none() {
-                tls_bufs = Some(alloc_tls_bufs().ok_or("low heap for tls ota")?);
-            }
-            let (tls_rx, tls_tx) = tls_bufs.as_mut().unwrap();
-            let mut tls = open_tls(sock, parsed.host, tls_rx, tls_tx, 10)
+            let mut rx_buf = try_alloc_vec(2048, 0u8).ok_or("low heap for ota rx")?;
+            let mut tx_buf = try_alloc_vec(512, 0u8).ok_or("low heap for ota tx")?;
+            let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+            open_tcp_with_timeout(&mut sock, ip, parsed.port, 10, 15)
                 .await
                 .map_err(|e| {
                     if e.contains("timeout") {
-                        "ota tls handshake timeout"
+                        "ota connect timeout"
                     } else {
-                        "ota tls handshake failed"
+                        "ota connect failed"
                     }
                 })?;
-            let mut stream = OtaStream::Tls(&mut tls);
-            send_ota_get(&mut stream, &parsed, range_start).await?;
-            read_hdrs_and_stream(
-                &mut stream,
-                &mut loc_buf,
-                flash,
-                expected_sha256,
-                &mut resume_ckpt,
-                &mut enter_flash,
-                &mut exit_flash,
-                &mut on_progress,
-            )
-            .await?
-        } else {
-            let mut stream = OtaStream::Tcp(&mut sock);
-            send_ota_get(&mut stream, &parsed, range_start).await?;
-            read_hdrs_and_stream(
-                &mut stream,
-                &mut loc_buf,
-                flash,
-                expected_sha256,
-                &mut resume_ckpt,
-                &mut enter_flash,
-                &mut exit_flash,
-                &mut on_progress,
-            )
-            .await?
+
+            if parsed.is_tls {
+                if tls_bufs.is_none() {
+                    tls_bufs = Some(alloc_tls_bufs().ok_or("low heap for tls ota")?);
+                }
+                let (tls_rx, tls_tx) = tls_bufs.as_mut().unwrap();
+                let mut tls = open_tls(sock, parsed.host, tls_rx, tls_tx, 10)
+                    .await
+                    .map_err(|e| {
+                        if e.contains("timeout") {
+                            "ota tls handshake timeout"
+                        } else {
+                            "ota tls handshake failed"
+                        }
+                    })?;
+                let mut stream = OtaStream::Tls(&mut tls);
+                send_ota_get(&mut stream, &parsed, range_start).await?;
+                read_hdrs_and_stream(
+                    &mut stream,
+                    &mut loc_buf,
+                    flash,
+                    expected_sha256,
+                    &mut resume_ckpt,
+                    &mut enter_flash,
+                    &mut exit_flash,
+                    &mut on_progress,
+                )
+                .await
+            } else {
+                let mut stream = OtaStream::Tcp(&mut sock);
+                send_ota_get(&mut stream, &parsed, range_start).await?;
+                read_hdrs_and_stream(
+                    &mut stream,
+                    &mut loc_buf,
+                    flash,
+                    expected_sha256,
+                    &mut resume_ckpt,
+                    &mut enter_flash,
+                    &mut exit_flash,
+                    &mut on_progress,
+                )
+                .await
+            }
+        }
+        .await;
+
+        let out = match attempt_res {
+            Ok(v) => v,
+            Err(e)
+                if matches!(
+                    e,
+                    "ota dns failed"
+                        | "ota connect timeout"
+                        | "ota connect failed"
+                        | "ota tls handshake timeout"
+                        | "ota tls handshake failed"
+                        | "ota http send failed"
+                        | "ota header read error"
+                ) =>
+            {
+                HdrStreamRes::Retry(e)
+            }
+            Err(e) => {
+                if let Some(ref ck) = resume_ckpt {
+                    invalidate_ota_slot_header(flash, ck.part_off, &mut enter_flash, &mut exit_flash)
+                        .await;
+                }
+                return Err(e);
+            }
         };
 
         match out {
@@ -259,8 +293,12 @@ where
                         ck.flash_off / 1024,
                         resume_retries
                     );
-                    embassy_time::Timer::after(Duration::from_millis(1200)).await;
+                    embassy_time::Timer::after(Duration::from_millis(1500)).await;
                     continue;
+                }
+                if let Some(ref ck) = resume_ckpt {
+                    invalidate_ota_slot_header(flash, ck.part_off, &mut enter_flash, &mut exit_flash)
+                        .await;
                 }
                 return Err(err);
             }
@@ -423,7 +461,20 @@ async fn activate_ota_target<E: AsyncFnMut(), X: AsyncFnMut()>(
     act.map_err(|_| "failed to activate OTA partition")
 }
 
-/// Validate the alternate OTA partition contains a valid ESP32 app image and flip boot selection to it.
+/// Erase sector 0 of an incomplete OTA partition so a subsequent rollback can never activate it.
+async fn invalidate_ota_slot_header<E: AsyncFnMut(), X: AsyncFnMut()>(
+    flash: &mut Flash<'_, Blocking>,
+    part_off: u32,
+    enter_flash: &mut E,
+    exit_flash: &mut X,
+) {
+    enter_flash().await;
+    let _ = unsafe { flash.erase(part_off, part_off + SECTOR_SIZE as u32) };
+    exit_flash().await;
+}
+
+/// Validate the alternate OTA partition contains a complete, integrity-verified ESP32 app image
+/// (header + segment layout + ESP-IDF appended SHA-256) and flip boot selection to it.
 pub async fn rollback_ota_slot<E, X>(
     flash: &mut Flash<'_, Blocking>,
     mut enter_flash: E,
@@ -433,27 +484,108 @@ where
     E: AsyncFnMut(),
     X: AsyncFnMut(),
 {
-    let (part_off, _part_cap, next_slot) =
+    let (part_off, part_cap, next_slot) =
         resolve_ota_target(flash, &mut enter_flash, &mut exit_flash).await?;
-    let mut hdr_words = [0u32; 9];
+    let mut sector_words =
+        try_alloc_vec(SECTOR_WORDS, 0u32).ok_or("low heap for rollback verify")?;
+
+    // Read first sector and validate ESP32 image header + esp_app_desc magic.
     enter_flash().await;
-    let rd_ok = flash.read(part_off, &mut hdr_words).is_ok();
+    let rd_ok = flash.read(part_off, &mut sector_words).is_ok();
     exit_flash().await;
     if !rd_ok {
         return Err("failed to read alternate OTA slot");
     }
-    let mut hdr_bytes = [0u8; 36];
-    for (dst, &w) in hdr_bytes.as_chunks_mut::<4>().0.iter_mut().zip(hdr_words.iter()) {
-        *dst = w.to_le_bytes();
+    let first = sector_bytes(&sector_words);
+    validate_esp32_image_header(first)?;
+    let seg_count = first[1] as usize;
+    let hash_appended = first[23] == 1;
+    if seg_count == 0 || seg_count > 16 {
+        return Err("invalid alternate image segment count");
     }
-    validate_esp32_image_header(&hdr_bytes)?;
+
+    // Walk segment headers to compute exact image body length (aligned to 16 bytes + 1 checksum byte).
+    let mut pos: usize = 24;
+    for _ in 0..seg_count {
+        if pos + 8 > part_cap {
+            return Err("alternate image truncated");
+        }
+        let mut sh = [0u8; 8];
+        if pos + 8 <= SECTOR_SIZE {
+            sh.copy_from_slice(&first[pos..pos + 8]);
+        } else {
+            let aligned = pos & !3;
+            let shift = pos - aligned;
+            let mut tmp = [0u32; 3];
+            enter_flash().await;
+            let ok = flash.read(part_off + aligned as u32, &mut tmp).is_ok();
+            exit_flash().await;
+            if !ok {
+                return Err("failed to read alternate image segments");
+            }
+            let tb = unsafe { core::slice::from_raw_parts(tmp.as_ptr().cast::<u8>(), 12) };
+            sh.copy_from_slice(&tb[shift..shift + 8]);
+        }
+        let seg_len = u32::from_le_bytes([sh[4], sh[5], sh[6], sh[7]]) as usize;
+        pos = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(seg_len))
+            .ok_or("alternate image segment overflow")?;
+        if pos > part_cap {
+            return Err("alternate image exceeds partition");
+        }
+    }
+    // ESP-IDF pads after last segment to `16*k + 15`, followed by 1 XOR checksum byte -> `(pos + 16) & !15`.
+    let img_body_len = (pos + 16) & !15;
+    let total_len = img_body_len + if hash_appended { 32 } else { 0 };
+    if total_len < 1024 || total_len > part_cap {
+        return Err("alternate image size invalid");
+    }
+
+    if hash_appended {
+        let mut sha = Sha256State::new();
+        let mut off = 0usize;
+        while off < img_body_len {
+            let take = (img_body_len - off).min(SECTOR_SIZE);
+            if off > 0 {
+                enter_flash().await;
+                let ok = flash.read(part_off + off as u32, &mut sector_words).is_ok();
+                exit_flash().await;
+                if !ok {
+                    return Err("failed to read alternate image body");
+                }
+            }
+            sha.update(&sector_bytes(&sector_words)[..take]);
+            off += take;
+            embassy_futures::yield_now().await;
+        }
+        // Read 32-byte appended SHA-256 footer (img_body_len is 16-byte aligned -> 4-byte aligned).
+        let mut footer_words = [0u32; 8];
+        enter_flash().await;
+        let ok = flash
+            .read(part_off + img_body_len as u32, &mut footer_words)
+            .is_ok();
+        exit_flash().await;
+        if !ok {
+            return Err("failed to read alternate image sha256");
+        }
+        let mut expected = [0u8; 32];
+        for (dst, &w) in expected.as_chunks_mut::<4>().0.iter_mut().zip(footer_words.iter()) {
+            *dst = w.to_le_bytes();
+        }
+        if sha.finalize() != expected {
+            return Err("alternate slot image corrupted (sha256 mismatch)");
+        }
+    }
+    drop(sector_words);
+
     activate_ota_target(flash, &mut enter_flash, &mut exit_flash).await?;
     let slot_name = match next_slot {
         AppPartitionSubType::Ota0 => "ota_0",
         AppPartitionSubType::Ota1 => "ota_1",
         _ => "ota",
     };
-    info!("OTA rollback activated -> {}", slot_name);
+    info!("OTA rollback verified ({} B) & activated -> {}", total_len, slot_name);
     Ok(slot_name)
 }
 
@@ -710,6 +842,7 @@ impl OtaWriter {
         }
 
         let total_written = self.flash_off as usize;
+        let part_off = self.part_off;
         let sha = self.sha.take();
         let appended_sha = self.appended_sha;
         let hash_appended = self.hash_appended;
@@ -719,9 +852,11 @@ impl OtaWriter {
         if let (Some(exp), Some(s)) = (expected_sha256, sha)
             && s.finalize() != exp
         {
+            invalidate_ota_slot_header(flash, part_off, enter_flash, exit_flash).await;
             return Err("firmware sha256 mismatch");
         }
         if hash_appended && tail_len == 32 && appended_sha.finalize() != tail32 {
+            invalidate_ota_slot_header(flash, part_off, enter_flash, exit_flash).await;
             return Err("esp32 appended sha256 mismatch");
         }
         activate_ota_target(flash, enter_flash, exit_flash).await?;
@@ -995,7 +1130,7 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
         .await
 }
 
-fn validate_esp32_image_header(first_sector: &[u8]) -> Result<(), &'static str> {
+pub fn validate_esp32_image_header(first_sector: &[u8]) -> Result<(), &'static str> {
     if first_sector.len() < 36 || first_sector[0] != 0xE9 {
         return Err("invalid ESP32 firmware magic (expected 0xE9)");
     }

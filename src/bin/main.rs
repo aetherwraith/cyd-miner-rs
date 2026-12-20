@@ -270,13 +270,14 @@ impl RateHistory {
         (rate_1m_khs, avg_last(15), avg_last(60))
     }
 
-    /// Fill 24 sparkline bars for `window == 1` (15m) or `window == 2` (1h).
+    /// Fill 24 sparkline bars for `window == 1` (15m) or `window == 2` (1h),
+    /// ensuring bar 23 (rightmost) always represents the newest sample.
     fn fill_spark_24(&self, window: u8, out: &mut [u16; 24]) {
         let target_mins = if window == 1 { 15usize } else { 60usize };
         let avail = self.rate_1m_len.min(target_mins);
         if avail >= 2 {
             for (i, slot) in out.iter_mut().enumerate() {
-                let offset_from_oldest = (i * avail) / 24;
+                let offset_from_oldest = (i * (avail - 1)) / 23;
                 let back = avail - offset_from_oldest;
                 let idx = (self.rate_1m_idx + 60 - back) % 60;
                 *slot = self.rate_1m[idx];
@@ -284,7 +285,7 @@ impl RateHistory {
         } else if self.rate_1s_len > 0 {
             let s_avail = self.rate_1s_len.min(60);
             for (i, slot) in out.iter_mut().enumerate() {
-                let offset = (i * s_avail) / 24;
+                let offset = if s_avail > 1 { (i * (s_avail - 1)) / 23 } else { 0 };
                 let back = s_avail - offset;
                 let idx = (self.rate_1s_idx + 60 - back) % 60;
                 *slot = self.rate_1s[idx];
@@ -413,7 +414,7 @@ async fn quiesce_env_i2c() {
 fn redraw_active_ui<DI>(
     display: &mut mipidsi::Display<DI, ILI9341Rgb565, mipidsi::NoResetPin>,
     snap: &UiSnapshot,
-    prev_snap: &mut Option<UiSnapshot>,
+    prev_snap: &mut Option<alloc::boxed::Box<UiSnapshot>>,
     screen_on: bool,
     cal_step: u8,
     ota_prev_pct: u32,
@@ -424,8 +425,8 @@ fn redraw_active_ui<DI>(
         let eh = read_env_history();
         let _ = draw_full(display, snap, &eh);
         match prev_snap {
-            Some(p) => p.clone_from(snap),
-            None => *prev_snap = Some(snap.clone()),
+            Some(p) => (**p).clone_from(snap),
+            None => *prev_snap = Some(alloc::boxed::Box::new(snap.clone())),
         }
     }
 }
@@ -438,7 +439,7 @@ fn ensure_screen_awake<'a, DI, CH>(
     bl_ch: &mut CH,
     cfg: &MinerConfig,
     snap: &UiSnapshot,
-    prev_snap: &mut Option<UiSnapshot>,
+    prev_snap: &mut Option<alloc::boxed::Box<UiSnapshot>>,
     screen_on: &mut bool,
     last_activity: &mut Instant,
     last_cycle: &mut Instant,
@@ -757,6 +758,9 @@ async fn main(spawner: Spawner) -> ! {
                         if FLASH_PAUSE.load(Ordering::Acquire) {
                             park_core1_in_iram();
                         }
+                        if CORE1_RESET_BEST.swap(false, Ordering::AcqRel) {
+                            best_top64 = u64::MAX;
+                        }
                         if !MINING_ENABLED.load(Ordering::Acquire) {
                             let t0 = esp_hal::time::Instant::now();
                             while t0.elapsed() < esp_hal::time::Duration::from_millis(25) {
@@ -920,7 +924,8 @@ async fn main(spawner: Spawner) -> ! {
     snap.env_temp_offset = cfg.env_temp_offset;
     let init_env_hist = read_env_history();
     let _ = draw_full(&mut display, &snap, &init_env_hist);
-    let mut prev_snap: Option<UiSnapshot> = Some(snap.clone());
+    let mut prev_snap: Option<alloc::boxed::Box<UiSnapshot>> =
+        Some(alloc::boxed::Box::new(snap.clone()));
 
     let mut sw_gen = 0u32;
     let mut sw_work: Option<PreparedWork> = None;
@@ -976,6 +981,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_cycle = Instant::now();
     let mut manual_nav = false;
     let mut hw_zero_secs: u8 = 0;
+    let mut chip_hot_active = false;
     let mut env_hot_active = false;
     let mut phase_tick: u8 = 0;
 
@@ -1254,6 +1260,7 @@ async fn main(spawner: Spawner) -> ! {
                 SESSION_BEST.borrow(cs).set(0.0);
                 OK_WORK_DIFF.borrow(cs).set(0.0);
             });
+            CORE1_RESET_BEST.store(true, Ordering::Release);
             cfg.best_diff = 0.0;
             cfg.blocks_found = 0;
             cfg.shares_ok_total = 0;
@@ -1275,6 +1282,8 @@ async fn main(spawner: Spawner) -> ! {
             cyd_miner_rs::mdns::signal_mdns_goodbye();
             quiesce_env_i2c().await;
             Timer::after(Duration::from_millis(60)).await;
+            quiesce_env_i2c().await;
+            enter_flash_pause().await;
             software_reset();
         }
 
@@ -1383,6 +1392,7 @@ async fn main(spawner: Spawner) -> ! {
             quiesce_env_i2c().await;
             Timer::after(Duration::from_millis(75)).await;
             quiesce_env_i2c().await;
+            enter_flash_pause().await;
             software_reset();
         }
 
@@ -1537,10 +1547,16 @@ async fn main(spawner: Spawner) -> ! {
                         cal_raw_cur = Some(pt);
                     }
                 }
+            } else if ota_prev_pct != 255 {
+                // Ignore touch input while OTA progress overlay is displayed
+                touch_down_at = None;
+                touch_long_fired = false;
             } else if let Some((tx, ty)) = touch.poll(cfg.touch_cal, cfg.flip_display) {
                 touch_last_seen = now;
-                last_activity = now;
-                if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                if touch_long_fired && touch_down_at.is_some() {
+                    // Wait for finger lift after completed long-press (prevents immediate wake after long-press sleep)
+                } else if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                    last_activity = now;
                     ensure_screen_awake(
                         &mut display,
                         &mut delay,
@@ -1561,6 +1577,7 @@ async fn main(spawner: Spawner) -> ! {
                     touch_down_pos = (tx, ty);
                     touch_long_fired = true;
                 } else if touch_down_at.is_none() {
+                    last_activity = now;
                     touch_down_at = Some(now);
                     touch_down_pos = (tx, ty);
                     touch_long_fired = false;
@@ -1583,7 +1600,9 @@ async fn main(spawner: Spawner) -> ! {
             {
                 let (tx, ty) = touch_down_pos;
                 touch_down_at = None;
-                if !touch_long_fired && screen_on {
+                let was_long = touch_long_fired;
+                touch_long_fired = false;
+                if !was_long && screen_on {
                     if snap.show_qr {
                         last_tap_info = None;
                         snap.show_qr = false;
@@ -1629,8 +1648,11 @@ async fn main(spawner: Spawner) -> ! {
                             rate_hist.fill_spark_24(snap.spark_window, &mut snap.history_khs);
                         }
                         let eh = read_env_history();
-                        let _ = draw_update_diff(&mut display, &snap, prev_snap.as_ref(), &eh);
-                        prev_snap = Some(snap.clone());
+                        let _ = draw_update_diff(&mut display, &snap, prev_snap.as_deref(), &eh);
+                        match prev_snap {
+                            Some(ref mut p) => (**p).clone_from(&snap),
+                            None => prev_snap = Some(alloc::boxed::Box::new(snap.clone())),
+                        }
                     } else if snap.tab == ScreenTab::Env && ty >= 32 {
                         last_tap_info = None;
                         snap.env_page = if tx < 160 {
@@ -1642,6 +1664,8 @@ async fn main(spawner: Spawner) -> ! {
                         manual_nav = true;
                         redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                     } else if snap.tab == ScreenTab::Info
+                        && !snap.ap_mode
+                        && snap.last_share_err.is_empty()
                         && (128..=156).contains(&ty)
                         && snap.ip_str.as_str() != "--"
                     {
@@ -1885,9 +1909,9 @@ async fn main(spawner: Spawner) -> ! {
             snap.temp_c = temp_smooth;
             snap.env = read_env();
             let was_hot = THERMAL_THROTTLE.load(Ordering::Relaxed);
-            let chip_hot = if cfg.temp_limit == 0 {
+            chip_hot_active = if cfg.temp_limit == 0 {
                 false
-            } else if was_hot && !env_hot_active {
+            } else if chip_hot_active {
                 snap.temp_c >= (cfg.temp_limit as f32) - 3.0
             } else {
                 snap.temp_c >= (cfg.temp_limit as f32)
@@ -1912,19 +1936,27 @@ async fn main(spawner: Spawner) -> ! {
                     info!("Ambient governor cleared ({:.1}C)", snap.env.temp_c);
                 }
             }
-            let now_hot = chip_hot || env_hot_active;
+            let now_hot = chip_hot_active || env_hot_active;
             if now_hot != was_hot {
                 THERMAL_THROTTLE.store(now_hot, Ordering::Relaxed);
-                if chip_hot {
+                if chip_hot_active {
                     warn!("Thermal guard active ({:.1}C >= {}C)", snap.temp_c, cfg.temp_limit);
                 }
                 if now_hot {
                     let mut tmsg: String<96> = String::new();
-                    let _ = write!(
-                        tmsg,
-                        "{} throttling: CPU {:.1}C (lim {}C) Env {:.1}C",
-                        snap.hostname, snap.temp_c, cfg.temp_limit, snap.env.temp_c
-                    );
+                    if snap.env.connected {
+                        let _ = write!(
+                            tmsg,
+                            "{} throttling: CPU {:.1}C (lim {}C) Env {:.1}C",
+                            snap.hostname, snap.temp_c, cfg.temp_limit, snap.env.temp_c
+                        );
+                    } else {
+                        let _ = write!(
+                            tmsg,
+                            "{} throttling: CPU {:.1}C (lim {}C)",
+                            snap.hostname, snap.temp_c, cfg.temp_limit
+                        );
+                    }
                     queue_alert("Thermal Throttle", &tmsg);
                 }
             }
@@ -1970,9 +2002,11 @@ async fn main(spawner: Spawner) -> ! {
             } else {
                 0
             };
+            let mut local_secs_opt: Option<i64> = None;
             if utc_now > 0 {
                 let off_s = local_offset_secs(utc_now, &cfg.timezone, cfg.tz_offset_mins);
                 let local_secs = (utc_now as i64) + (off_s as i64);
+                local_secs_opt = Some(local_secs);
                 let dt = local_datetime(local_secs);
                 snap.clock_hhmm = Some((dt.4, dt.5));
                 snap.clock_dt = Some(dt);
@@ -2153,12 +2187,11 @@ async fn main(spawner: Spawner) -> ! {
                     }
                 }
                 let night_frac = if cfg.night_dim && utc_now > 0 {
-                    if (0..1440).contains(&cfg.night_start_mins)
+                    if let Some(local_secs) = local_secs_opt
+                        && (0..1440).contains(&cfg.night_start_mins)
                         && (0..1440).contains(&cfg.night_end_mins)
                         && cfg.night_start_mins != cfg.night_end_mins
                     {
-                        let off_s = local_offset_secs(utc_now, &cfg.timezone, cfg.tz_offset_mins);
-                        let local_secs = (utc_now as i64) + (off_s as i64);
                         let local_mins = (local_secs.rem_euclid(86_400) as f32) / 60.0;
                         fixed_night_fraction(
                             local_mins,
@@ -2236,12 +2269,15 @@ async fn main(spawner: Spawner) -> ! {
                         } else if cycled_full {
                             let _ = draw_full(&mut display, &snap, &eh);
                         } else {
-                            let _ = draw_update_diff(&mut display, &snap, prev_snap.as_ref(), &eh);
+                            let _ = draw_update_diff(&mut display, &snap, prev_snap.as_deref(), &eh);
                         }
                         if BRIGHTNESS_PCT.swap(target_pct as u32, Ordering::Relaxed) != target_pct as u32 {
                             let _ = bl_ch.set_duty(target_pct);
                         }
-                        prev_snap = Some(snap.clone());
+                        match prev_snap {
+                            Some(ref mut p) => (**p).clone_from(&snap),
+                            None => prev_snap = Some(alloc::boxed::Box::new(snap.clone())),
+                        }
                     }
                 }
             }

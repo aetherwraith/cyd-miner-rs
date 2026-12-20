@@ -186,7 +186,7 @@ pub struct ConfigPatch {
     pub env_auto_cycle: Option<bool>,
     pub env_cycle_secs: Option<u16>,
     pub chain_api_url: Option<String<96>>,
-    pub alert_url: Option<String<96>>,
+    pub alert_url: Option<String<160>>,
     pub night_start_mins: Option<i16>,
     pub night_end_mins: Option<i16>,
     pub ota_require_sha256: Option<bool>,
@@ -701,15 +701,25 @@ pub fn validate_config_patch(patch: &ConfigPatch, cur: &MinerConfig) -> Result<(
     }
     if let Some(ref u) = patch.chain_api_url {
         let t = u.trim();
-        if !t.is_empty() && !t.starts_with("http://") {
-            return Err("chain_api_url must start with http:// or be empty");
+        if !t.is_empty() && !crate::https::parse_http_url(t).is_ok_and(|p| !p.is_tls) {
+            return Err("chain_api_url must be a valid http:// URL or empty");
         }
     }
     if let Some(ref u) = patch.alert_url {
         let t = u.trim();
-        if !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://") {
-            return Err("alert_url must start with http:// or https://");
+        if !t.is_empty() && crate::https::parse_http_url(t).is_err() {
+            return Err("alert_url must be a valid http:// or https:// URL");
         }
+    }
+    let eff_ns = patch.night_start_mins.unwrap_or(cur.night_start_mins);
+    let eff_ne = patch.night_end_mins.unwrap_or(cur.night_end_mins);
+    let ns_set = (0..1440).contains(&eff_ns);
+    let ne_set = (0..1440).contains(&eff_ne);
+    if ns_set != ne_set {
+        return Err("set both night_start and night_end (or clear both for solar)");
+    }
+    if ns_set && eff_ns == eff_ne {
+        return Err("night_start and night_end must differ");
     }
     Ok(())
 }
@@ -1232,35 +1242,35 @@ fn build_probe_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usiz
 }
 
 #[inline(never)]
-fn build_status_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usize {
+fn build_status_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> Option<usize> {
     let tel = get_tel();
     let mut f = SliceWriter::new(buf);
     format_status_json(&tel, &mut f);
-    f.len
+    (!f.overflowed).then_some(f.len)
 }
 
 #[inline(never)]
-fn build_config_buf<C: Fn() -> MinerConfig>(get_cfg: &C, buf: &mut [u8]) -> usize {
+fn build_config_buf<C: Fn() -> MinerConfig>(get_cfg: &C, buf: &mut [u8]) -> Option<usize> {
     let cfg = get_cfg();
     let mut f = SliceWriter::new(buf);
     format_config_json(&cfg, &mut f);
-    f.len
+    (!f.overflowed).then_some(f.len)
 }
 
 #[inline(never)]
-fn build_metrics_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> usize {
+fn build_metrics_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]) -> Option<usize> {
     let tel = get_tel();
     let mut f = SliceWriter::new(buf);
     format_metrics_prom(&tel, &mut f);
-    f.len
+    (!f.overflowed).then_some(f.len)
 }
 
 #[inline(never)]
-fn build_history_buf<M: Fn() -> HistorySnapshot>(get_hist: &M, buf: &mut [u8]) -> usize {
+fn build_history_buf<M: Fn() -> HistorySnapshot>(get_hist: &M, buf: &mut [u8]) -> Option<usize> {
     let h = get_hist();
     let mut f = SliceWriter::new(buf);
     format_history_json(&h, Instant::now().as_secs() as u32, &mut f);
-    f.len
+    (!f.overflowed).then_some(f.len)
 }
 
 #[inline(never)]
@@ -1276,6 +1286,41 @@ struct PoolProbeRes {
     stratum_ok: bool,
     auth_ok: bool,
     en2_size: u8,
+}
+
+/// Parse a single newline-delimited Stratum probe reply line for `id == 1` (subscribe) or `id == 2` (authorize).
+fn apply_probe_reply_line(line: &str, res: &mut PoolProbeRes) {
+    let l = line.trim_ascii();
+    if l.is_empty() || !l.starts_with('{') {
+        return;
+    }
+    let Some(id) = crate::json_u32(l, &["id"]) else {
+        return;
+    };
+    if id == 1 {
+        let mut ok = false;
+        let mut en2 = 0u8;
+        let _ = crate::walk_json_object(l, |k, raw| {
+            if k == "result" && raw != "null" && raw != "false" {
+                ok = true;
+                if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                    && let Some((_, last)) = inner.rsplit_once(',')
+                    && let Ok(sz) = last.trim_ascii().parse::<u8>()
+                {
+                    en2 = sz;
+                }
+            }
+            Ok(())
+        });
+        if ok {
+            res.stratum_ok = true;
+            if en2 > 0 {
+                res.en2_size = en2;
+            }
+        }
+    } else if id == 2 {
+        res.auth_ok = crate::json_bool(l, &["result"]).unwrap_or(false);
+    }
 }
 
 /// Heap-boxed end-to-end pool TCP + Stratum (`mining.subscribe` + optional `mining.authorize`) probe
@@ -1310,67 +1355,64 @@ async fn probe_pool_stratum(
         en2_size: 0,
     };
 
-    // Send mining.subscribe and optionally mining.authorize, then read newline-delimited replies up to 2.5s.
-    let mut req: String<256> = String::new();
+    // Transmit subscribe and authorize separately so long wallets/passwords never truncate.
+    let mut sub_req: String<128> = String::new();
     let _ = write!(
-        req,
+        sub_req,
         "{{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/{}\"]}}\n",
         env!("CARGO_PKG_VERSION")
     );
-    if !user.is_empty() {
-        let _ = req.push_str("{\"id\":2,\"method\":\"mining.authorize\",\"params\":[");
-        let _ = write_json_str(&mut req, user.as_str());
-        let _ = req.push(',');
-        let _ = write_json_str(&mut req, if pass.is_empty() { "x" } else { pass.as_str() });
-        let _ = req.push_str("]}\n");
+    let mut auth_req: String<256> = String::new();
+    let want_auth = !user.is_empty();
+    if want_auth {
+        let _ = auth_req.push_str("{\"id\":2,\"method\":\"mining.authorize\",\"params\":[");
+        let _ = write_json_str(&mut auth_req, user.as_str());
+        let _ = auth_req.push(',');
+        let _ = write_json_str(&mut auth_req, if pass.is_empty() { "x" } else { pass.as_str() });
+        let _ = auth_req.push_str("]}\n");
     }
-    if embassy_time::with_timeout(Duration::from_secs(2), async {
-        tsock.write_all(req.as_bytes()).await?;
+    let tx_ok = embassy_time::with_timeout(Duration::from_secs(2), async {
+        tsock.write_all(sub_req.as_bytes()).await?;
+        if want_auth {
+            tsock.write_all(auth_req.as_bytes()).await?;
+        }
         tsock.flush().await
     })
     .await
-    .is_ok()
-    {
-        let mut rbuf = [0u8; 512];
-        let mut rlen = 0usize;
-        let deadline = Instant::now() + Duration::from_millis(2500);
-        let want_auth = !user.is_empty();
-        while Instant::now() < deadline && rlen < rbuf.len() {
+    .is_ok();
+
+    if tx_ok {
+        // Stream newline-delimited replies while skipping oversized lines (e.g. >512 B `mining.notify`)
+        // so `id: 2` (`mining.authorize`) replies are never blocked by buffer exhaustion.
+        let mut rx_chunk = [0u8; 256];
+        let mut line_buf = [0u8; 512];
+        let mut line_len = 0usize;
+        let mut discarding = false;
+        let deadline = Instant::now() + Duration::from_millis(2800);
+        'read: while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
-            match embassy_time::with_timeout(rem, tsock.read(&mut rbuf[rlen..])).await {
+            match embassy_time::with_timeout(rem, tsock.read(&mut rx_chunk)).await {
                 Ok(Ok(n)) if n > 0 => {
-                    rlen += n;
-                    if let Ok(s) = core::str::from_utf8(&rbuf[..rlen]) {
-                        for line in s.split('\n') {
-                            let l = line.trim();
-                            if l.is_empty() {
-                                continue;
-                            }
-                            if let Some(id) = crate::json_u32(l, &["id"]) {
-                                if id == 1 && l.contains("\"result\"") && !l.contains("\"result\":null") {
-                                    res.stratum_ok = true;
-                                    // Parse trailing extranonce2_size integer from `[[...],"en1",en2_size]`
-                                    if let Some(ri) = l.find("\"result\"")
-                                        && let Some(br) = l[ri..].find(']')
-                                    {
-                                        // Find closing bracket of result array
-                                        if let Some(end_arr) = l[ri + br..].rfind(']') {
-                                            let slice = &l[ri..ri + br + end_arr];
-                                            if let Some((_, last)) = slice.rsplit_once(',')
-                                                && let Ok(sz) = last.trim().parse::<u8>()
-                                            {
-                                                res.en2_size = sz;
-                                            }
-                                        }
-                                    }
-                                } else if id == 2 {
-                                    res.auth_ok =
-                                        crate::json_bool(l, &["result"]).unwrap_or(false);
+                    for &b in &rx_chunk[..n] {
+                        if b == b'\n' {
+                            if !discarding
+                                && line_len > 0
+                                && let Ok(s) = core::str::from_utf8(&line_buf[..line_len])
+                            {
+                                apply_probe_reply_line(s, &mut res);
+                                if res.stratum_ok && (!want_auth || res.auth_ok) {
+                                    break 'read;
                                 }
                             }
-                        }
-                        if res.stratum_ok && (!want_auth || res.auth_ok) {
-                            break;
+                            line_len = 0;
+                            discarding = false;
+                        } else if !discarding {
+                            if line_len < line_buf.len() {
+                                line_buf[line_len] = b;
+                                line_len += 1;
+                            } else {
+                                discarding = true;
+                            }
                         }
                     }
                 }
@@ -1382,7 +1424,7 @@ async fn probe_pool_stratum(
     Ok(res)
 }
 
-fn etag_matches(hdr_bytes: &[u8], etag: &str) -> bool {
+pub fn etag_matches(hdr_bytes: &[u8], etag: &str) -> bool {
     let Some(inm) = crate::find_http_header(hdr_bytes, "if-none-match") else {
         return false;
     };
@@ -1393,15 +1435,15 @@ fn etag_matches(hdr_bytes: &[u8], etag: &str) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_gzip_cached(
     sock: &mut TcpSocket<'_>,
     hdr_bytes: &[u8],
+    is_head: bool,
     content_type: &str,
     etag: &str,
     body: &[u8],
 ) {
-    let mut extra: String<64> = String::new();
-    let _ = write!(extra, "ETag: {}\r\n", etag);
     if etag_matches(hdr_bytes, etag) {
         write_http_response_inner(
             sock,
@@ -1409,8 +1451,10 @@ async fn serve_gzip_cached(
             content_type,
             false,
             true,
-            extra.as_str(),
+            Some(etag),
+            "",
             b"",
+            true,
         )
         .await;
     } else {
@@ -1420,41 +1464,55 @@ async fn serve_gzip_cached(
             content_type,
             true,
             true,
-            extra.as_str(),
+            Some(etag),
+            "",
             body,
+            is_head,
         )
         .await;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_http_response_inner(
     sock: &mut TcpSocket<'_>,
     status: &str,
     content_type: &str,
     gzip: bool,
     cacheable: bool,
+    etag: Option<&str>,
     extra_hdr: &str,
     body: &[u8],
+    head_only: bool,
 ) {
-    let mut hdr: String<384> = String::new();
-    let enc = if gzip { "Content-Encoding: gzip\r\n" } else { "" };
+    let mut hdr: String<288> = String::new();
+    let enc = if gzip {
+        "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+    } else {
+        ""
+    };
     let cc = if cacheable {
         "Cache-Control: public, max-age=300\r\n"
     } else {
         ""
     };
+    let no_body_status = status.starts_with("204 ") || status.starts_with("304 ");
     let _ = write!(
         hdr,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{}{}{}Content-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        status,
-        content_type,
-        enc,
-        cc,
-        extra_hdr,
-        body.len()
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{}{}{}",
+        status, content_type, enc, cc, extra_hdr
     );
+    if let Some(et) = etag {
+        let _ = write!(hdr, "ETag: {}\r\n", et);
+    }
+    if !no_body_status {
+        let _ = write!(hdr, "Content-Length: {}\r\n", body.len());
+    }
+    let _ = hdr.push_str("Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
     let _ = sock.write_all(hdr.as_bytes()).await;
-    let _ = sock.write_all(body).await;
+    if !head_only && !no_body_status && !body.is_empty() {
+        let _ = sock.write_all(body).await;
+    }
     let _ = sock.flush().await;
 }
 
@@ -1464,7 +1522,18 @@ async fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) {
-    write_http_response_inner(sock, status, content_type, false, false, "", body).await;
+    write_http_response_inner(sock, status, content_type, false, false, None, "", body, false).await;
+}
+
+async fn write_http_response_maybe_head(
+    sock: &mut TcpSocket<'_>,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    is_head: bool,
+) {
+    write_http_response_inner(sock, status, content_type, false, false, None, "", body, is_head)
+        .await;
 }
 
 async fn reply_json_err(
@@ -1512,8 +1581,10 @@ async fn write_auth_required(sock: &mut TcpSocket<'_>) {
         "application/json",
         false,
         false,
+        None,
         "WWW-Authenticate: Bearer realm=\"cyd-miner-rs\"\r\n",
         b"{\"error\":\"auth required\"}",
+        false,
     )
     .await;
 }
@@ -1685,7 +1756,7 @@ where
                         | "/connecttest.txt"
                         | "/fwlink"
                 ))
-                || (method == "GET" && matches!(path, "/api/config" | "/api/logs"));
+                || (matches!(method, "GET" | "HEAD") && matches!(path, "/api/config" | "/api/logs"));
             if protected {
                 let auth_ok = {
                     let c = get_cfg();
@@ -1793,7 +1864,9 @@ where
                 }
             }
 
-            match (method, path) {
+            let is_head = method == "HEAD";
+            let eff_method = if is_head { "GET" } else { method };
+            match (eff_method, path) {
                 ("GET", "/") => {
                     if ap_mode_now && !host_is_ap {
                         send_redirect_captive(&mut sock).await;
@@ -1801,6 +1874,7 @@ where
                         serve_gzip_cached(
                             &mut sock,
                             &io_buf[..hdr_end],
+                            is_head,
                             "text/html; charset=utf-8",
                             INDEX_ETAG,
                             INDEX_HTML_GZ,
@@ -1810,11 +1884,34 @@ where
                 }
                 ("GET", "/probe") => {
                     let n = build_probe_buf(&get_tel, &mut io_buf);
-                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                    write_http_response_maybe_head(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        &io_buf[..n],
+                        is_head,
+                    )
+                    .await;
                 }
                 ("GET", "/api/status") => {
-                    let n = build_status_buf(&get_tel, &mut io_buf);
-                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                    if let Some(n) = build_status_buf(&get_tel, &mut io_buf) {
+                        write_http_response_maybe_head(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            &io_buf[..n],
+                            is_head,
+                        )
+                        .await;
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "500 Internal Server Error",
+                            "application/json",
+                            b"{\"error\":\"status overflow\"}",
+                        )
+                        .await;
+                    }
                 }
                 ("GET", "/api/env") => {
                     let n = build_env_buf(&get_tel, &mut io_buf);
@@ -1880,22 +1977,64 @@ where
                     }
                 }
                 ("GET", "/api/config") => {
-                    let n = build_config_buf(&get_cfg, &mut io_buf);
-                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                    if let Some(n) = build_config_buf(&get_cfg, &mut io_buf) {
+                        write_http_response_maybe_head(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            &io_buf[..n],
+                            is_head,
+                        )
+                        .await;
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "500 Internal Server Error",
+                            "application/json",
+                            b"{\"error\":\"config overflow\"}",
+                        )
+                        .await;
+                    }
                 }
                 ("GET", "/metrics") => {
-                    let n = build_metrics_buf(&get_tel, &mut io_buf);
-                    write_http_response(
-                        &mut sock,
-                        "200 OK",
-                        "text/plain; version=0.0.4; charset=utf-8",
-                        &io_buf[..n],
-                    )
-                    .await;
+                    if let Some(n) = build_metrics_buf(&get_tel, &mut io_buf) {
+                        write_http_response_maybe_head(
+                            &mut sock,
+                            "200 OK",
+                            "text/plain; version=0.0.4; charset=utf-8",
+                            &io_buf[..n],
+                            is_head,
+                        )
+                        .await;
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "500 Internal Server Error",
+                            "text/plain",
+                            b"metrics overflow",
+                        )
+                        .await;
+                    }
                 }
                 ("GET", "/api/history") => {
-                    let n = build_history_buf(&get_hist, &mut io_buf);
-                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                    if let Some(n) = build_history_buf(&get_hist, &mut io_buf) {
+                        write_http_response_maybe_head(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            &io_buf[..n],
+                            is_head,
+                        )
+                        .await;
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "500 Internal Server Error",
+                            "application/json",
+                            b"{\"error\":\"history overflow\"}",
+                        )
+                        .await;
+                    }
                 }
                 ("GET", "/api/captive") => {
                     let body: &[u8] = if ap_mode_now {
@@ -1923,6 +2062,7 @@ where
                     serve_gzip_cached(
                         &mut sock,
                         &io_buf[..hdr_end],
+                        is_head,
                         "application/json",
                         CITIES_ETAG,
                         CITIES_JSON_GZ,
@@ -1968,6 +2108,7 @@ where
                     serve_gzip_cached(
                         &mut sock,
                         &io_buf[..hdr_end],
+                        is_head,
                         "text/html; charset=utf-8",
                         UPDATE_ETAG,
                         UPDATE_HTML_GZ,
@@ -2020,6 +2161,17 @@ where
                     }
                 }
                 ("POST", "/api/ota_url") => {
+                    if is_ota_busy() {
+                        write_http_response(
+                            &mut sock,
+                            "409 Conflict",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"ota already in progress\"}",
+                        )
+                        .await;
+                        sock.close();
+                        continue;
+                    }
                     // Heap-allocate unescaped URL on demand so `String<768>` never sits in 4× http_task `.bss`.
                     let parse_res: Result<(alloc::string::String, Option<[u8; 32]>), (bool, &'static str)> =
                         extract_body_or_err(&io_buf, body_start, total, cl_hdr).and_then(|body| {
@@ -2264,8 +2416,10 @@ where
                             "text/plain",
                             false,
                             false,
+                            None,
                             "Retry-After: 5\r\n",
                             b"too many sse clients",
+                            false,
                         )
                         .await;
                     } else {
@@ -2399,8 +2553,10 @@ where
                         "text/plain",
                         false,
                         false,
-                        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, X-Firmware-Sha256\r\nAccess-Control-Max-Age: 600\r\n",
+                        None,
+                        "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, X-Firmware-Sha256\r\nAccess-Control-Max-Age: 600\r\n",
                         b"",
+                        true,
                     )
                     .await;
                 }
