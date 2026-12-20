@@ -185,6 +185,11 @@ pub struct ConfigPatch {
     pub mining_enabled: Option<bool>,
     pub env_auto_cycle: Option<bool>,
     pub env_cycle_secs: Option<u16>,
+    pub chain_api_url: Option<String<96>>,
+    pub alert_url: Option<String<96>>,
+    pub night_start_mins: Option<i16>,
+    pub night_end_mins: Option<i16>,
+    pub ota_require_sha256: Option<bool>,
 }
 
 impl ConfigPatch {
@@ -294,6 +299,31 @@ impl ConfigPatch {
                 "mining_enabled" => p.mining_enabled = Some(json_val_bool(raw)?),
                 "env_auto_cycle" | "auto_cycle" => p.env_auto_cycle = Some(json_val_bool(raw)?),
                 "env_cycle_secs" | "cycle_sec" => p.env_cycle_secs = Some(json_val_num(raw)?),
+                "chain_api_url" | "chainApiUrl" => {
+                    p.chain_api_url = Some(json_val_str(raw, true)?)
+                }
+                "alert_url" | "alertUrl" => p.alert_url = Some(json_val_str(raw, true)?),
+                "night_start_mins" => p.night_start_mins = Some(json_val_num(raw)?),
+                "night_end_mins" => p.night_end_mins = Some(json_val_num(raw)?),
+                "night_start" | "nightStart" => {
+                    let s: String<8> = json_val_str(raw, true)?;
+                    p.night_start_mins = if s.trim().is_empty() {
+                        Some(-1)
+                    } else {
+                        Some(crate::time::parse_hhmm_mins(&s).ok_or("invalid night_start HH:MM")?)
+                    };
+                }
+                "night_end" | "nightEnd" => {
+                    let s: String<8> = json_val_str(raw, true)?;
+                    p.night_end_mins = if s.trim().is_empty() {
+                        Some(-1)
+                    } else {
+                        Some(crate::time::parse_hhmm_mins(&s).ok_or("invalid night_end HH:MM")?)
+                    };
+                }
+                "ota_require_sha256" | "otaRequireSha256" => {
+                    p.ota_require_sha256 = Some(json_val_bool(raw)?)
+                }
                 _ => {}
             }
             Ok(())
@@ -377,6 +407,9 @@ fn parse_preview_patch(body: &str) -> Option<PreviewPatch> {
 const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
 const UPDATE_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/update.html.gz"));
 const CITIES_JSON_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cities.json.gz"));
+const INDEX_ETAG: &str = env!("INDEX_ETAG");
+const UPDATE_ETAG: &str = env!("UPDATE_ETAG");
+const CITIES_ETAG: &str = env!("CITIES_ETAG");
 
 fn append_identity_prefix(t: &WebTelemetry, out: &mut dyn Write) {
     let _ = out.write_str(concat!(
@@ -664,6 +697,18 @@ pub fn validate_config_patch(patch: &ConfigPatch, cur: &MinerConfig) -> Result<(
             || crate::mask_to_prefix(eff_mk).is_none_or(|p| p == 0 || p > 30)
         {
             return Err("static_mask must be /1../30 when static_ip is set");
+        }
+    }
+    if let Some(ref u) = patch.chain_api_url {
+        let t = u.trim();
+        if !t.is_empty() && !t.starts_with("http://") {
+            return Err("chain_api_url must start with http:// or be empty");
+        }
+    }
+    if let Some(ref u) = patch.alert_url {
+        let t = u.trim();
+        if !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://") {
+            return Err("alert_url must start with http:// or https://");
         }
     }
     Ok(())
@@ -985,6 +1030,29 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> PatchAp
             res.any = true;
         }
     }
+    if let Some(ref v) = patch.chain_api_url {
+        res.any |= set_str_bounded(&mut cfg.chain_api_url, v.trim().trim_end_matches('/'));
+    }
+    if let Some(ref v) = patch.alert_url {
+        res.any |= set_str_bounded(&mut cfg.alert_url, v.trim());
+    }
+    if let Some(v) = patch.night_start_mins {
+        let c = if (0..1440).contains(&v) { v } else { -1 };
+        if cfg.night_start_mins != c {
+            cfg.night_start_mins = c;
+            res.any = true;
+        }
+    }
+    if let Some(v) = patch.night_end_mins {
+        let c = if (0..1440).contains(&v) { v } else { -1 };
+        if cfg.night_end_mins != c {
+            cfg.night_end_mins = c;
+            res.any = true;
+        }
+    }
+    if let Some(v) = patch.ota_require_sha256 {
+        set_bool(&mut cfg.ota_require_sha256, v, &mut res.any);
+    }
 
     res
 }
@@ -1203,26 +1271,159 @@ fn copy_str_buf<S: Fn() -> String<512>>(get_s: &S, buf: &mut [u8]) -> usize {
     f.len
 }
 
-/// Heap-boxed pool TCP connectivity probe so its socket buffers never bloat 4× `http_task` `.bss`.
+struct PoolProbeRes {
+    latency_ms: u64,
+    stratum_ok: bool,
+    auth_ok: bool,
+    en2_size: u8,
+}
+
+/// Heap-boxed end-to-end pool TCP + Stratum (`mining.subscribe` + optional `mining.authorize`) probe
+/// so its socket/line buffers never bloat 4× `http_task` `.bss`.
 #[inline(never)]
-async fn probe_pool_tcp(stack: Stack<'static>, host: String<64>, port: u16) -> Result<u64, &'static str> {
+async fn probe_pool_stratum(
+    stack: Stack<'static>,
+    host: String<64>,
+    port: u16,
+    user: String<128>,
+    pass: String<32>,
+) -> Result<PoolProbeRes, &'static str> {
     let ip = crate::resolve_host(stack, host.as_str())
         .await
         .ok_or("dns failed")?;
-    let mut trx = [0u8; 64];
-    let mut ttx = [0u8; 64];
+    let mut trx = [0u8; 512];
+    let mut ttx = [0u8; 256];
     let mut tsock = TcpSocket::new(stack, &mut trx, &mut ttx);
     tsock.set_timeout(Some(Duration::from_secs(4)));
     let t0 = Instant::now();
-    if matches!(
+    if !matches!(
         embassy_time::with_timeout(Duration::from_secs(4), tsock.connect((ip, port))).await,
         Ok(Ok(()))
     ) {
-        let ms = t0.elapsed().as_millis();
-        tsock.abort();
-        Ok(ms)
+        return Err("connect failed");
+    }
+    let latency_ms = t0.elapsed().as_millis();
+    let mut res = PoolProbeRes {
+        latency_ms,
+        stratum_ok: false,
+        auth_ok: false,
+        en2_size: 0,
+    };
+
+    // Send mining.subscribe and optionally mining.authorize, then read newline-delimited replies up to 2.5s.
+    let mut req: String<256> = String::new();
+    let _ = write!(
+        req,
+        "{{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/{}\"]}}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    if !user.is_empty() {
+        let _ = req.push_str("{\"id\":2,\"method\":\"mining.authorize\",\"params\":[");
+        let _ = write_json_str(&mut req, user.as_str());
+        let _ = req.push(',');
+        let _ = write_json_str(&mut req, if pass.is_empty() { "x" } else { pass.as_str() });
+        let _ = req.push_str("]}\n");
+    }
+    if embassy_time::with_timeout(Duration::from_secs(2), async {
+        tsock.write_all(req.as_bytes()).await?;
+        tsock.flush().await
+    })
+    .await
+    .is_ok()
+    {
+        let mut rbuf = [0u8; 512];
+        let mut rlen = 0usize;
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let want_auth = !user.is_empty();
+        while Instant::now() < deadline && rlen < rbuf.len() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match embassy_time::with_timeout(rem, tsock.read(&mut rbuf[rlen..])).await {
+                Ok(Ok(n)) if n > 0 => {
+                    rlen += n;
+                    if let Ok(s) = core::str::from_utf8(&rbuf[..rlen]) {
+                        for line in s.split('\n') {
+                            let l = line.trim();
+                            if l.is_empty() {
+                                continue;
+                            }
+                            if let Some(id) = crate::json_u32(l, &["id"]) {
+                                if id == 1 && l.contains("\"result\"") && !l.contains("\"result\":null") {
+                                    res.stratum_ok = true;
+                                    // Parse trailing extranonce2_size integer from `[[...],"en1",en2_size]`
+                                    if let Some(ri) = l.find("\"result\"")
+                                        && let Some(br) = l[ri..].find(']')
+                                    {
+                                        // Find closing bracket of result array
+                                        if let Some(end_arr) = l[ri + br..].rfind(']') {
+                                            let slice = &l[ri..ri + br + end_arr];
+                                            if let Some((_, last)) = slice.rsplit_once(',')
+                                                && let Ok(sz) = last.trim().parse::<u8>()
+                                            {
+                                                res.en2_size = sz;
+                                            }
+                                        }
+                                    }
+                                } else if id == 2 {
+                                    res.auth_ok =
+                                        crate::json_bool(l, &["result"]).unwrap_or(false);
+                                }
+                            }
+                        }
+                        if res.stratum_ok && (!want_auth || res.auth_ok) {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    tsock.abort();
+    Ok(res)
+}
+
+fn etag_matches(hdr_bytes: &[u8], etag: &str) -> bool {
+    let Some(inm) = crate::find_http_header(hdr_bytes, "if-none-match") else {
+        return false;
+    };
+    inm.split(',').any(|tok| {
+        let t = tok.trim();
+        let norm = t.strip_prefix("W/").or_else(|| t.strip_prefix("w/")).unwrap_or(t);
+        norm == "*" || norm == etag
+    })
+}
+
+async fn serve_gzip_cached(
+    sock: &mut TcpSocket<'_>,
+    hdr_bytes: &[u8],
+    content_type: &str,
+    etag: &str,
+    body: &[u8],
+) {
+    let mut extra: String<64> = String::new();
+    let _ = write!(extra, "ETag: {}\r\n", etag);
+    if etag_matches(hdr_bytes, etag) {
+        write_http_response_inner(
+            sock,
+            "304 Not Modified",
+            content_type,
+            false,
+            true,
+            extra.as_str(),
+            b"",
+        )
+        .await;
     } else {
-        Err("connect failed")
+        write_http_response_inner(
+            sock,
+            "200 OK",
+            content_type,
+            true,
+            true,
+            extra.as_str(),
+            body,
+        )
+        .await;
     }
 }
 
@@ -1528,12 +1729,24 @@ where
                 }
                 if let Some(hdr_sha) =
                     crate::find_http_header(&io_buf[..hdr_end], "x-firmware-sha256")
-                    && parse_sha256_hex(hdr_sha).is_none()
                 {
+                    if parse_sha256_hex(hdr_sha).is_none() {
+                        reply_json_err(
+                            &mut sock,
+                            false,
+                            "invalid x-firmware-sha256 header",
+                            true,
+                            &mut io_buf,
+                        )
+                        .await;
+                        sock.close();
+                        continue;
+                    }
+                } else if get_cfg().ota_require_sha256 {
                     reply_json_err(
                         &mut sock,
                         false,
-                        "invalid x-firmware-sha256 header",
+                        "sha256 required by config",
                         true,
                         &mut io_buf,
                     )
@@ -1585,13 +1798,11 @@ where
                     if ap_mode_now && !host_is_ap {
                         send_redirect_captive(&mut sock).await;
                     } else {
-                        write_http_response_inner(
+                        serve_gzip_cached(
                             &mut sock,
-                            "200 OK",
+                            &io_buf[..hdr_end],
                             "text/html; charset=utf-8",
-                            true,
-                            true,
-                            "",
+                            INDEX_ETAG,
                             INDEX_HTML_GZ,
                         )
                         .await;
@@ -1709,13 +1920,11 @@ where
                     .await;
                 }
                 ("GET", "/api/cities") => {
-                    write_http_response_inner(
+                    serve_gzip_cached(
                         &mut sock,
-                        "200 OK",
+                        &io_buf[..hdr_end],
                         "application/json",
-                        true,
-                        true,
-                        "",
+                        CITIES_ETAG,
                         CITIES_JSON_GZ,
                     )
                     .await;
@@ -1756,13 +1965,11 @@ where
                     }
                 }
                 ("GET", "/update") => {
-                    write_http_response_inner(
+                    serve_gzip_cached(
                         &mut sock,
-                        "200 OK",
+                        &io_buf[..hdr_end],
                         "text/html; charset=utf-8",
-                        true,
-                        true,
-                        "",
+                        UPDATE_ETAG,
                         UPDATE_HTML_GZ,
                     )
                     .await;
@@ -1833,9 +2040,20 @@ where
                         });
                     match parse_res {
                         Ok((url_s, sha_opt)) => {
-                            let res = on_ota_url(url_s.as_str(), sha_opt).await;
-                            drop(url_s);
-                            finish_ota_reply(&mut sock, res, &mut io_buf, &mut on_action).await;
+                            if sha_opt.is_none() && get_cfg().ota_require_sha256 {
+                                reply_json_err(
+                                    &mut sock,
+                                    false,
+                                    "sha256 required by config",
+                                    true,
+                                    &mut io_buf,
+                                )
+                                .await;
+                            } else {
+                                let res = on_ota_url(url_s.as_str(), sha_opt).await;
+                                drop(url_s);
+                                finish_ota_reply(&mut sock, res, &mut io_buf, &mut on_action).await;
+                            }
                         }
                         Err((is_413, msg)) => {
                             reply_json_err(&mut sock, is_413, msg, true, &mut io_buf).await;
@@ -1892,6 +2110,8 @@ where
                 }
                 ("POST", "/api/pools/test") => {
                     let mut host_s: String<64> = String::new();
+                    let mut user_s: String<128> = String::new();
+                    let mut pass_s: String<32> = String::new();
                     let mut port_v = 0u16;
                     let parse_res = extract_body_or_err(&io_buf, body_start, total, cl_hdr)
                         .and_then(|body| {
@@ -1906,6 +2126,22 @@ where
                             let p = crate::json_u32(body, &["port"]).unwrap_or(0);
                             if p == 0 || p > 65535 || h.is_empty() || host_s.push_str(h).is_err() {
                                 return Err((false, "valid host and port required"));
+                            }
+                            if let Some(u_raw) = crate::json_str(body, &["user", "wallet"]) {
+                                let mut ub = [0u8; 128];
+                                if let Ok(n) = crate::unescape_json_bytes(u_raw, &mut ub, false)
+                                    && let Ok(us) = core::str::from_utf8(&ub[..n])
+                                {
+                                    let _ = user_s.push_str(us.trim_ascii());
+                                }
+                            }
+                            if let Some(pw_raw) = crate::json_str(body, &["pass", "password"]) {
+                                let mut pb = [0u8; 32];
+                                if let Ok(n) = crate::unescape_json_bytes(pw_raw, &mut pb, false)
+                                    && let Ok(ps) = core::str::from_utf8(&pb[..n])
+                                {
+                                    let _ = pass_s.push_str(ps.trim_ascii());
+                                }
                             }
                             port_v = p as u16;
                             Ok(())
@@ -1922,13 +2158,22 @@ where
                                 .await;
                             } else {
                                 let _pt_guard = PoolTestGuard;
-                                let probe_res =
-                                    Box::pin(probe_pool_tcp(stack, host_s, port_v)).await;
+                                let probe_res = Box::pin(probe_pool_stratum(
+                                    stack, host_s, port_v, user_s, pass_s,
+                                ))
+                                .await;
                                 let n = {
                                     let mut f = SliceWriter::new(&mut io_buf);
                                     match probe_res {
-                                        Ok(ms) => {
-                                            let _ = write!(f, "{{\"ok\":true,\"latency_ms\":{}}}", ms);
+                                        Ok(pr) => {
+                                            let _ = write!(
+                                                f,
+                                                "{{\"ok\":true,\"latency_ms\":{},\"stratum_ok\":{},\"auth_ok\":{},\"en2_size\":{}}}",
+                                                pr.latency_ms,
+                                                pr.stratum_ok,
+                                                pr.auth_ok,
+                                                pr.en2_size
+                                            );
                                         }
                                         Err(e) => {
                                             let _ = write!(f, "{{\"ok\":false,\"error\":\"{}\"}}", e);

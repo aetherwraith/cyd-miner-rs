@@ -15,7 +15,7 @@ const MAGIC_V1: [u8; 4] = *b"CYDR";
 const MAGIC_V2: [u8; 4] = *b"CYD2";
 const SCHEMA_VERSION: u16 = 1;
 const SECTOR_SIZE: usize = 4096;
-const CONFIG_BUF_WORDS: usize = 768; // 3072 B stack buffer (covers worst-case serialized MinerConfig with headroom)
+const CONFIG_BUF_WORDS: usize = 896; // 3584 B stack buffer (covers worst-case serialized MinerConfig with headroom)
 const CONFIG_BUF_BYTES: usize = CONFIG_BUF_WORDS * 4;
 
 static ACTIVE_SLOT: AtomicU8 = AtomicU8::new(0);
@@ -105,6 +105,11 @@ pub struct MinerConfig {
     pub mining_enabled: bool,
     pub env_auto_cycle: bool,
     pub env_cycle_secs: u16,
+    pub chain_api_url: String<96>,
+    pub alert_url: String<96>,
+    pub night_start_mins: i16,
+    pub night_end_mins: i16,
+    pub ota_require_sha256: bool,
 }
 
 impl Default for MinerConfig {
@@ -176,6 +181,11 @@ impl Default for MinerConfig {
             mining_enabled: true,
             env_auto_cycle: false,
             env_cycle_secs: 10,
+            chain_api_url: String::new(),
+            alert_url: String::new(),
+            night_start_mins: -1,
+            night_end_mins: -1,
+            ota_require_sha256: false,
         }
     }
 }
@@ -543,6 +553,17 @@ impl MinerConfig {
                 "env_cycle_secs" => {
                     cfg.env_cycle_secs = json_val_num::<u16>(raw)?.clamp(3, 300);
                 }
+                "chain_api_url" => cfg.chain_api_url = json_val_str(raw, false)?,
+                "alert_url" => cfg.alert_url = json_val_str(raw, false)?,
+                "night_start_mins" => {
+                    let v: i16 = json_val_num(raw)?;
+                    cfg.night_start_mins = if (0..1440).contains(&v) { v } else { -1 };
+                }
+                "night_end_mins" => {
+                    let v: i16 = json_val_num(raw)?;
+                    cfg.night_end_mins = if (0..1440).contains(&v) { v } else { -1 };
+                }
+                "ota_require_sha256" => cfg.ota_require_sha256 = json_val_bool(raw)?,
                 _ => {}
             }
             Ok(())
@@ -677,7 +698,7 @@ impl MinerConfig {
         };
         write!(
             out,
-            ",\"env_temp_offset\":{:.2},\"env_idle_offset\":{:.2},\"env_temp_limit\":{:.1},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{}",
+            ",\"env_temp_offset\":{:.2},\"env_idle_offset\":{:.2},\"env_temp_limit\":{:.1},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{},\"night_start_mins\":{},\"night_end_mins\":{},\"ota_require_sha256\":{}",
             env_off,
             env_idle_off,
             env_tlim,
@@ -686,8 +707,13 @@ impl MinerConfig {
             self.use_fahrenheit,
             self.mining_enabled,
             self.env_auto_cycle,
-            self.env_cycle_secs.clamp(3, 300)
+            self.env_cycle_secs.clamp(3, 300),
+            self.night_start_mins,
+            self.night_end_mins,
+            self.ota_require_sha256
         )?;
+        w_str(out, false, "chain_api_url", &self.chain_api_url)?;
+        w_str(out, false, "alert_url", &self.alert_url)?;
         if !masked_web {
             let bd = if self.best_diff.is_finite()
                 && self.best_diff >= 0.0

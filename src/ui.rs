@@ -152,6 +152,8 @@ pub struct UiSnapshot {
     pub clock_dt: Option<(i32, u8, u8, u8, u8, u8, u8)>,
     pub use_fahrenheit: bool,
     pub mining_enabled: bool,
+    pub spark_window: u8,
+    pub show_qr: bool,
 }
 
 impl Default for UiSnapshot {
@@ -225,6 +227,8 @@ impl Default for UiSnapshot {
             clock_dt: None,
             use_fahrenheit: false,
             mining_enabled: true,
+            spark_window: 0,
+            show_qr: false,
         }
     }
 }
@@ -237,6 +241,184 @@ const AP_QR_29: [u32; 29] = [
     0x16d48154, 0x004f5714, 0x09fbeed7, 0x0b109900, 0x155af37f, 0x131b2c41,
     0x03fb375d, 0x1635d05d, 0x1e1ac85d, 0x1a770c41, 0x085b017f,
 ];
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            p ^= a;
+        }
+        let hi = (a & 0x80) != 0;
+        a <<= 1;
+        if hi {
+            a ^= 0x1D;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+/// Pure-Rust `no_std` ISO/IEC 18004 Version 2-L (25x25, up to 32 bytes in Byte mode) QR encoder.
+/// Bit `c` of row `r` is 1 for dark module, 0 for light module.
+pub fn encode_qr_v2_l(data: &str) -> Option<[u32; 25]> {
+    let bytes = data.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return None;
+    }
+    let mut cw = [0u8; 44];
+    let mut bit_pos = 0usize;
+    let push_bits = |buf: &mut [u8; 44], bp: &mut usize, val: u32, count: usize| {
+        for i in (0..count).rev() {
+            if ((val >> i) & 1) != 0 {
+                buf[*bp / 8] |= 1 << (7 - (*bp % 8));
+            }
+            *bp += 1;
+        }
+    };
+    push_bits(&mut cw, &mut bit_pos, 0b0100, 4);
+    push_bits(&mut cw, &mut bit_pos, bytes.len() as u32, 8);
+    for &b in bytes {
+        push_bits(&mut cw, &mut bit_pos, b as u32, 8);
+    }
+    let term = (34 * 8 - bit_pos).min(4);
+    bit_pos += term;
+    if !bit_pos.is_multiple_of(8) {
+        bit_pos += 8 - (bit_pos % 8);
+    }
+    let mut pad_idx = 0usize;
+    while bit_pos < 34 * 8 {
+        cw[bit_pos / 8] = if pad_idx % 2 == 0 { 0xEC } else { 0x11 };
+        bit_pos += 8;
+        pad_idx += 1;
+    }
+
+    let mut gpoly = [0u8; 11];
+    gpoly[0] = 1;
+    let mut root = 1u8;
+    for i in 0..10 {
+        for j in (1..=i + 1).rev() {
+            gpoly[j] ^= gf_mul(gpoly[j - 1], root);
+        }
+        root = gf_mul(root, 2);
+    }
+    let mut ec = [0u8; 10];
+    for &b in &cw[..34] {
+        let factor = b ^ ec[0];
+        for j in 0..9 {
+            ec[j] = ec[j + 1];
+        }
+        ec[9] = 0;
+        for j in 0..10 {
+            ec[j] ^= gf_mul(gpoly[j + 1], factor);
+        }
+    }
+    cw[34..44].copy_from_slice(&ec);
+
+    let mut mat = [0u32; 25];
+    let mut res = [0u32; 25];
+    let set_fn = |m: &mut [u32; 25], rs: &mut [u32; 25], r: usize, c: usize, dark: bool| {
+        rs[r] |= 1u32 << c;
+        if dark {
+            m[r] |= 1u32 << c;
+        } else {
+            m[r] &= !(1u32 << c);
+        }
+    };
+
+    for &(fr, fc) in &[(0isize, 0isize), (0, 18), (18, 0)] {
+        for dr in -1isize..=7 {
+            for dc in -1isize..=7 {
+                let r = fr + dr;
+                let c = fc + dc;
+                if (0..25).contains(&r) && (0..25).contains(&c) {
+                    let in_f = (0..7).contains(&dr) && (0..7).contains(&dc);
+                    let dark = in_f
+                        && (dr == 0
+                            || dr == 6
+                            || dc == 0
+                            || dc == 6
+                            || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
+                    set_fn(&mut mat, &mut res, r as usize, c as usize, dark);
+                }
+            }
+        }
+    }
+    for dr in -2isize..=2 {
+        for dc in -2isize..=2 {
+            let dark = dr.abs() == 2 || dc.abs() == 2 || (dr == 0 && dc == 0);
+            set_fn(&mut mat, &mut res, (18 + dr) as usize, (18 + dc) as usize, dark);
+        }
+    }
+    for i in 8..17 {
+        set_fn(&mut mat, &mut res, 6, i, i % 2 == 0);
+        set_fn(&mut mat, &mut res, i, 6, i % 2 == 0);
+    }
+    set_fn(&mut mat, &mut res, 17, 8, true);
+    for i in 0..9 {
+        if i != 6 {
+            res[8] |= 1u32 << i;
+            res[i] |= 1u32 << 8;
+        }
+    }
+    for i in 17..25 {
+        res[8] |= 1u32 << i;
+    }
+    for i in 18..25 {
+        res[i] |= 1u32 << 8;
+    }
+
+    let mut bit_idx = 0usize;
+    let mut up = true;
+    let mut col = 24isize;
+    while col > 0 {
+        if col == 6 {
+            col -= 1;
+        }
+        for step in 0..25isize {
+            let r = (if up { 24 - step } else { step }) as usize;
+            for dc in 0..2isize {
+                let c = (col - dc) as usize;
+                if ((res[r] >> c) & 1) == 0 {
+                    let bit = if bit_idx < 44 * 8 {
+                        ((cw[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1) != 0
+                    } else {
+                        false
+                    };
+                    bit_idx += 1;
+                    let dark = bit ^ ((r + c).is_multiple_of(2));
+                    if dark {
+                        mat[r] |= 1u32 << c;
+                    }
+                }
+            }
+        }
+        up = !up;
+        col -= 2;
+    }
+
+    const FMT_L_M0: u16 = 0x77C4;
+    let put_fmt = |m: &mut [u32; 25], r: usize, c: usize, b_idx: u32| {
+        if ((FMT_L_M0 >> b_idx) & 1) != 0 {
+            m[r] |= 1u32 << c;
+        } else {
+            m[r] &= !(1u32 << c);
+        }
+    };
+    const COPY1: [(usize, usize); 15] = [
+        (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+        (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+    ];
+    const COPY2: [(usize, usize); 15] = [
+        (24, 8), (23, 8), (22, 8), (21, 8), (20, 8), (19, 8), (18, 8),
+        (8, 17), (8, 18), (8, 19), (8, 20), (8, 21), (8, 22), (8, 23), (8, 24),
+    ];
+    for i in 0..15 {
+        let bit_no = 14 - (i as u32);
+        put_fmt(&mut mat, COPY1[i].0, COPY1[i].1, bit_no);
+        put_fmt(&mut mat, COPY2[i].0, COPY2[i].1, bit_no);
+    }
+    Some(mat)
+}
 
 fn format_count_compact(n: u32, out: &mut String<8>) {
     out.clear();
@@ -353,12 +535,16 @@ pub fn draw_full<D: DrawTarget<Color = Rgb565>>(
 ) -> Result<(), D::Error> {
     disp.clear(BG)?;
     draw_header(disp, snap)?;
-    match snap.tab {
-        ScreenTab::Dash if snap.ap_mode => draw_ap_setup(disp, snap)?,
-        ScreenTab::Dash => draw_dash(disp, snap, env_hist)?,
-        ScreenTab::Env => draw_env(disp, snap, env_hist)?,
-        ScreenTab::Bench => draw_bench(disp, snap)?,
-        ScreenTab::Info => draw_info(disp, snap)?,
+    if snap.show_qr && !snap.ap_mode {
+        draw_ip_qr(disp, snap)?;
+    } else {
+        match snap.tab {
+            ScreenTab::Dash if snap.ap_mode => draw_ap_setup(disp, snap)?,
+            ScreenTab::Dash => draw_dash(disp, snap, env_hist)?,
+            ScreenTab::Env => draw_env(disp, snap, env_hist)?,
+            ScreenTab::Bench => draw_bench(disp, snap)?,
+            ScreenTab::Info => draw_info(disp, snap)?,
+        }
     }
     draw_footer(disp, snap)?;
     Ok(())
@@ -465,6 +651,9 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
         draw_footer(disp, snap)?;
     }
 
+    if snap.show_qr && !snap.ap_mode {
+        return Ok(());
+    }
     match snap.tab {
         ScreenTab::Dash if snap.ap_mode => {}
         ScreenTab::Dash => {
@@ -583,17 +772,33 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
             }
 
             let spark_dirty = prev.map_or(true, |p| {
-                p.history_khs != snap.history_khs || p.accent != snap.accent
+                p.history_khs != snap.history_khs
+                    || p.accent != snap.accent
+                    || p.spark_window != snap.spark_window
             });
             if spark_dirty {
-                let full_spark = prev.map_or(true, |p| p.accent != snap.accent);
+                let full_spark = prev.map_or(true, |p| {
+                    p.accent != snap.accent || p.spark_window != snap.spark_window
+                });
                 let prev_max = prev
                     .map(|p| p.history_khs.iter().copied().max().unwrap_or(1).max(1))
                     .unwrap_or(1);
                 let max_val = snap.history_khs.iter().copied().max().unwrap_or(1).max(1);
                 if full_spark {
-                    fill_rect(disp, 188, 46, 122, 60, CARD_BG)?;
+                    fill_rect(disp, 188, 38, 122, 68, CARD_BG)?;
                     fill_rect(disp, 190, 105, 118, 1, CARD_BORDER)?;
+                    let wlbl = match snap.spark_window {
+                        1 => "15m",
+                        2 => "1h",
+                        _ => "2m",
+                    };
+                    Text::with_alignment(
+                        wlbl,
+                        Point::new(308, 46),
+                        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+                        Alignment::Right,
+                    )
+                    .draw(disp)?;
                 }
                 for (idx, &val) in snap.history_khs.iter().enumerate() {
                     let bar_h = ((val as u32 * 52) / max_val as u32).max(2) as u32;
@@ -779,6 +984,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
             let info_btns_dirty = prev.map_or(true, |p| {
                 p.flip_display != snap.flip_display
                     || p.night_dim != snap.night_dim
+                    || p.auto_brightness != snap.auto_brightness
                     || p.accent != snap.accent
             });
             if info_dirty {
@@ -2178,15 +2384,71 @@ fn draw_pill_button<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+fn draw_ip_qr<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+    draw_card(disp, 6, 34, 308, 162)?;
+    let mut url: String<32> = String::new();
+    let _ = write!(url, "http://{}/", snap.ip_str);
+    if let Some(qr) = encode_qr_v2_l(url.as_str()) {
+        fill_rect(disp, 18, 46, 112, 6, Rgb565::WHITE)?;
+        fill_rect(disp, 18, 152, 112, 6, Rgb565::WHITE)?;
+        fill_rect(disp, 18, 52, 6, 100, Rgb565::WHITE)?;
+        fill_rect(disp, 124, 52, 6, 100, Rgb565::WHITE)?;
+        let qr_pixels = (0..(100usize * 100usize)).map(|i| {
+            let r = (i / 100) / 4;
+            let c = (i % 100) / 4;
+            if (qr[r] >> c) & 1 != 0 {
+                Rgb565::BLACK
+            } else {
+                Rgb565::WHITE
+            }
+        });
+        disp.fill_contiguous(&Rectangle::new(Point::new(24, 52), Size::new(100, 100)), qr_pixels)?;
+    }
+    Text::new(
+        "DASHBOARD QR",
+        Point::new(142, 62),
+        MonoTextStyle::new(&FONT_9X15_BOLD, snap.accent),
+    )
+    .draw(disp)?;
+    Text::new(
+        "Scan to open Web UI:",
+        Point::new(142, 86),
+        MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+    )
+    .draw(disp)?;
+    Text::new(
+        url.as_str(),
+        Point::new(142, 106),
+        MonoTextStyle::new(&FONT_7X13_BOLD, EMERALD),
+    )
+    .draw(disp)?;
+    let mut mdns_s: String<32> = String::new();
+    let _ = write!(mdns_s, "{}.local", crate::prefix_chars(&snap.hostname, 18));
+    Text::new(
+        mdns_s.as_str(),
+        Point::new(142, 128),
+        MonoTextStyle::new(&FONT_6X10, TEXT_PRIMARY),
+    )
+    .draw(disp)?;
+    Text::new(
+        "Tap anywhere to close",
+        Point::new(142, 166),
+        MonoTextStyle::new(&FONT_6X10, GOLD),
+    )
+    .draw(disp)?;
+    Ok(())
+}
+
 pub fn draw_info_buttons<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
     let btns = [
-        (14i32, "FLIP", snap.flip_display),
-        (88, "NIGHT", snap.night_dim),
-        (162, "BR -", false),
-        (236, "BR +", false),
+        (10i32, 56u32, "FLIP", snap.flip_display),
+        (70, 60, "NIGHT", snap.night_dim),
+        (134, 58, "AUTO", snap.auto_brightness),
+        (196, 54, "BR -", false),
+        (254, 56, "BR +", false),
     ];
-    for (bx, label, active) in btns {
-        draw_pill_button(disp, bx, 164, 68, 24, 4, label, active, CARD_TOP, snap.accent)?;
+    for (bx, bw, label, active) in btns {
+        draw_pill_button(disp, bx, 164, bw, 24, 4, label, active, CARD_TOP, snap.accent)?;
     }
     Ok(())
 }
@@ -2280,6 +2542,9 @@ fn draw_info_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapsh
     if !snap.last_share_err.is_empty() {
         let _ = write!(line, "Rej: {}", crate::prefix_chars(&snap.last_share_err, 36));
         draw_info_line(disp, 134, line.as_str(), MonoTextStyle::new(&FONT_7X13_BOLD, AMBER))?;
+    } else if snap.ip_str.as_str() != "--" {
+        let _ = write!(line, "IP  : {}  [QR]", snap.ip_str);
+        draw_info_line(disp, 134, line.as_str(), txt)?;
     } else {
         let _ = write!(line, "IP  : {}", snap.ip_str);
         draw_info_line(disp, 134, line.as_str(), txt)?;

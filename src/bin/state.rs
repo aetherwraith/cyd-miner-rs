@@ -119,6 +119,16 @@ pub static CURRENT_WORK: CsMutex<RefCell<Option<PreparedWork>>> = CsMutex::new(R
 pub static SHARE_QUEUE: CsMutex<RefCell<Vec<ShareSubmit, 8>>> = CsMutex::new(RefCell::new(Vec::new()));
 pub static SHARE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static UDP_CELEBRATE_SIG: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static UDP_CELEBRATE_BLOCK: AtomicBool = AtomicBool::new(false);
+pub static ALERT_QUEUE: Channel<CriticalSectionRawMutex, (String<32>, String<96>), 4> =
+    Channel::new();
+
+pub fn queue_alert(title: &str, body: &str) {
+    let enabled = with_config(|c| !c.alert_url.is_empty());
+    if enabled {
+        let _ = ALERT_QUEUE.try_send((cyd_miner_rs::hstr(title), cyd_miner_rs::hstr(body)));
+    }
+}
 pub static SHARED_ENV: CsMutex<RefCell<EnvSnapshot>> = CsMutex::new(RefCell::new(EnvSnapshot {
     connected: false,
     sensor: cyd_miner_rs::env::SensorKind::None,
@@ -250,7 +260,15 @@ pub fn maybe_queue_share(work: &PreparedWork, nonce: u32, version_bits: Option<u
     if hash_meets_nbits(hash, &work.nbits) {
         BLOCKS_FOUND.fetch_add(1, Ordering::AcqRel);
         BLOCK_FOUND_FLASH.store(true, Ordering::Release);
+        UDP_CELEBRATE_BLOCK.store(true, Ordering::Release);
         UDP_CELEBRATE_SIG.signal(());
+        let host = with_config(|c| c.resolved_hostname());
+        let mut bmsg: String<96> = String::new();
+        let _ = core::fmt::write(
+            &mut bmsg,
+            format_args!("{} found a block! (diff {:.2})", host, diff),
+        );
+        queue_alert("BLOCK FOUND!", &bmsg);
     }
     if POOL_CONNECTED.load(Ordering::Relaxed) && diff >= work.pool_diff {
         let pushed = critical_section::with(|cs| {

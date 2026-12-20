@@ -5,7 +5,7 @@ use cyd_miner_rs::chain::{ChainStats, run_chain_task};
 use cyd_miner_rs::dns::{run_ap_dhcp_server, run_captive_dns};
 use cyd_miner_rs::env::run_env_sensor_task;
 use cyd_miner_rs::hw::set_force_ap;
-use cyd_miner_rs::mdns::run_mdns_responder;
+use cyd_miner_rs::mdns::{MdnsMeta, run_mdns_responder};
 use cyd_miner_rs::mqtt::run_mqtt_client;
 use cyd_miner_rs::ota::{rollback_ota_slot, stream_ota_from_url, stream_ota_upload};
 use cyd_miner_rs::sha256_miner::abort_hw_mining;
@@ -140,7 +140,9 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                 ever_connected = true;
                 boot_sta_fails = 0;
                 WIFI_CONNECTED.store(true, Ordering::Relaxed);
+                let mut tx_low_power = false;
                 loop {
+                    let mut rssi_sample: Option<i8> = None;
                     let disconnected = {
                         let disc_fut = controller.wait_for_disconnect_async();
                         let poll_fut = async {
@@ -154,7 +156,12 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                                 if ticks.is_multiple_of(20)
                                     && let Ok(r) = controller.rssi()
                                 {
-                                    WIFI_RSSI.store(r.clamp(-127, 0) as i8, Ordering::Relaxed);
+                                    let r8 = r.clamp(-127, 0) as i8;
+                                    WIFI_RSSI.store(r8, Ordering::Relaxed);
+                                    if (!tx_low_power && r8 > -58) || (tx_low_power && r8 < -66) {
+                                        rssi_sample = Some(r8);
+                                        break;
+                                    }
                                 }
                                 ticks = ticks.wrapping_add(1);
                                 Timer::after(Duration::from_millis(250)).await;
@@ -168,6 +175,17 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                     if disconnected || WIFI_RECONNECT.load(Ordering::Relaxed) {
                         break;
                     }
+                    if let Some(r8) = rssi_sample {
+                        if !tx_low_power && r8 > -58 {
+                            if controller.set_max_tx_power(52).is_ok() {
+                                tx_low_power = true;
+                                info!("WiFi RSSI {} dBm: TX power backed off to 13 dBm", r8);
+                            }
+                        } else if tx_low_power && r8 < -66 && controller.set_max_tx_power(78).is_ok() {
+                            tx_low_power = false;
+                            info!("WiFi RSSI {} dBm: TX power restored to 19.5 dBm", r8);
+                        }
+                    }
                     if WIFI_SCAN_REQ.swap(false, Ordering::AcqRel) {
                         update_wifi_scan(&mut controller).await;
                         WIFI_SCAN_DONE.fetch_add(1, Ordering::Release);
@@ -175,6 +193,9 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                             break;
                         }
                     }
+                }
+                if tx_low_power {
+                    let _ = controller.set_max_tx_power(78);
                 }
                 WIFI_SCAN_REQ.store(false, Ordering::Relaxed);
                 WIFI_RSSI.store(0, Ordering::Relaxed);
@@ -256,7 +277,20 @@ pub async fn env_task(
 
 #[embassy_executor::task]
 pub async fn mdns_task(stack: Stack<'static>) {
-    run_mdns_responder(stack, || with_config(|c| c.resolved_hostname())).await
+    run_mdns_responder(stack, || {
+        let bkup = USING_BACKUP.load(Ordering::Relaxed);
+        let env_sensor = critical_section::with(|cs| {
+            let e = SHARED_ENV.borrow(cs).borrow();
+            if e.connected { e.sensor.as_str() } else { "none" }
+        });
+        with_config(|c| MdnsMeta {
+            hostname: c.resolved_hostname(),
+            worker: c.worker.clone(),
+            coin: c.resolved_coin(bkup),
+            env_sensor,
+        })
+    })
+    .await
 }
 
 #[embassy_executor::task]
@@ -282,6 +316,9 @@ pub async fn chain_task(stack: Stack<'static>) {
             let bkup = USING_BACKUP.load(Ordering::Relaxed);
             with_config(|c| c.resolved_coin(bkup))
         },
+        || with_config(|c| c.chain_api_url.clone()),
+        || with_config(|c| c.alert_url.clone()),
+        || ALERT_QUEUE.try_receive().ok(),
         || OTA_ACTIVE.load(Ordering::Relaxed),
         |st: ChainStats| {
             BLOCK_HEIGHT.store(st.block_height, Ordering::Relaxed);
@@ -326,9 +363,14 @@ pub async fn udp_celebration_task(stack: Stack<'static>) {
             {
                 embassy_futures::select::Either3::First(()) => {}
                 embassy_futures::select::Either3::Second(()) => {
+                    let is_block = UDP_CELEBRATE_BLOCK.swap(false, Ordering::AcqRel);
                     let mut msg: String<128> = String::new();
-                    let host = with_config(|c| c.worker.clone());
-                    let _ = msg.push_str("{\"event\":\"share\",\"host\":");
+                    let host = with_config(|c| c.resolved_hostname());
+                    let _ = msg.push_str(if is_block {
+                        "{\"event\":\"block\",\"host\":"
+                    } else {
+                        "{\"event\":\"share\",\"host\":"
+                    });
                     let _ = cyd_miner_rs::write_json_str(&mut msg, &host);
                     let _ = write!(
                         msg,
@@ -341,7 +383,18 @@ pub async fn udp_celebration_task(stack: Stack<'static>) {
                     let _ = sock.send_to(&pkt[..len], (Ipv4Addr::BROADCAST, 33339)).await;
                 }
                 embassy_futures::select::Either3::Third(Ok((n, _))) if n > 0 => {
-                    SHARE_FLASH.store(true, Ordering::Relaxed);
+                    if let Ok(s) = core::str::from_utf8(&pkt[..n]) {
+                        let own = with_config(|c| c.resolved_hostname());
+                        let sender = cyd_miner_rs::json_str(s, &["host"]).unwrap_or("");
+                        if sender != own.as_str() {
+                            if cyd_miner_rs::json_str(s, &["event"]) == Some("block") {
+                                info!("Fleet block celebration received from {}", sender);
+                                BLOCK_FOUND_FLASH.store(true, Ordering::Relaxed);
+                            } else {
+                                SHARE_FLASH.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
                 }
                 embassy_futures::select::Either3::Third(_) => {}
             }
@@ -658,6 +711,18 @@ fn record_primary_fail(
                     "Switching to backup pool {}:{} ({})",
                     cfg.backup_pool_host, cfg.backup_pool_port, reason
                 );
+                let mut bmsg: String<96> = String::new();
+                let _ = write!(
+                    bmsg,
+                    "{} switched to backup {}:{} ({})",
+                    cfg.resolved_hostname(),
+                    cfg.backup_pool_host,
+                    cfg.backup_pool_port,
+                    reason
+                );
+                if !cfg.alert_url.is_empty() {
+                    let _ = ALERT_QUEUE.try_send((cyd_miner_rs::hstr("Pool Failover"), bmsg));
+                }
             });
         }
     }

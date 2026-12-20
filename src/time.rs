@@ -374,6 +374,52 @@ fn signed_minute_diff(a: f32, b: f32) -> f32 {
     d
 }
 
+/// Parse `"HH:MM"` (`00:00`..`23:59`) into minutes since local midnight (`0..1440`).
+pub fn parse_hhmm_mins(s: &str) -> Option<i16> {
+    let t = s.trim();
+    let (hh, mm) = t.split_once(':')?;
+    if hh.is_empty() || hh.len() > 2 || mm.len() != 2 {
+        return None;
+    }
+    let h: u16 = hh.parse().ok()?;
+    let m: u16 = mm.parse().ok()?;
+    if h < 24 && m < 60 {
+        Some((h * 60 + m) as i16)
+    } else {
+        None
+    }
+}
+
+/// Fixed local-time night dimming fraction (`0.0` = day, `1.0` = night) with midnight wrap
+/// (e.g. `22:00..07:00`) and symmetric linear `fade_mins` ramp around start/end boundaries.
+pub fn fixed_night_fraction(
+    local_mins: f32,
+    start_mins: i16,
+    end_mins: i16,
+    fade_mins: u8,
+) -> f32 {
+    if !(0..1440).contains(&start_mins) || !(0..1440).contains(&end_mins) || start_mins == end_mins {
+        return 0.0;
+    }
+    let now = wrap_minutes(local_mins);
+    let start = start_mins as f32;
+    let end = end_mins as f32;
+    if fade_mins > 0 {
+        let half = (fade_mins as f32) * 0.5;
+        let past_start = signed_minute_diff(now, start);
+        if past_start.abs() <= half {
+            return (0.5 + past_start / (2.0 * half)).clamp(0.0, 1.0);
+        }
+        let past_end = signed_minute_diff(now, end);
+        if past_end.abs() <= half {
+            return (0.5 - past_end / (2.0 * half)).clamp(0.0, 1.0);
+        }
+    }
+    let night_len = wrap_minutes(end - start);
+    let since_start = wrap_minutes(now - start);
+    if since_start < night_len { 1.0 } else { 0.0 }
+}
+
 #[cfg(test)]
 pub fn sun_night_fraction(utc_secs: u32, lat_deg: f32, lon_deg: f32, fade_mins: u8) -> f32 {
     SolarCache::new().night_fraction(utc_secs, lat_deg, lon_deg, fade_mins)

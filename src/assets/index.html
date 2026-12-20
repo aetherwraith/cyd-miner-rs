@@ -111,6 +111,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <span id="ota" class="slot-b">slot: --</span>
     <span id="tmp" class="slot-b">--&deg;C</span>
     <span id="up" class="meta">0s</span>
+    <button type="button" id="sndBtn" class="sec sm" onclick="toggleSnd()" title="Share/block Web Audio chime">Sound: OFF</button>
     <button type="button" id="tokBtn" class="sec sm" style="display:none" onclick="setTok()">Auth</button>
     <button type="button" class="nav-btn" onclick="openLogs()">Logs</button>
     <button type="button" class="nav-btn" onclick="toggleFleet()">Fleet</button>
@@ -153,16 +154,16 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
 </div>
 <div class="card cfg-card">
   <form id="cfg">
-    <div class="sec-h"><span>Primary Pool</span><button type="button" class="sec sm" onclick="testPool('f_ph','f_pp','pt1')">Test <span id="pt1"></span></button></div>
+    <div class="sec-h"><span>Primary Pool</span><div style="display:flex;gap:6px;align-items:center"><select id="f_pre" onchange="applyPreset()" style="width:auto;padding:4px 8px;font-size:11px"><option value="">Presets...</option><option value="public-pool.io|21496|btc">Public Pool (BTC)</option><option value="solo.ckpool.org|3333|btc">Solo CKPool (BTC)</option><option value="solo.stratum.braiins.com|3333|btc">Braiins Solo (BTC)</option><option value="bch.nexuspool.io|3351|bch">NexusPool (BCH)</option><option value="bch.solo.ckpool.org|3333|bch">Solo CKPool (BCH)</option><option value="sha256.eu.mining-dutch.nl|9999|bch">Mining-Dutch (BCH)</option></select><button type="button" class="sec sm" onclick="testPool('f_ph','f_pp','f_wl','f_wk','f_pw','pt1')">Test <span id="pt1"></span></button></div></div>
     <div><label for="f_ph">Stratum Host</label><input id="f_ph" maxlength="64"></div>
     <div><label for="f_pp">Port</label><input id="f_pp" type="number" min="1" max="65535"></div>
-    <div><label for="f_wl">Wallet / User</label><input id="f_wl" maxlength="96"></div>
+    <div><label for="f_wl">Wallet / User <span id="wl_chk" style="float:right;font-weight:700"></span></label><input id="f_wl" maxlength="96" oninput="checkWallet()"></div>
     <div><label for="f_wk">Worker</label><input id="f_wk" maxlength="24"></div>
     <div><label for="f_pw">Pool Password</label><input id="f_pw" type="password" maxlength="32" placeholder="x"></div>
     <div><label for="f_sd">Suggest Diff (0=auto)</label><input id="f_sd" type="number" min="0"></div>
     <div class="chk"><input id="f_es" type="checkbox"><label for="f_es" style="margin:0">Extranonce Subscribe</label></div>
 
-    <div class="sec-h"><span>Fallback Pool</span><button type="button" class="sec sm" onclick="testPool('f_bh','f_bp','pt2')">Test <span id="pt2"></span></button></div>
+    <div class="sec-h"><span>Fallback Pool</span><button type="button" class="sec sm" onclick="testPool('f_bh','f_bp','f_bw','f_bk','f_bpw','pt2')">Test <span id="pt2"></span></button></div>
     <div><label for="f_bh">Fallback Host</label><input id="f_bh" maxlength="64" placeholder="optional"></div>
     <div><label for="f_bp">Fallback Port</label><input id="f_bp" type="number" min="1" max="65535"></div>
     <div><label for="f_bw">Fallback Wallet / User</label><input id="f_bw" maxlength="96" placeholder="blank = use primary"></div>
@@ -216,9 +217,11 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div class="chk"><input id="f_ab" type="checkbox"><label for="f_ab" style="margin:0">Auto Backlight (LDR)</label></div>
     <div class="chk"><input id="f_fl" type="checkbox"><label for="f_fl" style="margin:0">Flip Display 180&deg;</label></div>
     <div class="chk"><input id="f_inv" type="checkbox"><label for="f_inv" style="margin:0">Invert Colors</label></div>
-    <div class="chk"><input id="f_nd" type="checkbox"><label for="f_nd" style="margin:0">Solar Night Dimming</label></div>
+    <div class="chk"><input id="f_nd" type="checkbox"><label for="f_nd" style="margin:0">Night Dimming (Solar or Fixed)</label></div>
     <div><label for="f_nbr">Night Brightness (%, 0=off)</label><input id="f_nbr" type="number" min="0" max="100" value="8"></div>
     <div><label for="f_nf">Night Fade (mins)</label><input id="f_nf" type="number" min="0" max="120" value="30"></div>
+    <div><label for="f_ns">Fixed Night Start (HH:MM, blank=solar)</label><input id="f_ns" maxlength="5" placeholder="e.g. 22:00"></div>
+    <div><label for="f_ne">Fixed Night End (HH:MM, blank=solar)</label><input id="f_ne" maxlength="5" placeholder="e.g. 07:00"></div>
     <div><label for="f_city">Location Preset (sets coords &amp; TZ)</label><select id="f_city" onchange="pickCity()"><option value="">Custom coordinates...</option></select></div>
     <div><label for="f_lat">Latitude</label><input id="f_lat" type="number" step="any" onchange="syncCitySelect()"></div>
     <div><label for="f_lon">Longitude</label><input id="f_lon" type="number" step="any" onchange="syncCitySelect()"></div>
@@ -234,9 +237,12 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div class="chk"><input id="f_cyc" type="checkbox"><label for="f_cyc" style="margin:0">Auto-Cycle Views (Dash + Env Pages)</label></div>
     <div><label for="f_cys">Cycle Interval (secs, 3-300)</label><input id="f_cys" type="number" min="3" max="300" value="10"></div>
 
-    <div class="sec-h"><span>Local Control Security (Optional)</span></div>
+    <div class="sec-h"><span>Security, Webhooks &amp; Self-Hosting (Optional)</span></div>
     <div class="chk"><input id="f_auth" type="checkbox"><label for="f_auth" style="margin:0">Require Password for Saves / OTA / Reboot</label></div>
     <div><label for="f_apw">Admin Password / Token</label><input id="f_apw" type="password" maxlength="32" placeholder="leave blank to keep"></div>
+    <div class="chk"><input id="f_osha" type="checkbox"><label for="f_osha" style="margin:0">Require SHA-256 Digest on OTA</label></div>
+    <div><label for="f_cau">Local Chain API (HTTP mempool.space)</label><input id="f_cau" maxlength="96" placeholder="http://192.168.1.10:3006"></div>
+    <div><label for="f_alu">Alert Webhook (ntfy.sh / Discord)</label><input id="f_alu" maxlength="96" placeholder="https://ntfy.sh/my-miners"></div>
 
     <div class="row">
       <button type="submit">Save &amp; Apply</button>
@@ -256,9 +262,13 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
 <div id="fleet_box" class="card" style="display:none;margin-top:16px">
   <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
     <b style="font-size:12px;color:var(--cyan);letter-spacing:.5px">LAN FLEET MONITOR</b>
-    <input id="fl_sub" style="width:120px" placeholder="192.168.4.">
+    <input id="fl_sub" style="width:116px" placeholder="192.168.4.">
     <button type="button" class="sm" onclick="scanFleet()">Scan /24</button>
     <button type="button" class="sec sm" onclick="fleetCmd('/api/identify')">Identify All</button>
+    <button type="button" class="sec sm" onclick="fleetSyncCfg()">Sync Config</button>
+    <button type="button" class="sec sm" onclick="exportFleetCsv()">Export CSV</button>
+    <button type="button" class="sec sm" onclick="$('fl_bin').click()">Rolling OTA (.bin)</button>
+    <input id="fl_bin" type="file" accept=".bin" style="display:none" onchange="fleetRollingOta(this)">
     <span id="fl_sum" style="font-size:12px;color:var(--mut);margin-inline-start:auto"></span>
   </div>
   <div id="fl_list" style="font-family:ui-monospace,monospace;font-size:12px;overflow-x:auto"></div>
@@ -402,8 +412,8 @@ function startLive(){
     if(sseRetryTimer){clearTimeout(sseRetryTimer);sseRetryTimer=null;}
     try{applyTel(JSON.parse(e.data));}catch(err){}
   });
-  es.addEventListener('share',()=>{const m=$('msg');if(!m.textContent){m.textContent='Share accepted!';setTimeout(()=>{if(m.textContent==='Share accepted!')m.textContent='';},1800);}});
-  es.addEventListener('block',()=>{$('msg').textContent='BLOCK FOUND!';});
+  es.addEventListener('share',()=>{playChime(false);const m=$('msg');if(!m.textContent){m.textContent='Share accepted!';setTimeout(()=>{if(m.textContent==='Share accepted!')m.textContent='';},1800);}});
+  es.addEventListener('block',()=>{playChime(true);$('msg').textContent='BLOCK FOUND!';});
   es.onerror=()=>{
     $('sse_m').textContent='POLL';
     if(!pollTimer){poll();pollTimer=setInterval(poll,2000);}
@@ -454,9 +464,11 @@ function onSyncToggle(){
 }
 function numOr(v,d){const n=parseFloat(v);return Number.isFinite(n)?n:d;}
 let hasAuth=false,lastBody=null,isImported=false;
-const SFIELDS=[['f_hn','hostname'],['f_ssid','ssid'],['f_bw','backup_wallet'],['f_bk','backup_worker'],['f_mqh','mqtt_host'],['f_mqt','mqtt_topic'],['f_mqu','mqtt_user'],['f_sip','static_ip'],['f_sgw','static_gw'],['f_smk','static_mask'],['f_sdn','static_dns']];
+const SFIELDS=[['f_hn','hostname'],['f_ssid','ssid'],['f_bw','backup_wallet'],['f_bk','backup_worker'],['f_mqh','mqtt_host'],['f_mqt','mqtt_topic'],['f_mqu','mqtt_user'],['f_sip','static_ip'],['f_sgw','static_gw'],['f_smk','static_mask'],['f_sdn','static_dns'],['f_cau','chain_api_url'],['f_alu','alert_url']];
 const NFIELDS=[['f_sd','pool_suggest_diff',0,0,4294967295],['f_bsd','backup_suggest_diff',0,0,4294967295],['f_tz','tz_offset_mins',0,-720,840],['f_to','screen_timeout_mins',0,0,255],['f_br','brightness',25,1,100],['f_lb','led_brightness',40,1,100],['f_tl','temp_limit',85,0,95],['f_toff','temp_offset',0,-30,30],['f_nbr','night_brightness',8,0,100],['f_nf','night_fade_mins',30,0,120],['f_cys','env_cycle_secs',10,3,300]];
-const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_nd','night_dim',false],['f_auth','auth_enabled',false],['f_min','mining_enabled',true],['f_aqn','auto_qnh',true],['f_fah','use_fahrenheit',false],['f_cyc','env_auto_cycle',false]];
+const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_nd','night_dim',false],['f_auth','auth_enabled',false],['f_osha','ota_require_sha256',false],['f_min','mining_enabled',true],['f_aqn','auto_qnh',true],['f_fah','use_fahrenheit',false],['f_cyc','env_auto_cycle',false]];
+function parseHHMM(s){const m=/^(\d{1,2}):(\d{2})$/.exec((s||'').trim());if(!m)return -1;const h=+m[1],mn=+m[2];return h<24&&mn<60?h*60+mn:-1;}
+function fmtHHMM(v){return v>=0&&v<1440?String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0'):'';}
 function buildBody(){
   const acNum=parseInt($('f_ac').value.slice(1),16),lcNum=parseInt($('f_lc').value.slice(1),16);
   const clampP=(id,def)=>Math.min(65535,Math.max(1,numOr($(id).value,def)|0));
@@ -470,7 +482,8 @@ function buildBody(){
     env_temp_offset:Math.min(20,Math.max(-20,numOr($('f_eto').value,0))),
     env_idle_offset:Math.min(20,Math.max(-20,numOr($('f_eio').value,0))),
     env_temp_limit:(()=>{const v=numOr($('f_etl').value,0);return v<15?0:Math.min(50,v);})(),
-    qnh_hpa:Math.min(1100,Math.max(850,numOr($('f_qnh').value,1013.25)))
+    qnh_hpa:Math.min(1100,Math.max(850,numOr($('f_qnh').value,1013.25))),
+    night_start_mins:parseHHMM($('f_ns').value),night_end_mins:parseHHMM($('f_ne').value)
   };
   SFIELDS.forEach(([id,k])=>b[k]=id==='f_ssid'?$('f_ssid').value:$(id).value.trim());
   NFIELDS.forEach(([id,k,def,lo,hi])=>{let v=Math.trunc(numOr($(id).value,def));if(lo!=null)v=Math.max(lo,v);if(hi!=null)v=Math.min(hi,v);b[k]=v;});
@@ -500,10 +513,11 @@ function fillForm(c,imported=false){
   $('f_lc').value=lcHex;
   $('f_cls').checked=(ac===lcHex);
   $('f_lat').value=c.latitude??51.5074;$('f_lon').value=c.longitude??-0.1278;
+  $('f_ns').value=fmtHHMM(c.night_start_mins??-1);$('f_ne').value=fmtHHMM(c.night_end_mins??-1);
   $('f_eto').value=c.env_temp_offset??0;$('f_eio').value=c.env_idle_offset??0;$('f_etl').value=c.env_temp_limit??0;$('f_qnh').value=c.qnh_hpa??1013.25;
   isImported=imported;
   if(!imported){hasAuth=!!c.auth_enabled;lastBody=buildBody();}
-  syncCitySelect();
+  syncCitySelect();checkWallet();
 }
 let CITIES=[];
 async function loadCities(){
@@ -528,14 +542,98 @@ function syncCitySelect(){
 async function loadCfg(){
   try{const r=await apiReq('/api/config');if(r.ok)fillForm(await r.json());}catch(e){$('msg').textContent='Config load failed';}
 }
-async function testPool(hId,pId,outId){
+function applyPreset(){
+  const v=$('f_pre').value;if(!v)return;
+  const [h,p,c]=v.split('|');
+  $('f_ph').value=h;$('f_pp').value=p;$('f_coin').value=c;$('f_pre').value='';
+}
+function sha256Bytes(u8){
+  const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const l=u8.length,pl=(((l+9)+63)>>6)<<6,b=new Uint8Array(pl);
+  b.set(u8);b[l]=0x80;const dv=new DataView(b.buffer);dv.setUint32(pl-8,Math.floor(l/536870912),false);dv.setUint32(pl-4,(l<<3)>>>0,false);
+  const w=new Int32Array(64);
+  for(let o=0;o<pl;o+=64){
+    for(let i=0;i<16;i++)w[i]=dv.getInt32(o+i*4,false);
+    for(let i=16;i<64;i++){const s0=((w[i-15]>>>7)|(w[i-15]<<25))^((w[i-15]>>>18)|(w[i-15]<<14))^(w[i-15]>>>3),s1=((w[i-2]>>>17)|(w[i-2]<<15))^((w[i-2]>>>19)|(w[i-2]<<13))^(w[i-2]>>>10);w[i]=(w[i-16]+s0+w[i-7]+s1)|0;}
+    let [a,bb,c,d,e,f,g,h]=H;
+    for(let i=0;i<64;i++){const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7)),ch=(e&f)^(~e&g),t1=(h+S1+ch+K[i]+w[i])|0,S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10)),mj=(a&bb)^(a&c)^(bb&c),t2=(S0+mj)|0;h=g;g=f;f=e;e=(d+t1)|0;d=c;c=bb;bb=a;a=(t1+t2)|0;}
+    H=[(H[0]+a)|0,(H[1]+bb)|0,(H[2]+c)|0,(H[3]+d)|0,(H[4]+e)|0,(H[5]+f)|0,(H[6]+g)|0,(H[7]+h)|0];
+  }
+  const out=new Uint8Array(32),od=new DataView(out.buffer);H.forEach((v,i)=>od.setUint32(i*4,v>>>0,false));return out;
+}
+function sha256Hex(u8){return Array.from(sha256Bytes(u8),x=>x.toString(16).padStart(2,'0')).join('');}
+function checkWallet(){
+  const el=$('wl_chk'),raw=$('f_wl').value.trim().split('.')[0];
+  if(!raw){el.textContent='';return;}
+  const low=raw.toLowerCase(),B32='qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+  if(low.startsWith('bc1')||low.startsWith('tb1')){
+    const sep=low.lastIndexOf('1'),hrp=low.slice(0,sep),ds=low.slice(sep+1);
+    const vals=[...ds].map(c=>B32.indexOf(c));
+    if(sep<1||vals.length<7||vals.some(v=>v<0)){el.style.color='var(--warn)';el.textContent='\u26a0 bech32';return;}
+    const exp=[...[...hrp].map(c=>c.charCodeAt(0)>>5),0,...[...hrp].map(c=>c.charCodeAt(0)&31),...vals];
+    let chk=1;const G=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];
+    for(const v of exp){const b=chk>>>25;chk=((chk&0x1ffffff)<<5)^v;for(let i=0;i<5;i++)if((b>>>i)&1)chk^=G[i];}
+    const ok=(vals[0]===0&&chk===1)||(vals[0]>0&&chk===0x2bc830a3);
+    el.style.color=ok?'var(--ok)':'var(--warn)';el.textContent=ok?'\u2713 Bech32':'\u26a0 checksum';return;
+  }
+  if(low.startsWith('bitcoincash:')||(/^[qp][a-z0-9]{41}$/.test(low))){
+    const body=low.includes(':')?low.split(':')[1]:low,pfx=low.includes(':')?low.split(':')[0]:'bitcoincash';
+    const vals=[...body].map(c=>B32.indexOf(c));
+    if(vals.length<8||vals.some(v=>v<0)){el.style.color='var(--warn)';el.textContent='\u26a0 cashaddr';return;}
+    const d=[...[...pfx].map(c=>c.charCodeAt(0)&31),0,...vals];
+    let c=1n;const G=[0x98f2bc8e61n,0x79b76d99e2n,0xf33e5fb3c4n,0xae2eabe2a8n,0x1e4f43e470n];
+    for(const v of d){const b=c>>35n;c=((c&0x07ffffffffn)<<5n)^BigInt(v);for(let i=0;i<5;i++)if((b>>BigInt(i))&1n)c^=G[i];}
+    const ok=(c^1n)===0n;
+    el.style.color=ok?'var(--ok)':'var(--warn)';el.textContent=ok?'\u2713 CashAddr':'\u26a0 checksum';return;
+  }
+  if(/^[13][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(raw)){
+    const A='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+    let n=0n;for(const ch of raw){const idx=A.indexOf(ch);if(idx<0){n=-1n;break;}n=n*58n+BigInt(idx);}
+    if(n>=0n){
+      const bytes=[];while(n>0n){bytes.push(Number(n&0xffn));n>>=8n;}bytes.reverse();
+      let lz=0;while(lz<raw.length&&raw[lz]==='1')lz++;
+      const full=new Uint8Array(lz+bytes.length);full.set(bytes,lz);
+      if(full.length===25){
+        const h=sha256Bytes(sha256Bytes(full.slice(0,21)));
+        const ok=h[0]===full[21]&&h[1]===full[22]&&h[2]===full[23]&&h[3]===full[24];
+        el.style.color=ok?'var(--ok)':'var(--warn)';el.textContent=ok?'\u2713 Base58':'\u26a0 checksum';return;
+      }
+    }
+  }
+  el.style.color='var(--mut)';el.textContent='';
+}
+let sndOn=localStorage.getItem('cyd_snd')==='1',audCtx=null;
+function syncSndBtn(){if($('sndBtn'))$('sndBtn').textContent=sndOn?'Sound: ON':'Sound: OFF';}
+function toggleSnd(){sndOn=!sndOn;localStorage.setItem('cyd_snd',sndOn?'1':'0');syncSndBtn();if(sndOn)playChime(false);}
+function playChime(isBlk){
+  if(!sndOn)return;
+  try{
+    audCtx=audCtx||new(window.AudioContext||window.webkitAudioContext)();
+    if(audCtx.state==='suspended')audCtx.resume();
+    const notes=isBlk?[523.25,659.25,783.99,1046.5]:[880,1318.5];
+    notes.forEach((f,i)=>{
+      const o=audCtx.createOscillator(),g=audCtx.createGain(),t=audCtx.currentTime+i*0.09;
+      o.type='sine';o.frequency.setValueAtTime(f,t);
+      g.gain.setValueAtTime(0.08,t);g.gain.exponentialRampToValueAtTime(0.0001,t+0.22);
+      o.connect(g);g.connect(audCtx.destination);o.start(t);o.stop(t+0.24);
+    });
+  }catch(e){}
+}
+async function testPool(hId,pId,wId,wkId,pwId,outId){
   const host=$(hId).value.trim(),port=+$(pId).value||3333,el=$(outId);
+  const w=$(wId).value.trim(),wk=$(wkId).value.trim(),pass=$(pwId).value.trim();
+  const user=w?(wk&&!w.includes('.')?w+'.'+wk:w):'';
   if(!host){el.textContent='(empty)';return;}
   el.textContent='...';
   try{
-    const r=await apiPost('/api/pools/test',{headers:{'Content-Type':'application/json'},body:JSON.stringify({host,port})});
+    const r=await apiPost('/api/pools/test',{headers:{'Content-Type':'application/json'},body:JSON.stringify({host,port,user,pass})});
     const d=await r.json();
-    el.textContent=d.ok?'('+d.latency_ms+'ms OK)':'('+(d.error||'fail')+')';
+    if(d.ok){
+      const st=d.stratum_ok?' Stratum\u2713'+(d.en2_size?' en2='+d.en2_size:''):' TCP\u2713';
+      const au=user?(d.auth_ok?' Auth\u2713':' Auth\u2717'):'';
+      el.textContent='('+d.latency_ms+'ms'+st+au+')';
+    }else el.textContent='('+(d.error||'fail')+')';
   }catch(e){el.textContent='(err)';}
 }
 async function loadScan(fresh){
@@ -620,7 +718,26 @@ async function loadHist(){
   }catch(e){}
 }
 let fleet=[];
-function toggleFleet(){const b=$('fleet_box');b.style.display=b.style.display?'':'none';if(!b.style.display)b.scrollIntoView({behavior:'smooth'});}
+try{fleet=JSON.parse(localStorage.getItem('cyd_fleet')||'[]')||[];}catch(e){fleet=[];}
+function renderFleet(){
+  const fl=$('fl_list');fl.textContent='';
+  const tot=fleet.reduce((s,d)=>s+(d.rate_khs||0),0);
+  $('fl_sum').textContent=fleet.length?fleet.length+' node(s) \u2022 '+(tot>=1000?(tot/1000).toFixed(2)+' MH/s':tot.toFixed(1)+' KH/s'):'';
+  if(!fleet.length){fl.textContent='No cached nodes \u2014 click Scan /24';return;}
+  fleet.forEach(d=>{
+    const row=document.createElement('div');row.style.cssText='display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid var(--bd)';
+    const ip=d._ip||d.ip||'';
+    const a=document.createElement('a');a.href='http://'+ip+'/';a.target='_blank';a.rel='noopener';a.style.color='var(--cyan)';a.textContent=ip;
+    const info=document.createElement('span');info.style.flex='1';
+    info.textContent=(d.hostname||'?')+' | '+String(d.version||'')+' | '+(Number(d.rate_khs)||0).toFixed(1)+'kH/s | best '+(Number(d.best_diff)||0).toFixed(1)+' | '+(d.temp_c?Number(d.temp_c).toFixed(0)+'C':'--');
+    const bId=document.createElement('button');bId.type='button';bId.className='sec sm';bId.textContent='ID';bId.onclick=()=>fleetNodeCmd(ip,'/api/identify');
+    const bRb=document.createElement('button');bRb.type='button';bRb.className='sec sm';bRb.textContent='Reboot';bRb.onclick=()=>{if(confirm('Reboot '+ip+'?'))fleetNodeCmd(ip,'/api/reboot');};
+    const aOta=document.createElement('a');aOta.className='nav-btn';aOta.href='http://'+ip+'/update';aOta.target='_blank';aOta.textContent='OTA';
+    row.append(a,info,bId,bRb,aOta);
+    fl.append(row);
+  });
+}
+function toggleFleet(){const b=$('fleet_box');b.style.display=b.style.display?'':'none';if(!b.style.display){renderFleet();b.scrollIntoView({behavior:'smooth'});}}
 async function scanFleet(){
   const pre=$('fl_sub').value.trim();if(!pre)return;
   fleet=[];$('fl_sum').textContent='Scanning '+pre+'1..254...';$('fl_list').textContent='';
@@ -636,22 +753,69 @@ async function scanFleet(){
   }
   await Promise.all(Array.from({length:16},worker));
   fleet.sort((a,b)=>(a.hostname||'').localeCompare(b.hostname||''));
-  const tot=fleet.reduce((s,d)=>s+(d.rate_khs||0),0);
-  $('fl_sum').textContent=fleet.length+' node(s) \u2022 '+(tot>=1000?(tot/1000).toFixed(2)+' MH/s':tot.toFixed(1)+' KH/s');
-  const fl=$('fl_list');fl.textContent='';
-  if(!fleet.length){fl.textContent='None found';return;}
-  fleet.forEach(d=>{
-    const row=document.createElement('div');
-    const ip=d._ip||d.ip||'';
-    const a=document.createElement('a');a.href='http://'+ip+'/';a.target='_blank';a.rel='noopener';a.style.color='var(--cyan)';a.textContent=ip;
-    row.append(a,' '+(d.hostname||'?')+' | '+String(d.version||'')+' | '+(Number(d.rate_khs)||0).toFixed(1)+'kH/s | best '+(Number(d.best_diff)||0).toFixed(1)+' | '+(d.temp_c?Number(d.temp_c).toFixed(0)+'C':'--'));
-    fl.append(row);
-  });
+  try{localStorage.setItem('cyd_fleet',JSON.stringify(fleet));}catch(e){}
+  renderFleet();
+}
+async function fleetNodeCmd(ip,ep){
+  const tok=localStorage.getItem('cyd_tok'),h=tok?{'Authorization':'Bearer '+tok}:{};
+  try{const r=await fetch('http://'+ip+ep,{method:'POST',headers:h});$('fl_sum').textContent=ip+': '+(r.ok?'OK':'HTTP '+r.status);}catch(e){$('fl_sum').textContent=ip+': err';}
 }
 async function fleetCmd(ep){
   const tok=localStorage.getItem('cyd_tok'),h=tok?{'Authorization':'Bearer '+tok}:{};
   await Promise.all(fleet.map(d=>fetch('http://'+(d._ip||d.ip)+ep,{method:'POST',headers:h}).catch(()=>{})));
   $('fl_sum').textContent='Sent '+ep+' to '+fleet.length+' nodes';
+}
+function exportFleetCsv(){
+  if(!fleet.length)return;
+  const cols=['ip','hostname','version','rate_khs','shares_ok','shares_rej','best_diff','temp_c','wifi_rssi','ota_slot','coin'];
+  const csv=[cols.join(','),...fleet.map(d=>cols.map(k=>JSON.stringify(k==='ip'?(d._ip||d.ip||''):(d[k]??''))).join(','))].join('\n');
+  const u=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
+  const a=document.createElement('a');a.href=u;a.download='cyd-fleet.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
+}
+async function fleetSyncCfg(){
+  if(!fleet.length){$('fl_sum').textContent='Scan fleet first';return;}
+  if(!confirm('Sync shared pool, location, night & display settings to '+fleet.length+' fleet nodes? (Preserves each node hostname, worker, static IP & colour)'))return;
+  const full=buildBody(),shared={};
+  ['pool_host','pool_port','wallet','pool_suggest_diff','pool_extranonce_sub','backup_pool_host','backup_pool_port','backup_wallet','backup_suggest_diff','backup_extranonce_sub','currency','coin','timezone','latitude','longitude','night_dim','night_brightness','night_fade_mins','night_start_mins','night_end_mins','invert_colors','auto_brightness','temp_limit','chain_api_url','alert_url','ota_require_sha256'].forEach(k=>shared[k]=full[k]);
+  const tok=localStorage.getItem('cyd_tok'),h={'Content-Type':'application/json'};if(tok)h['Authorization']='Bearer '+tok;
+  let ok=0;
+  for(const d of fleet){
+    const ip=d._ip||d.ip;$('fl_sum').textContent='Syncing '+ip+'...';
+    try{const r=await fetch('http://'+ip+'/api/config',{method:'POST',headers:h,body:JSON.stringify(shared)});if(r.ok)ok++;}catch(e){}
+  }
+  $('fl_sum').textContent='Synced '+ok+'/'+fleet.length+' nodes';
+}
+async function fleetRollingOta(inp){
+  const f=inp.files[0];inp.value='';if(!f||!fleet.length)return;
+  if(!confirm('Rolling OTA '+f.name+' ('+f.size+'B) sequentially to '+fleet.length+' nodes?'))return;
+  const buf=new Uint8Array(await f.arrayBuffer()),sha=sha256Hex(buf);
+  const tok=localStorage.getItem('cyd_tok');
+  const selfHost=location.hostname;
+  const ordered=[...fleet.filter(d=>(d._ip||d.ip)!==selfHost),...fleet.filter(d=>(d._ip||d.ip)===selfHost)];
+  let ok=0;
+  for(let i=0;i<ordered.length;i++){
+    const ip=ordered[i]._ip||ordered[i].ip;
+    $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] Flashing '+ip+'...';
+    try{
+      const h={'X-Firmware-Sha256':sha,'Content-Type':'application/octet-stream'};if(tok)h['Authorization']='Bearer '+tok;
+      const r=await fetch('http://'+ip+'/update',{method:'POST',headers:h,body:buf});
+      if(!r.ok){$('fl_sum').textContent='Aborted at '+ip+': HTTP '+r.status;return;}
+      $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] Waiting for '+ip+' reboot...';
+      await new Promise(rs=>setTimeout(rs,5000));
+      let up=false;
+      for(let t=0;t<15;t++){
+        try{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),1200);
+          const pr=await fetch('http://'+ip+'/probe',{signal:ac.signal});clearTimeout(tm);
+          if(pr.ok){const pd=await pr.json();ordered[i].version=pd.version;up=true;break;}
+        }catch(e){}
+        await new Promise(rs=>setTimeout(rs,1500));
+      }
+      if(!up){$('fl_sum').textContent='Aborted: '+ip+' did not return';return;}
+      ok++;
+    }catch(e){$('fl_sum').textContent='Aborted at '+ip+': '+e.message;return;}
+  }
+  try{localStorage.setItem('cyd_fleet',JSON.stringify(fleet));}catch(e){}
+  renderFleet();$('fl_sum').textContent='Rolling OTA complete: '+ok+'/'+ordered.length+' updated!';
 }
 async function toggleMining(){
   const next=!curMining;
@@ -684,7 +848,7 @@ async function ident(){try{const r=await apiPost('/api/identify');$('msg').textC
 async function rebootDev(){try{const r=await apiPost('/api/reboot');$('msg').textContent=r.ok?'Rebooting...':'Failed';}catch(e){$('msg').textContent='Error';}}
 async function resetDev(){if(!confirm('Factory reset WiFi & stats?'))return;try{const r=await apiPost('/api/reset');$('msg').textContent=r.ok?'Resetting...':'Failed';}catch(e){$('msg').textContent='Error';}}
 window.addEventListener('pagehide',()=>{if(es){es.close();es=null;}});
-loadCfg();loadCities();loadHist();if(location.hostname==='192.168.4.1')loadScan(false);startLive();
+syncSndBtn();loadCfg();loadCities();loadHist();if(location.hostname==='192.168.4.1')loadScan(false);startLive();
 </script>
 </body>
 </html>

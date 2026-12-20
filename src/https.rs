@@ -132,18 +132,41 @@ pub fn write_http_get(
     )
 }
 
-/// Format an HTTP/1.1 `GET` request from a `ParsedHttpUrl`.
-pub fn write_get_request(
+/// Format an HTTP/1.1 `GET` request from a `ParsedHttpUrl`, with optional `Range: bytes=<start>-`.
+pub fn write_get_request_range(
     req: &mut dyn Write,
     u: &ParsedHttpUrl<'_>,
     keep_alive: bool,
+    range_start: Option<u32>,
 ) -> core::fmt::Result {
     let hdr_host = if u.port != u.default_port || u.host.contains(':') {
         u.host_port
     } else {
         u.host
     };
-    write_http_get(req, hdr_host, u.path, u.prepend_slash, keep_alive)
+    let slash = if u.prepend_slash { "/" } else { "" };
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    write!(
+        req,
+        "GET {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cyd-miner-rs/{}\r\nAccept-Encoding: identity\r\n",
+        slash,
+        u.path,
+        hdr_host,
+        env!("CARGO_PKG_VERSION"),
+    )?;
+    if let Some(off) = range_start {
+        write!(req, "Range: bytes={}-\r\n", off)?;
+    }
+    write!(req, "Connection: {}\r\n\r\n", conn)
+}
+
+/// Format an HTTP/1.1 `GET` request from a `ParsedHttpUrl`.
+pub fn write_get_request(
+    req: &mut dyn Write,
+    u: &ParsedHttpUrl<'_>,
+    keep_alive: bool,
+) -> core::fmt::Result {
+    write_get_request_range(req, u, keep_alive, None)
 }
 
 /// Connect TCP with explicit connect & I/O timeouts.
@@ -238,6 +261,7 @@ impl<'a, R: AsyncRead> BufferedStream<'a, R> {
 pub struct HttpHead {
     pub status: u16,
     pub content_length: Option<usize>,
+    pub content_range_start: Option<u32>,
     pub chunked: bool,
     pub close_conn: bool,
     pub location_overflow: bool,
@@ -258,6 +282,7 @@ pub async fn read_http_head<R: AsyncRead>(
     let mut head = HttpHead {
         status: 0,
         content_length: None,
+        content_range_start: None,
         chunked: false,
         close_conn: false,
         location_overflow: false,
@@ -306,6 +331,12 @@ pub async fn read_http_head<R: AsyncRead>(
                 let vt = v.trim_ascii();
                 if kt.eq_ignore_ascii_case("content-length") {
                     head.content_length = vt.parse::<usize>().ok();
+                } else if kt.eq_ignore_ascii_case("content-range") {
+                    if let Some(after_bytes) = crate::strip_prefix_ascii_case(vt, "bytes ")
+                        && let Some((start_s, _)) = after_bytes.trim_ascii().split_once('-')
+                    {
+                        head.content_range_start = start_s.trim_ascii().parse::<u32>().ok();
+                    }
                 } else if kt.eq_ignore_ascii_case("transfer-encoding")
                     && vt.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
                 {
@@ -539,6 +570,74 @@ pub async fn send_all<W: AsyncWrite>(stream: &mut W, req: &[u8]) -> Result<(), &
     stream.write_all(req).await.map_err(|_| "http send failed")?;
     let _ = stream.flush().await;
     Ok(())
+}
+
+/// Plain-HTTP sibling to `https_get_many` for local LAN servers (zero TLS RAM).
+pub async fn http_get_many(
+    stack: Stack<'static>,
+    host: &str,
+    port: u16,
+    hdr_host: &str,
+    paths: &[&str],
+    body_buf: &mut [u8],
+    on_resp: &mut dyn FnMut(usize, &str),
+) {
+    let Ok(Some(ip)) =
+        embassy_time::with_timeout(Duration::from_secs(4), crate::resolve_host(stack, host)).await
+    else {
+        return;
+    };
+    let Some(mut rx_buf) = try_alloc_vec(1024, 0u8) else {
+        return;
+    };
+    let Some(mut tx_buf) = try_alloc_vec(512, 0u8) else {
+        return;
+    };
+
+    let mut idx = 0usize;
+    let mut req: String<256> = String::new();
+    while idx < paths.len() {
+        let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        if open_tcp_with_timeout(&mut sock, ip, port, 3, 5).await.is_err() {
+            return;
+        }
+        let mut bs = BufferedStream::new(&mut sock, Duration::from_secs(4));
+        let mut reused = false;
+        while idx < paths.len() {
+            req.clear();
+            let keep_alive = idx + 1 < paths.len();
+            if write_http_get(&mut req, hdr_host, paths[idx], false, keep_alive).is_err() {
+                return;
+            }
+            if send_all(bs.inner, req.as_bytes()).await.is_err() {
+                if reused {
+                    break;
+                }
+                return;
+            }
+            let Ok(head) = read_http_head(&mut bs, None).await else {
+                if reused {
+                    break;
+                }
+                return;
+            };
+            if head.status != 200 {
+                return;
+            }
+            let Some(n) = read_body_into(&mut bs, &head, body_buf).await else {
+                return;
+            };
+            if let Ok(body) = core::str::from_utf8(&body_buf[..n]) {
+                on_resp(idx, body);
+            }
+            idx += 1;
+            reused = true;
+            let closed = head.close_conn || (!head.chunked && head.content_length.is_none());
+            if closed {
+                break;
+            }
+        }
+    }
 }
 
 /// Resolve an HTTPS host once and send one or more `GET` requests (reusing keep-alive when allowed,

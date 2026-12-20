@@ -29,7 +29,7 @@ use cyd_miner_rs::sha256_miner::{
     mine_chunk_hw_ctx, mine_chunk_sw, pool_diff_top64_thresh, select_hw_loop, sha256d,
 };
 use cyd_miner_rs::stratum::{PreparedWork, hash_meets_nbits};
-use cyd_miner_rs::time::{SolarCache, local_datetime, local_offset_secs};
+use cyd_miner_rs::time::{SolarCache, fixed_night_fraction, local_datetime, local_offset_secs};
 use cyd_miner_rs::touch::TouchXpt2046;
 use cyd_miner_rs::ui::{
     EnvPage, ScreenTab, UiSnapshot, dim_rgb565, draw_full, draw_info_buttons, draw_ota_progress,
@@ -268,6 +268,30 @@ impl RateHistory {
             (sum as f32) / (cnt as f32)
         };
         (rate_1m_khs, avg_last(15), avg_last(60))
+    }
+
+    /// Fill 24 sparkline bars for `window == 1` (15m) or `window == 2` (1h).
+    fn fill_spark_24(&self, window: u8, out: &mut [u16; 24]) {
+        let target_mins = if window == 1 { 15usize } else { 60usize };
+        let avail = self.rate_1m_len.min(target_mins);
+        if avail >= 2 {
+            for (i, slot) in out.iter_mut().enumerate() {
+                let offset_from_oldest = (i * avail) / 24;
+                let back = avail - offset_from_oldest;
+                let idx = (self.rate_1m_idx + 60 - back) % 60;
+                *slot = self.rate_1m[idx];
+            }
+        } else if self.rate_1s_len > 0 {
+            let s_avail = self.rate_1s_len.min(60);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let offset = (i * s_avail) / 24;
+                let back = s_avail - offset;
+                let idx = (self.rate_1s_idx + 60 - back) % 60;
+                *slot = self.rate_1s[idx];
+            }
+        } else {
+            *out = [0; 24];
+        }
     }
 }
 
@@ -936,6 +960,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut cal_raw_cur: Option<(u16, u16)> = None;
     let mut cal_started = Instant::now();
     let mut rate_hist = RateHistory::new();
+    let mut history_2m = [0u16; 24];
     let mut sess_pool_hashes: u64 = 0;
     let mut boot_was_low = boot_btn.is_low();
     let mut boot_down_at: Option<Instant> = None;
@@ -1247,7 +1272,9 @@ async fn main(spawner: Spawner) -> ! {
             if let Some(ref mut flash) = *fguard {
                 let _ = with_flash_paused(|| cyd_miner_rs::config::wipe_and_save_config(flash, &cfg)).await;
             }
+            cyd_miner_rs::mdns::signal_mdns_goodbye();
             quiesce_env_i2c().await;
+            Timer::after(Duration::from_millis(60)).await;
             software_reset();
         }
 
@@ -1352,8 +1379,9 @@ async fn main(spawner: Spawner) -> ! {
             }
             clear_boot_loop_guard();
             record_phase(PHASE_REBOOT, snap.uptime_secs);
+            cyd_miner_rs::mdns::signal_mdns_goodbye();
             quiesce_env_i2c().await;
-            Timer::after(Duration::from_millis(50)).await;
+            Timer::after(Duration::from_millis(75)).await;
             quiesce_env_i2c().await;
             software_reset();
         }
@@ -1556,7 +1584,11 @@ async fn main(spawner: Spawner) -> ! {
                 let (tx, ty) = touch_down_pos;
                 touch_down_at = None;
                 if !touch_long_fired && screen_on {
-                    if ty >= 204 {
+                    if snap.show_qr {
+                        last_tap_info = None;
+                        snap.show_qr = false;
+                        redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
+                    } else if ty >= 204 {
                         last_tap_info = None;
                         let new_tab = if snap.env.connected {
                             if tx < 174 {
@@ -1584,6 +1616,21 @@ async fn main(spawner: Spawner) -> ! {
                             snap.tab = new_tab;
                             redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                         }
+                    } else if snap.tab == ScreenTab::Dash
+                        && !snap.ap_mode
+                        && tx >= 184
+                        && (36..=118).contains(&ty)
+                    {
+                        last_tap_info = None;
+                        snap.spark_window = (snap.spark_window + 1) % 3;
+                        if snap.spark_window == 0 {
+                            snap.history_khs = history_2m;
+                        } else {
+                            rate_hist.fill_spark_24(snap.spark_window, &mut snap.history_khs);
+                        }
+                        let eh = read_env_history();
+                        let _ = draw_update_diff(&mut display, &snap, prev_snap.as_ref(), &eh);
+                        prev_snap = Some(snap.clone());
                     } else if snap.tab == ScreenTab::Env && ty >= 32 {
                         last_tap_info = None;
                         snap.env_page = if tx < 160 {
@@ -1594,23 +1641,39 @@ async fn main(spawner: Spawner) -> ! {
                         last_cycle = now;
                         manual_nav = true;
                         redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
+                    } else if snap.tab == ScreenTab::Info
+                        && (128..=156).contains(&ty)
+                        && snap.ip_str.as_str() != "--"
+                    {
+                        last_tap_info = None;
+                        snap.show_qr = true;
+                        redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                     } else if snap.tab == ScreenTab::Info && (164..=190).contains(&ty) {
                         last_tap_info = None;
-                        if tx < 85 {
+                        if tx < 68 {
                             cfg.flip_display = !cfg.flip_display;
                             snap.flip_display = cfg.flip_display;
                             let _ = display
                                 .set_orientation(Orientation::new().rotate(disp_rotation(cfg.flip_display)));
                             redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
-                        } else if tx < 159 {
+                        } else if tx < 132 {
                             cfg.night_dim = !cfg.night_dim;
                             snap.night_dim = cfg.night_dim;
+                            let _ = draw_info_buttons(&mut display, &snap);
+                        } else if tx < 194 {
+                            preview.brightness = None;
+                            cfg.auto_brightness = !cfg.auto_brightness;
+                            snap.auto_brightness = cfg.auto_brightness;
+                            if !cfg.auto_brightness {
+                                BRIGHTNESS_PCT.store(cfg.brightness.clamp(1, 100) as u32, Ordering::Relaxed);
+                                brightness_dirty = true;
+                            }
                             let _ = draw_info_buttons(&mut display, &snap);
                         } else {
                             preview.brightness = None;
                             let base_br = if cfg.auto_brightness { ldr_pct } else { cfg.brightness };
                             cfg.auto_brightness = false;
-                            cfg.brightness = if tx < 233 {
+                            cfg.brightness = if tx < 252 {
                                 base_br.saturating_sub(15).clamp(5, 100)
                             } else {
                                 base_br.saturating_add(15).clamp(5, 100)
@@ -1622,6 +1685,7 @@ async fn main(spawner: Spawner) -> ! {
                             }
                             BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
                             brightness_dirty = true;
+                            let _ = draw_info_buttons(&mut display, &snap);
                         }
                         touch_save_at = Some(now + Duration::from_secs(4));
                     } else {
@@ -1854,6 +1918,15 @@ async fn main(spawner: Spawner) -> ! {
                 if chip_hot {
                     warn!("Thermal guard active ({:.1}C >= {}C)", snap.temp_c, cfg.temp_limit);
                 }
+                if now_hot {
+                    let mut tmsg: String<96> = String::new();
+                    let _ = write!(
+                        tmsg,
+                        "{} throttling: CPU {:.1}C (lim {}C) Env {:.1}C",
+                        snap.hostname, snap.temp_c, cfg.temp_limit, snap.env.temp_c
+                    );
+                    queue_alert("Thermal Throttle", &tmsg);
+                }
             }
             let was_hw_sleep = HW_THERMAL_SLEEP.load(Ordering::Relaxed);
             let chip_hw_sleep = cfg.temp_limit > 0
@@ -2071,11 +2144,36 @@ async fn main(spawner: Spawner) -> ! {
                 last_disp = now;
                 if now.saturating_duration_since(last_hist).as_millis() >= 2000 {
                     last_hist = now;
-                    snap.history_khs.rotate_left(1);
-                    snap.history_khs[23] = snap.total_khs as u16;
+                    history_2m.rotate_left(1);
+                    history_2m[23] = snap.total_khs as u16;
+                    if snap.spark_window == 0 {
+                        snap.history_khs = history_2m;
+                    } else {
+                        rate_hist.fill_spark_24(snap.spark_window, &mut snap.history_khs);
+                    }
                 }
                 let night_frac = if cfg.night_dim && utc_now > 0 {
-                    solar_cache.night_fraction(utc_now, cfg.latitude, cfg.longitude, cfg.night_fade_mins)
+                    if (0..1440).contains(&cfg.night_start_mins)
+                        && (0..1440).contains(&cfg.night_end_mins)
+                        && cfg.night_start_mins != cfg.night_end_mins
+                    {
+                        let off_s = local_offset_secs(utc_now, &cfg.timezone, cfg.tz_offset_mins);
+                        let local_secs = (utc_now as i64) + (off_s as i64);
+                        let local_mins = (local_secs.rem_euclid(86_400) as f32) / 60.0;
+                        fixed_night_fraction(
+                            local_mins,
+                            cfg.night_start_mins,
+                            cfg.night_end_mins,
+                            cfg.night_fade_mins,
+                        )
+                    } else {
+                        solar_cache.night_fraction(
+                            utc_now,
+                            cfg.latitude,
+                            cfg.longitude,
+                            cfg.night_fade_mins,
+                        )
+                    }
                 } else {
                     0.0
                 };

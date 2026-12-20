@@ -167,6 +167,7 @@ const HA_ENTITIES: &[HaEntity] = &[
     ("sensor", "best_diff", "Best Difficulty", "{{ value_json.best_diff }}", "", "", "measurement", ""),
     ("sensor", "blocks_found", "Blocks Found", "{{ value_json.blocks_found }}", "", "", "total_increasing", ""),
     ("sensor", "pool_ping", "Pool Ping", "{{ value_json.pool_ping_ms }}", "ms", "duration", "measurement", ""),
+    ("sensor", "pool_luck", "Pool Luck", "{{ value_json.pool_luck_pct }}", "%", "", "measurement", ""),
     ("sensor", "block_height", "Chain Height", "{{ value_json.block_height }}", "", "", "measurement", ""),
     ("sensor", "temp_c", "Chip Temperature", "{{ value_json.temp_c }}", "°C", "temperature", "measurement", ""),
     ("sensor", "wifi_rssi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength", "measurement", ""),
@@ -411,6 +412,11 @@ where
     {
         return 5;
     }
+    if let Some(n_sub) = build_subscribe(2, "homeassistant/status", &mut rx_stream)
+        && sock.write_all(&rx_stream[..n_sub]).await.is_err()
+    {
+        return 5;
+    }
 
     let mut last_pub: Option<Instant> = None;
     let mut drain_rem = 0usize;
@@ -483,7 +489,7 @@ where
                 payload_buf.clear();
                 let mut ok = write!(
                     payload_buf,
-                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"auto_brightness\":{},\"mining_enabled\":{},\"brightness\":{}",
+                    "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"pool_luck_pct\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"auto_brightness\":{},\"mining_enabled\":{},\"brightness\":{}",
                     tel.total_khs,
                     tel.shares_ok,
                     tel.shares_rej,
@@ -491,6 +497,7 @@ where
                     tel.best_diff,
                     tel.blocks_found,
                     tel.pool_ping_ms,
+                    tel.pool_luck_pct,
                     tel.block_height,
                     tel.temp_c,
                     tel.thermal_throttle,
@@ -564,6 +571,7 @@ where
                 }
                 let mut off = 0usize;
                 let mut protocol_err = false;
+                let mut ha_birth = false;
                 while off + 2 <= rx_len {
                     let hdr = rx_stream[off];
                     let mut mul = 1usize;
@@ -613,10 +621,15 @@ where
                             let _ = sock.write_all(&rec).await;
                         }
                         if 2 + tlen + pid_bytes <= body.len() {
+                            let pub_topic = core::str::from_utf8(&body[2..2 + tlen]).unwrap_or("");
                             let payload = &body[2 + tlen + pid_bytes..];
                             if let Ok(text) = core::str::from_utf8(payload) {
                                 let cmd = text.trim_ascii();
-                                if cmd.eq_ignore_ascii_case("identify") {
+                                if pub_topic == "homeassistant/status" {
+                                    if cmd.eq_ignore_ascii_case("online") {
+                                        ha_birth = true;
+                                    }
+                                } else if cmd.eq_ignore_ascii_case("identify") {
                                     on_cmd(MqttCmd::Identify);
                                 } else if cmd.eq_ignore_ascii_case("screen_off") {
                                     on_cmd(MqttCmd::ScreenOff);
@@ -656,6 +669,23 @@ where
                 if off > 0 {
                     rx_stream.copy_within(off..rx_len, 0);
                     rx_len -= off;
+                }
+                if ha_birth {
+                    info!("MQTT: Home Assistant online — republishing discovery");
+                    if !publish_ha_entities(
+                        &mut sock,
+                        host_name,
+                        base_topic,
+                        HA_ENTITIES,
+                        &mut topic_buf,
+                        &mut payload_buf,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    published_env_kind = crate::env::SensorKind::None;
+                    last_pub = None;
                 }
             }
             Err(_) => {}

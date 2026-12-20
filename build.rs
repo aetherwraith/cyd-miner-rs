@@ -1,7 +1,10 @@
 fn main() {
-    gzip_asset("src/assets/index.html", "index.html.gz");
-    gzip_asset("src/assets/update.html", "update.html.gz");
-    build_cities_gz("src/time.rs", "cities.json.gz");
+    let idx_etag = gzip_asset("src/assets/index.html", "index.html.gz");
+    let upd_etag = gzip_asset("src/assets/update.html", "update.html.gz");
+    let cit_etag = build_cities_gz("src/time.rs", "cities.json.gz");
+    println!("cargo:rustc-env=INDEX_ETAG={idx_etag}");
+    println!("cargo:rustc-env=UPDATE_ETAG={upd_etag}");
+    println!("cargo:rustc-env=CITIES_ETAG={cit_etag}");
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.starts_with("xtensa-") {
         linker_be_nice();
@@ -11,7 +14,16 @@ fn main() {
     }
 }
 
-fn build_cities_gz(src: &str, out_name: &str) {
+fn fnv1a_64_etag(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("\"{h:016x}\"")
+}
+
+fn build_cities_gz(src: &str, out_name: &str) -> String {
     println!("cargo:rerun-if-changed={src}");
     let text = std::fs::read_to_string(src).expect("read time.rs");
     let start = text.find("pub const CITIES:").expect("CITIES start");
@@ -35,10 +47,10 @@ fn build_cities_gz(src: &str, out_name: &str) {
     }
     json.push(']');
     assert!(json.len() > 20, "parsed empty CITIES json");
-    gzip_bytes(json.as_bytes(), out_name);
+    gzip_bytes(json.as_bytes(), out_name)
 }
 
-fn gzip_asset(src: &str, out_name: &str) {
+fn gzip_asset(src: &str, out_name: &str) -> String {
     println!("cargo:rerun-if-changed={src}");
     let raw = std::fs::read_to_string(src).expect("read web asset");
     let mut mini = String::with_capacity(raw.len());
@@ -72,10 +84,10 @@ fn gzip_asset(src: &str, out_name: &str) {
         }
         mini.push('\n');
     }
-    gzip_bytes(mini.as_bytes(), out_name);
+    gzip_bytes(mini.as_bytes(), out_name)
 }
 
-fn gzip_bytes(data: &[u8], out_name: &str) {
+fn gzip_bytes(data: &[u8], out_name: &str) -> String {
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let dst = std::path::Path::new(&out_dir).join(out_name);
     let mut child = std::process::Command::new("gzip")
@@ -93,7 +105,9 @@ fn gzip_bytes(data: &[u8], out_name: &str) {
     let out = child.wait_with_output().expect("wait gzip");
     writer.join().expect("join gzip writer");
     assert!(out.status.success(), "gzip failed for {out_name}");
+    let etag = fnv1a_64_etag(&out.stdout);
     std::fs::write(dst, out.stdout).expect("write gzipped asset");
+    etag
 }
 
 #[cfg(unix)]

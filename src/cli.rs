@@ -38,19 +38,20 @@ fn say_fmt(args: core::fmt::Arguments<'_>) {
 
 const HELP_TEXT: &str = concat!(
     "Commands (quote args containing spaces):\n",
-    "  status | env [qnh|reset] | save | calibrate | reboot\n",
-    "  set wifi <ssid> <password>\n",
+    "  status | show | logs | env [qnh|reset] | save | calibrate | reboot\n",
+    "  set wifi <ssid> <password> | set static <ip> <gw> <mask> [dns] | set static off\n",
     "  set mining <on|off> | set qnh <hpa|auto> | set envoffset <-20..20> | set envidleoffset <-20..20> | set envlimit <0|15..50>\n",
     "  set unit <c|f> | set cycle <on|off> [secs]\n",
     "  set pool <host> <port> <wallet> [worker]\n",
-    "  set backup <host> <port> [user] [pw] [sdiff]\n",
+    "  set backup <host> <port> [user] [pw] [sdiff] | set backup off\n",
     "  set hostname <name> | set currency <gbp|usd|eur> | set coin <auto|btc|bch>\n",
     "  set brightness <1-100> | set auto <on|off> | set accent <rrggbb>\n",
     "  set flip <on|off> | set invert <on|off> | set timeout <mins>\n",
     "  set tz <IANA|POSIX|hours> | set city <name>\n",
-    "  set night <on|off> [br] [fade_m] | set led <off|status|steady> [br]\n",
-    "  set templimit <0-95> | set tempoffset <-30..30>\n",
-    "  set mqtt <host> <port> [topic] | set auth <pass|on|off>"
+    "  set night <on|off> [br] [fade_m] | set nightwindow <HH:MM> <HH:MM> | set nightwindow off\n",
+    "  set led <off|status|steady> [br] | set templimit <0-95> | set tempoffset <-30..30>\n",
+    "  set mqtt <host> <port> [topic] | set mqtt off | set auth <pass|on|off>\n",
+    "  set chainurl <http://host[:port]|off> | set alerturl <url|off> | set otasha <on|off>"
 );
 
 pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> CliEffects {
@@ -117,6 +118,95 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     }
                 }
                 _ => say("Env sensor: not detected"),
+            }
+        }
+        "show" => {
+            say_fmt(format_args!(
+                "Host={} Coin={} Currency={} SSID='{}' StaticIP='{}' GW='{}' Mask='{}' DNS='{}'",
+                cfg.resolved_hostname(),
+                cfg.coin,
+                cfg.currency,
+                cfg.ssid,
+                cfg.static_ip,
+                cfg.static_gw,
+                cfg.static_mask,
+                cfg.static_dns
+            ));
+            say_fmt(format_args!(
+                "Pool={}:{} Wallet={} Worker={} SDiff={} Backup={}:{} BackupW={}",
+                cfg.pool_host,
+                cfg.pool_port,
+                cfg.wallet,
+                cfg.worker,
+                cfg.pool_suggest_diff,
+                cfg.backup_pool_host,
+                cfg.backup_pool_port,
+                cfg.backup_wallet
+            ));
+            say_fmt(format_args!(
+                "Display: br={}% auto={} accent=#{:06x} flip={} invert={} timeout={}m night={} (br={}% fade={}m win={}..{})",
+                cfg.brightness,
+                cfg.auto_brightness,
+                cfg.accent_rgb & 0x00FF_FFFF,
+                cfg.flip_display,
+                cfg.invert_colors,
+                cfg.screen_timeout_mins,
+                cfg.night_dim,
+                cfg.night_brightness,
+                cfg.night_fade_mins,
+                cfg.night_start_mins,
+                cfg.night_end_mins
+            ));
+            say_fmt(format_args!(
+                "LED: mode={} color=#{:06x} br={}% scrOff={} | Temp: lim={}C off={}C | TZ={} ({:.4},{:.4})",
+                cfg.led_mode,
+                cfg.led_color & 0x00FF_FFFF,
+                cfg.led_brightness,
+                cfg.led_screen_off,
+                cfg.temp_limit,
+                cfg.temp_offset,
+                cfg.timezone,
+                cfg.latitude,
+                cfg.longitude
+            ));
+            say_fmt(format_args!(
+                "MQTT: en={} {}:{} topic='{}' | ChainURL='{}' AlertURL='{}' OtaSha={} Auth={}",
+                cfg.mqtt_enabled,
+                cfg.mqtt_host,
+                cfg.mqtt_port,
+                cfg.mqtt_topic,
+                cfg.chain_api_url,
+                cfg.alert_url,
+                cfg.ota_require_sha256,
+                cfg.active_auth_pass().is_some()
+            ));
+            say_fmt(format_args!(
+                "Env: mining={} off={:.2}C idle={:.2}C lim={:.1}C QNH={:.2}(auto={}) unit={} cycle={}({}s)",
+                cfg.mining_enabled,
+                cfg.env_temp_offset,
+                cfg.env_idle_offset,
+                cfg.env_temp_limit,
+                cfg.qnh_hpa,
+                cfg.auto_qnh,
+                if cfg.use_fahrenheit { "F" } else { "C" },
+                cfg.env_auto_cycle,
+                cfg.env_cycle_secs
+            ));
+        }
+        "logs" => {
+            let mut buf = [0u8; 2048];
+            let n = {
+                let mut sw = crate::SliceWriter::new(&mut buf);
+                crate::logs::read_logs(&mut sw);
+                sw.len
+            };
+            if n == 0 {
+                say("(no buffered logs)");
+            } else if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                esp_println::print!("{}", s);
+                if !s.ends_with('\n') {
+                    say("");
+                }
             }
         }
         "status" => {
@@ -265,8 +355,55 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say("ERR: usage: set pool <host> <port> <wallet> [worker]");
                 }
             }
+            Some("static") => match next_arg() {
+                Some(first) if first.eq_ignore_ascii_case("off") => {
+                    cfg.static_ip.clear();
+                    cfg.static_gw.clear();
+                    cfg.static_mask.clear();
+                    cfg.static_dns.clear();
+                    fx.config_dirty = true;
+                    fx.wifi_reconnect = true;
+                    say("OK: DHCP enabled (static IPv4 cleared; reboot/reconnect)");
+                }
+                Some(ip) => {
+                    if let (Some(gw), Some(mask)) = (next_arg(), next_arg()) {
+                        let dns = next_arg().unwrap_or("");
+                        let ok = crate::is_valid_ipv4(ip)
+                            && crate::is_valid_ipv4(gw)
+                            && crate::mask_to_prefix(mask).is_some_and(|p| p > 0 && p <= 30)
+                            && (dns.is_empty() || crate::is_valid_ipv4(dns));
+                        if ok {
+                            cfg.static_ip = crate::hstr(ip);
+                            cfg.static_gw = crate::hstr(gw);
+                            cfg.static_mask = crate::hstr(mask);
+                            cfg.static_dns = crate::hstr(dns);
+                            fx.config_dirty = true;
+                            fx.wifi_reconnect = true;
+                            say_fmt(format_args!(
+                                "OK: static IPv4={} gw={} mask={} dns={}",
+                                cfg.static_ip, cfg.static_gw, cfg.static_mask, cfg.static_dns
+                            ));
+                        } else {
+                            say("ERR: invalid IPv4 address in static config");
+                        }
+                    } else {
+                        say("ERR: usage: set static <ip> <gw> <mask> [dns] | set static off");
+                    }
+                }
+                None => say("ERR: usage: set static <ip> <gw> <mask> [dns] | set static off"),
+            },
             Some("backup") => {
-                if let (Some(host), Some(port_s)) = (next_arg(), next_arg()) {
+                let Some(first) = next_arg() else {
+                    say("ERR: usage: set backup <host> <port> [user] [pw] [sdiff] | set backup off");
+                    return fx;
+                };
+                if first.eq_ignore_ascii_case("off") {
+                    cfg.backup_pool_host.clear();
+                    fx.config_dirty = true;
+                    fx.pool_reconnect = true;
+                    say("OK: Backup pool disabled");
+                } else if let Some(port_s) = next_arg() {
+                    let host = first;
                     let user_opt = next_arg();
                     let pw_opt = next_arg();
                     let sd_opt = next_arg();
@@ -310,7 +447,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                         say("ERR: invalid port");
                     }
                 } else {
-                    say("ERR: usage: set backup <host> <port> [user] [pw] [sdiff]");
+                    say("ERR: usage: set backup <host> <port> [user] [pw] [sdiff] | set backup off");
                 }
             }
             Some("brightness") => {
@@ -412,26 +549,36 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say("ERR: usage: set tempoffset <-30..30>");
                 }
             }
-            Some("mqtt") => {
-                if let (Some(host), Some(port)) = (
-                    next_arg(),
-                    next_arg().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0),
-                ) {
-                    if host.len() > cfg.mqtt_host.capacity() {
-                        say("ERR: mqtt_host exceeds max length (64)");
-                    } else {
-                        cfg.mqtt_host = crate::hstr(host);
-                        cfg.mqtt_port = port;
-                        if let Some(t) = next_arg() {
-                            cfg.mqtt_topic = MinerConfig::sanitize_mqtt_topic(t);
-                        }
-                        fx.config_dirty = true;
-                        say_fmt(format_args!("OK: MQTT {}:{}", cfg.mqtt_host, port));
-                    }
-                } else {
-                    say("ERR: usage: set mqtt <host> <port> [topic]");
+            Some("mqtt") => match next_arg() {
+                Some(first) if first.eq_ignore_ascii_case("off") => {
+                    cfg.mqtt_enabled = false;
+                    cfg.mqtt_host.clear();
+                    fx.config_dirty = true;
+                    say("OK: MQTT disabled");
                 }
-            }
+                Some(host) => {
+                    if let Some(port) = next_arg()
+                        .and_then(|p| p.parse::<u16>().ok())
+                        .filter(|&p| p > 0)
+                    {
+                        if host.len() > cfg.mqtt_host.capacity() {
+                            say("ERR: mqtt_host exceeds max length (64)");
+                        } else {
+                            cfg.mqtt_enabled = true;
+                            cfg.mqtt_host = crate::hstr(host);
+                            cfg.mqtt_port = port;
+                            if let Some(t) = next_arg() {
+                                cfg.mqtt_topic = MinerConfig::sanitize_mqtt_topic(t);
+                            }
+                            fx.config_dirty = true;
+                            say_fmt(format_args!("OK: MQTT {}:{}", cfg.mqtt_host, port));
+                        }
+                    } else {
+                        say("ERR: usage: set mqtt <host> <port> [topic] | set mqtt off");
+                    }
+                }
+                None => say("ERR: usage: set mqtt <host> <port> [topic] | set mqtt off"),
+            },
             Some("currency") => {
                 if let Some(c) = next_arg() {
                     let prev = cfg.currency.clone();
@@ -523,6 +670,75 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say("ERR: usage: set city <name>");
                 }
             }
+            Some("nightwindow") => match next_arg() {
+                Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("solar") => {
+                    cfg.night_start_mins = -1;
+                    cfg.night_end_mins = -1;
+                    fx.config_dirty = true;
+                    say("OK: night window set to solar sunrise/sunset");
+                }
+                Some(s) => {
+                    if let (Some(st), Some(en)) = (
+                        crate::time::parse_hhmm_mins(s),
+                        next_arg().and_then(crate::time::parse_hhmm_mins),
+                    ) {
+                        if st == en {
+                            say("ERR: start and end times must differ");
+                        } else {
+                            cfg.night_start_mins = st;
+                            cfg.night_end_mins = en;
+                            fx.config_dirty = true;
+                            say_fmt(format_args!(
+                                "OK: fixed night window {:02}:{:02}..{:02}:{:02}",
+                                st / 60,
+                                st % 60,
+                                en / 60,
+                                en % 60
+                            ));
+                        }
+                    } else {
+                        say("ERR: usage: set nightwindow <HH:MM> <HH:MM> | off");
+                    }
+                }
+                None => say("ERR: usage: set nightwindow <HH:MM> <HH:MM> | off"),
+            },
+            Some("chainurl") => match next_arg() {
+                Some(v) if v.eq_ignore_ascii_case("off") => {
+                    cfg.chain_api_url.clear();
+                    fx.config_dirty = true;
+                    say("OK: chain_api_url cleared (using public HTTPS)");
+                }
+                Some(url) if url.starts_with("http://") && url.len() <= cfg.chain_api_url.capacity() => {
+                    cfg.chain_api_url = crate::hstr(url.trim_end_matches('/'));
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: chain_api_url={}", cfg.chain_api_url));
+                }
+                _ => say("ERR: usage: set chainurl <http://host[:port]|off>"),
+            },
+            Some("alerturl") => match next_arg() {
+                Some(v) if v.eq_ignore_ascii_case("off") => {
+                    cfg.alert_url.clear();
+                    fx.config_dirty = true;
+                    say("OK: webhook alerts disabled");
+                }
+                Some(url)
+                    if (url.starts_with("http://") || url.starts_with("https://"))
+                        && url.len() <= cfg.alert_url.capacity() =>
+                {
+                    cfg.alert_url = crate::hstr(url);
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: alert_url={}", cfg.alert_url));
+                }
+                _ => say("ERR: usage: set alerturl <http(s)://...|off>"),
+            },
+            Some("otasha") => match next_arg().and_then(parse_bool_flag) {
+                Some(en) => {
+                    cfg.ota_require_sha256 = en;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: ota_require_sha256={}", en));
+                }
+                None => say("ERR: usage: set otasha <on|off>"),
+            },
             Some("auth") => {
                 if let Some(v) = next_arg() {
                     match parse_bool_flag(v) {
