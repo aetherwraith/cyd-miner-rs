@@ -286,7 +286,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
   <pre id="log_pre" style="max-height:240px;overflow:auto;font-size:11px;color:var(--mut);white-space:pre-wrap;word-break:break-word"></pre>
 </div>
 <script>
-const $=id=>document.getElementById(id),hist=[];let lastUp=0,curMining=true,curRawTemp=null,curUseF=false,envHistAt=0;
+const $=id=>document.getElementById(id),hist=[];let lastUp=0,curMining=true,curRawTemp=null,curUseF=false,envHistAt=0,curIp='',curHost='';
 function renderSvgSpark(el,arr,col){
   if(!el||!arr||arr.length<2){if(el)el.innerHTML='';return;}
   const mx=Math.max(...arr),mn=Math.min(...arr),span=Math.max(mx-mn,0.2);
@@ -330,7 +330,7 @@ function applyTel(d){
   if(d.btc_price>0){
     $('btc').textContent=cn+' '+sym+d.btc_price.toLocaleString()+(d.block_height?' \u2022 #'+d.block_height:'')+fee;
   }else{$('btc').textContent=cn+' --'+(d.block_height?' \u2022 #'+d.block_height:'')+fee;}
-  $('wk').textContent=d.hostname;
+  $('wk').textContent=d.hostname;if(d.hostname)curHost=d.hostname;if(d.ip&&d.ip!=='--')curIp=d.ip;
   const pill=$('st');pill.className='pill'+(d.safe_mode?' bk':d.mining_enabled===false?' bk':d.pool_connected?(d.using_backup?' bk':''):' off');
   $('st_t').textContent=d.safe_mode?'SAFE-MODE':d.mining_enabled===false?(d.env&&d.env.connected?'ENV ONLY':'PAUSED'):d.pool_connected?(d.using_backup?'BACKUP'+(d.failover_retry_s?' '+d.failover_retry_s+'s':''):'POOL'):'OFFLINE';
   $('safe_ban').style.display=d.safe_mode?'':'none';
@@ -790,8 +790,12 @@ async function fleetRollingOta(inp){
   if(!confirm('Rolling OTA '+f.name+' ('+f.size+'B) sequentially to '+fleet.length+' nodes?'))return;
   const buf=new Uint8Array(await f.arrayBuffer()),sha=sha256Hex(buf);
   const tok=localStorage.getItem('cyd_tok');
-  const selfHost=location.hostname;
-  const ordered=[...fleet.filter(d=>(d._ip||d.ip)!==selfHost),...fleet.filter(d=>(d._ip||d.ip)===selfHost)];
+  const lh=location.hostname.toLowerCase(),ch=curHost.toLowerCase();
+  const isSelf=d=>{
+    const ip=d._ip||d.ip||'',hn=(d.hostname||'').toLowerCase();
+    return (ip&&(ip===lh||ip===curIp))||(hn&&(lh===hn||lh===hn+'.local'||(ch&&hn===ch)));
+  };
+  const ordered=[...fleet.filter(d=>!isSelf(d)),...fleet.filter(isSelf)];
   let ok=0;
   for(let i=0;i<ordered.length;i++){
     const ip=ordered[i]._ip||ordered[i].ip;
