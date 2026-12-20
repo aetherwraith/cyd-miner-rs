@@ -96,7 +96,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say("OK: daily extremes reset requested");
                 }
                 _ if e.connected => {
-                    if e.sensor.has_humidity_gas() {
+                    if e.sensor.has_gas() {
                         say_fmt(format_args!(
                             "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) Gas={:.1}kOhm IAQ={}({}) Dew={:.1}C 3h={:+.2}hPa Mining={}",
                             e.sensor.as_str(),
@@ -114,6 +114,24 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                             e.iaq_score,
                             crate::env::iaq_rating_desc(e.gas_kohm, e.iaq_score),
                             e.dew_point_c,
+                            e.pressure_delta_3h,
+                            cfg.mining_enabled
+                        ));
+                    } else if e.sensor.has_humidity() {
+                        say_fmt(format_args!(
+                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Dew={:.1}C Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) 3h={:+.2}hPa Mining={}",
+                            e.sensor.as_str(),
+                            e.i2c_addr,
+                            e.sda_pin,
+                            e.scl_pin,
+                            e.temp_c,
+                            e.raw_temp_c,
+                            e.humidity_pct,
+                            e.dew_point_c,
+                            e.pressure_hpa,
+                            e.altitude_m,
+                            e.qnh_hpa,
+                            e.qnh_synced,
                             e.pressure_delta_3h,
                             cfg.mining_enabled
                         ));

@@ -1,4 +1,4 @@
-//! Pure-`no_std` async I2C environmental sensor driver (BME688 / BME680 / BMP280) on `GPIO22`/`GPIO27`
+//! Pure-`no_std` async I2C environmental sensor driver (BME688 / BME680 / BME280 / BMP280) on `GPIO22`/`GPIO27`
 //! with automatic SDA/SCL swap fallback, Bosch datasheet calibration, daily min/max extremes,
 //! 3-hour barometric pressure trend + forecast, IAQ/VOC rating, dew point, altitude, and Open-Meteo QNH sync.
 
@@ -23,6 +23,7 @@ pub enum SensorKind {
     None,
     Bme688,
     Bme680,
+    Bme280,
     Bmp280,
 }
 
@@ -32,11 +33,16 @@ impl SensorKind {
             Self::None => "none",
             Self::Bme688 => "BME688",
             Self::Bme680 => "BME680",
+            Self::Bme280 => "BME280",
             Self::Bmp280 => "BMP280",
         }
     }
 
-    pub const fn has_humidity_gas(self) -> bool {
+    pub const fn has_humidity(self) -> bool {
+        matches!(self, Self::Bme688 | Self::Bme680 | Self::Bme280)
+    }
+
+    pub const fn has_gas(self) -> bool {
         matches!(self, Self::Bme688 | Self::Bme680)
     }
 }
@@ -334,7 +340,7 @@ pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
         e.gas_kohm,
         e.voc_baseline_kohm,
         e.iaq_score,
-        if e.sensor.has_humidity_gas() {
+        if e.sensor.has_gas() {
             iaq_rating_desc(e.gas_kohm, e.iaq_score)
         } else {
             "N/A"
@@ -544,7 +550,7 @@ impl Bme68xCalib {
     }
 }
 
-// --- Bosch BMP280 exact calibration & compensation ---
+// --- Bosch BME280 / BMP280 exact calibration & compensation ---
 
 #[derive(Clone, Copy, Default)]
 struct Bmp280Calib {
@@ -561,6 +567,43 @@ struct Bmp280Calib {
     p8: i16,
     p9: i16,
     t_fine: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bme280HumCalib {
+    h1: u8,
+    h2: i16,
+    h3: u8,
+    h4: i16,
+    h5: i16,
+    h6: i8,
+}
+
+impl Bme280HumCalib {
+    /// Parse `dig_H1` (reg `0xA1`) and `dig_H2..dig_H6` (regs `0xE1..=0xE7`) per Bosch BST-BME280-DS002 Table 16.
+    fn from_bytes(h1: u8, e: &[u8; 7]) -> Self {
+        Self {
+            h1,
+            h2: i16::from_le_bytes([e[0], e[1]]),
+            h3: e[2],
+            h4: (((e[3] as i8) as i16) << 4) | ((e[4] & 0x0F) as i16),
+            h5: (((e[5] as i8) as i16) << 4) | ((e[4] >> 4) as i16),
+            h6: e[6] as i8,
+        }
+    }
+
+    /// Bosch BST-BME280-DS002 §8.2 humidity compensation using `t_fine` from `Bmp280Calib::calc_temp`.
+    fn calc_humidity(&self, adc_h: u16, t_fine: f32) -> f32 {
+        let vh = t_fine - 76_800.0;
+        let v = ((adc_h as f32) - ((self.h4 as f32) * 64.0 + (self.h5 as f32) / 16_384.0 * vh))
+            * ((self.h2 as f32) / 65_536.0
+                * (1.0
+                    + (self.h6 as f32) / 67_108_864.0
+                        * vh
+                        * (1.0 + (self.h3 as f32) / 67_108_864.0 * vh)));
+        let rh = v * (1.0 - (self.h1 as f32) * v / 524_288.0);
+        if rh.is_finite() { rh.clamp(0.0, 100.0) } else { 0.0 }
+    }
 }
 
 impl Bmp280Calib {
@@ -617,9 +660,10 @@ enum ActiveSensor {
         kind: SensorKind,
         calib: Bme68xCalib,
     },
-    Bmp280 {
+    Bmx280 {
         addr: u8,
         calib: Bmp280Calib,
+        hum: Option<Bme280HumCalib>,
     },
 }
 
@@ -664,19 +708,40 @@ async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSenso
                 }
                 return Some(ActiveSensor::Bme68x { addr, kind, calib });
             }
-            0x58 => {
+            0x60 | 0x58 => {
+                let is_bme = id[0] == 0x60;
+                if is_bme {
+                    let _ = i2c.write_async(addr, &[0xE0, 0xB6]).await;
+                    Timer::after(Duration::from_millis(10)).await;
+                }
                 let mut raw = [0u8; 24];
                 if i2c.write_read_async(addr, &[0x88], &mut raw).await.is_err() {
                     continue;
                 }
                 let calib = Bmp280Calib::from_bytes(&raw);
+                let hum = if is_bme {
+                    let mut h1 = [0u8; 1];
+                    let mut h26 = [0u8; 7];
+                    if i2c.write_read_async(addr, &[0xA1], &mut h1).await.is_err()
+                        || i2c.write_read_async(addr, &[0xE1], &mut h26).await.is_err()
+                    {
+                        continue;
+                    }
+                    // ctrl_hum (0xF2) MUST be written before ctrl_meas (0xF4) per BME280 datasheet §5.4.3.
+                    if i2c.write_async(addr, &[0xF2, 0x02]).await.is_err() {
+                        continue;
+                    }
+                    Some(Bme280HumCalib::from_bytes(h1[0], &h26))
+                } else {
+                    None
+                };
                 // Normal mode: osrs_t=2x, osrs_p=16x, standby=500ms, filter=16x
                 if i2c.write_async(addr, &[0xF5, (0x04 << 5) | (0x04 << 2)]).await.is_err()
                     || i2c.write_async(addr, &[0xF4, (0x02 << 5) | (0x05 << 2) | 0x03]).await.is_err()
                 {
                     continue;
                 }
-                return Some(ActiveSensor::Bmp280 { addr, calib });
+                return Some(ActiveSensor::Bmx280 { addr, calib, hum });
             }
             _ => {}
         }
@@ -830,7 +895,7 @@ fn reset_snap_extremes(snap: &mut EnvSnapshot) {
 }
 
 /// Async environmental sensor task on `I2C0` (`GPIO22` / `GPIO27` with automatic SDA/SCL swap).
-/// Returns immediately if no BME688/BME680/BMP280 is attached (zero idle RAM/CPU on plain miners).
+/// Returns immediately if no BME688/BME680/BME280/BMP280 is attached (zero idle RAM/CPU on plain miners).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_env_sensor_task<C, T, P, F, Q, R>(
     i2c0: I2C0<'static>,
@@ -902,7 +967,10 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
     let mut active: Option<(I2c<'static, esp_hal::Async>, ActiveSensor)> = Some((i2c_init, sensor_init));
     let (kind, addr) = match &active.as_ref().unwrap().1 {
         ActiveSensor::Bme68x { addr, kind, .. } => (*kind, *addr),
-        ActiveSensor::Bmp280 { addr, .. } => (SensorKind::Bmp280, *addr),
+        ActiveSensor::Bmx280 { addr, hum, .. } => (
+            if hum.is_some() { SensorKind::Bme280 } else { SensorKind::Bmp280 },
+            *addr,
+        ),
     };
     info!(
         "Env sensor detected: {} at 0x{:02X} (SDA=GPIO{}, SCL=GPIO{})",
@@ -1014,7 +1082,10 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             if let Some((new_i2c, new_sensor, new_sda, new_scl)) = detect_i2c_sensor(cfg_i2c, 1).await {
                 let (nk, na) = match &new_sensor {
                     ActiveSensor::Bme68x { addr, kind, .. } => (*kind, *addr),
-                    ActiveSensor::Bmp280 { addr, .. } => (SensorKind::Bmp280, *addr),
+                    ActiveSensor::Bmx280 { addr, hum, .. } => (
+                        if hum.is_some() { SensorKind::Bme280 } else { SensorKind::Bmp280 },
+                        *addr,
+                    ),
                 };
                 info!(
                     "Env sensor reconnected: {} at 0x{:02X} (SDA=GPIO{}, SCL=GPIO{})",
@@ -1163,18 +1234,25 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                         None
                     }
                 }
-                ActiveSensor::Bmp280 { addr, calib } => {
-                    let mut buf = [0u8; 6];
+                ActiveSensor::Bmx280 { addr, calib, hum } => {
+                    let mut buf = [0u8; 8];
+                    let n = if hum.is_some() { 8 } else { 6 };
                     let ok = {
                         let _busy = I2cBusyGuard::enter();
-                        i2c.write_read_async(*addr, &[0xF7], &mut buf).await.is_ok()
+                        i2c.write_read_async(*addr, &[0xF7], &mut buf[..n]).await.is_ok()
                     };
                     if ok {
                         let adc_p = (((buf[0] as u32) << 12) | ((buf[1] as u32) << 4) | ((buf[2] as u32) >> 4)) as i32;
                         let adc_t = (((buf[3] as u32) << 12) | ((buf[4] as u32) << 4) | ((buf[5] as u32) >> 4)) as i32;
                         let raw_t = calib.calc_temp(adc_t);
                         let pres = calib.calc_pressure_hpa(adc_p);
-                        Some((raw_t, pres, 0.0, 0.0))
+                        let rh = if let Some(hc) = hum {
+                            let adc_h = ((buf[6] as u16) << 8) | (buf[7] as u16);
+                            hc.calc_humidity(adc_h, calib.t_fine)
+                        } else {
+                            0.0
+                        };
+                        Some((raw_t, pres, rh, 0.0))
                     } else {
                         None
                     }
@@ -1212,7 +1290,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             snap.altitude_m = calculate_altitude_m(pres, qnh);
             snap.humidity_pct = hum;
             snap.gas_kohm = gas_kohm;
-            if snap.sensor.has_humidity_gas() && gas_kohm > 1.0 && gas_kohm.is_finite() {
+            if snap.sensor.has_gas() && gas_kohm > 1.0 && gas_kohm.is_finite() {
                 if voc_baseline < 5.0 {
                     voc_baseline = gas_kohm.max(25.0);
                 } else if gas_kohm > voc_baseline {
@@ -1224,12 +1302,12 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 }
             }
             snap.voc_baseline_kohm = voc_baseline;
-            snap.iaq_score = if snap.sensor.has_humidity_gas() {
+            snap.iaq_score = if snap.sensor.has_gas() {
                 air_quality_score_adaptive(gas_kohm, voc_baseline, hum)
             } else {
                 0
             };
-            snap.dew_point_c = if snap.sensor.has_humidity_gas() {
+            snap.dew_point_c = if snap.sensor.has_humidity() {
                 calculate_dew_point(tc, hum)
             } else {
                 0.0
@@ -1257,7 +1335,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 snap.max_press_hhmm = hhmm;
                 rtc_dirty = true;
             }
-            if snap.sensor.has_humidity_gas() {
+            if snap.sensor.has_humidity() {
                 if !snap.extremes_valid || hum < snap.min_hum_pct {
                     snap.min_hum_pct = hum;
                     snap.min_hum_hhmm = hhmm;

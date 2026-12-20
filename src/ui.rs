@@ -839,7 +839,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     };
                     let u = if snap.use_fahrenheit { "F" } else { "C" };
                     let mut rp: String<20> = String::new();
-                    if e.sensor.has_humidity_gas() {
+                    if e.sensor.has_humidity() {
                         let _ = write!(rp, "RM {:.1}{} {:.0}%", tv, u, e.humidity_pct);
                     } else {
                         let _ = write!(rp, "RM {:.1}{} {:.0}h", tv, u, e.pressure_hpa);
@@ -1351,7 +1351,7 @@ fn draw_env<D: DrawTarget<Color = Rgb565>>(
             draw_card(disp, 6, 146, 308, 50)?;
             fill_rect(disp, 7, 152, 3, 38, EMERALD)?;
             Text::new(
-                if snap.env.sensor.has_humidity_gas() {
+                if snap.env.sensor.has_humidity() {
                     "DAILY HUMIDITY"
                 } else {
                     "ALTITUDE & QNH"
@@ -1474,7 +1474,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
                 disp_temp(e.max_temp_c),
                 unit
             );
-        } else if e.sensor.has_humidity_gas() {
+        } else if e.sensor.has_humidity() {
             let _ = write!(sub, "Dew {:.1}{}", disp_temp(e.dew_point_c), unit);
         }
         Text::new(
@@ -1495,7 +1495,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     });
     if hero_right_dirty {
         fill_rect(disp, 144, 54, 164, 60, CARD_BG)?;
-        if e.sensor.has_humidity_gas() {
+        if e.sensor.has_gas() {
             let iaq_col = if e.iaq_score >= 70 {
                 EMERALD
             } else if e.iaq_score >= 45 {
@@ -1533,6 +1533,16 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
                 Alignment::Right,
             )
             .draw(disp)?;
+        } else if e.sensor.has_humidity() {
+            let mut d_s: String<20> = String::new();
+            let _ = write!(d_s, "Dew {:.1}{}", disp_temp(e.dew_point_c), unit);
+            Text::with_alignment(
+                d_s.as_str(),
+                Point::new(306, 90),
+                MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+                Alignment::Right,
+            )
+            .draw(disp)?;
         }
 
         let (fc, fc_col) = if e.storm_alert {
@@ -1559,7 +1569,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
         fill_rect(disp, 10, 146, 90, 44, CARD_BG)?;
         let mut c1: String<14> = String::new();
         let mut c1s: String<16> = String::new();
-        if e.sensor.has_humidity_gas() {
+        if e.sensor.has_humidity() {
             let _ = write!(c1, "{:.1}%", e.humidity_pct);
             if e.extremes_valid {
                 let _ = write!(c1s, "L:{:.0} H:{:.0}%", e.min_hum_pct, e.max_hum_pct);
@@ -1708,7 +1718,7 @@ fn draw_env_temp_values<D: DrawTarget<Color = Rgb565>>(
     if stat_dirty {
         fill_rect(disp, 14, 118, 294, 15, CARD_BG)?;
         let mut stat: String<46> = String::new();
-        if e.extremes_valid && e.sensor.has_humidity_gas() {
+        if e.extremes_valid && e.sensor.has_humidity() {
             let _ = write!(
                 stat,
                 "Min {:.1}{} | Max {:.1}{} | Dew {:.1}{}",
@@ -2040,7 +2050,7 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
             || (p.env.max_hum_pct - e.max_hum_pct).abs() >= 0.05
             || p.env.min_hum_hhmm != e.min_hum_hhmm
             || p.env.max_hum_hhmm != e.max_hum_hhmm
-            || (!e.sensor.has_humidity_gas()
+            || (!e.sensor.has_humidity()
                 && ((p.env.altitude_m - e.altitude_m).abs() >= 0.5
                     || (p.env.qnh_hpa - e.qnh_hpa).abs() >= 0.05
                     || p.env.qnh_synced != e.qnh_synced))
@@ -2049,7 +2059,7 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
         fill_rect(disp, 14, 162, 294, 31, CARD_BG)?;
         t1.clear();
         t2.clear();
-        if e.sensor.has_humidity_gas() && e.extremes_valid {
+        if e.sensor.has_humidity() && e.extremes_valid {
             let _ = write!(t1, "{:.1}% - {:.1}%", e.min_hum_pct, e.max_hum_pct);
             fmt_hm(e.min_hum_hhmm, &mut h_lo);
             fmt_hm(e.max_hum_hhmm, &mut h_hi);
@@ -2171,11 +2181,17 @@ fn draw_env_clock_values<D: DrawTarget<Color = Rgb565>>(
         };
         let unit = if snap.use_fahrenheit { "F" } else { "C" };
         let mut l1: String<42> = String::new();
-        if e.sensor.has_humidity_gas() {
+        if e.sensor.has_gas() {
             let _ = write!(
                 l1,
                 "{:.1}{} | {:.0}% | {:.1}hPa | IAQ {}",
                 disp_temp, unit, e.humidity_pct, e.pressure_hpa, e.iaq_score
+            );
+        } else if e.sensor.has_humidity() {
+            let _ = write!(
+                l1,
+                "{:.1}{} | {:.0}% | {:.1}hPa | {:.0}m",
+                disp_temp, unit, e.humidity_pct, e.pressure_hpa, e.altitude_m
             );
         } else {
             let _ = write!(l1, "{:.1}{} | {:.1} hPa | {:.0}m", disp_temp, unit, e.pressure_hpa, e.altitude_m);

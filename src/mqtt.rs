@@ -189,8 +189,11 @@ const HA_ENV_BASIC_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_altitude", "Pressure Altitude", "{{ value_json.env_altitude_m }}", "m", "", "measurement", ""),
 ];
 
-const HA_ENV_BME68X_ENTITIES: &[HaEntity] = &[
+const HA_ENV_HUM_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_humidity", "Room Humidity", "{{ value_json.env_humidity }}", "%", "humidity", "measurement", ""),
+];
+
+const HA_ENV_GAS_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_gas", "VOC Gas Resistance", "{{ value_json.env_gas_kohm }}", "kOhm", "", "measurement", ""),
     ("sensor", "env_iaq", "Air Quality Score", "{{ value_json.env_iaq }}", "", "", "measurement", ""),
 ];
@@ -466,12 +469,25 @@ where
                 {
                     break;
                 }
-                if cur_env_kind.has_humidity_gas()
+                if cur_env_kind.has_humidity()
                     && !publish_ha_entities(
                         &mut sock,
                         host_name,
                         base_topic,
-                        HA_ENV_BME68X_ENTITIES,
+                        HA_ENV_HUM_ENTITIES,
+                        &mut topic_buf,
+                        &mut payload_buf,
+                    )
+                    .await
+                {
+                    break;
+                }
+                if cur_env_kind.has_gas()
+                    && !publish_ha_entities(
+                        &mut sock,
+                        host_name,
+                        base_topic,
+                        HA_ENV_GAS_ENTITIES,
                         &mut topic_buf,
                         &mut payload_buf,
                     )
@@ -519,11 +535,14 @@ where
                         tel.env.temp_c, tel.env.pressure_hpa, tel.env.altitude_m
                     )
                     .is_ok();
-                    if ok && tel.env.sensor.has_humidity_gas() {
+                    if ok && tel.env.sensor.has_humidity() {
+                        ok = write!(payload_buf, ",\"env_humidity\":{:.1}", tel.env.humidity_pct).is_ok();
+                    }
+                    if ok && tel.env.sensor.has_gas() {
                         ok = write!(
                             payload_buf,
-                            ",\"env_humidity\":{:.1},\"env_gas_kohm\":{:.1},\"env_iaq\":{}",
-                            tel.env.humidity_pct, tel.env.gas_kohm, tel.env.iaq_score
+                            ",\"env_gas_kohm\":{:.1},\"env_iaq\":{}",
+                            tel.env.gas_kohm, tel.env.iaq_score
                         )
                         .is_ok();
                     }

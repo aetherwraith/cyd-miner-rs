@@ -1170,14 +1170,20 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
             t.env.qnh_hpa,
             t.env.altitude_m
         );
-        if t.env.sensor.has_humidity_gas() {
+        if t.env.sensor.has_humidity() {
             let _ = write!(
                 out,
                 "# TYPE cyd_env_humidity_pct gauge\ncyd_env_humidity_pct {:.1}\n\
-                 # TYPE cyd_env_dew_point_c gauge\ncyd_env_dew_point_c {:.1}\n\
-                 # TYPE cyd_env_gas_kohm gauge\ncyd_env_gas_kohm {:.1}\n\
+                 # TYPE cyd_env_dew_point_c gauge\ncyd_env_dew_point_c {:.1}\n",
+                t.env.humidity_pct, t.env.dew_point_c
+            );
+        }
+        if t.env.sensor.has_gas() {
+            let _ = write!(
+                out,
+                "# TYPE cyd_env_gas_kohm gauge\ncyd_env_gas_kohm {:.1}\n\
                  # TYPE cyd_env_iaq gauge\ncyd_env_iaq {}\n",
-                t.env.humidity_pct, t.env.dew_point_c, t.env.gas_kohm, t.env.iaq_score
+                t.env.gas_kohm, t.env.iaq_score
             );
         }
     }
@@ -1222,11 +1228,18 @@ fn build_ambient_sensor_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]
         e.qnh_hpa,
         e.qnh_synced
     );
-    if e.sensor.has_humidity_gas() {
+    if e.sensor.has_humidity() {
         let _ = write!(
             f,
-            ",\"humidity\":{:.1},\"gas_kohm\":{:.1},\"iaq\":{},\"dew_point_c\":{:.1}",
-            e.humidity_pct, e.gas_kohm, e.iaq_score, e.dew_point_c
+            ",\"humidity\":{:.1},\"dew_point_c\":{:.1}",
+            e.humidity_pct, e.dew_point_c
+        );
+    }
+    if e.sensor.has_gas() {
+        let _ = write!(
+            f,
+            ",\"gas_kohm\":{:.1},\"iaq\":{}",
+            e.gas_kohm, e.iaq_score
         );
     }
     let _ = f.write_char('}');

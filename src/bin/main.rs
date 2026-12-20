@@ -398,7 +398,7 @@ fn xtensa_nop_pause() {
 }
 
 /// Wait briefly for any in-flight `env_task` I2C transaction to finish before `software_reset()`,
-/// preventing a mid-transfer reset from stranding BME688/BMP280 SDA low.
+/// preventing a mid-transfer reset from stranding BME68x/BME280/BMP280 SDA low.
 #[inline(never)]
 async fn quiesce_env_i2c() {
     for _ in 0..25 {

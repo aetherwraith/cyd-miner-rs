@@ -363,9 +363,10 @@ function applyTel(d){
     $('env_mod').textContent=e.sensor+' (0x'+Number(e.addr||0).toString(16)+' GPIO'+e.sda+'/'+e.scl+')';
     $('e_storm').style.display=e.storm_alert?'':'none';
     $('e_tmp').textContent=ft(e.temp_c);
-    $('e_ext').textContent=(e.extremes?'L:'+ft(e.min_temp_c)+' H:'+ft(e.max_temp_c):'')+(e.sensor==='BMP280'?'':(e.extremes?' \u2022 ':'')+'Dew '+ft(e.dew_point_c));
-    $('e_hum').textContent=e.sensor==='BMP280'?'--':e.humidity.toFixed(1)+'%';
-    $('e_iaq').textContent=e.sensor==='BMP280'?'Temp/Baro only':'IAQ '+e.iaq+' ('+e.iaq_desc+') \u2022 '+e.gas_kohm.toFixed(1)+'k\u03a9'+(e.voc_baseline_kohm?' / base '+e.voc_baseline_kohm.toFixed(0)+'k':'');
+    const hasHum=e.sensor!=='BMP280',hasGas=e.sensor==='BME688'||e.sensor==='BME680';
+    $('e_ext').textContent=(e.extremes?'L:'+ft(e.min_temp_c)+' H:'+ft(e.max_temp_c):'')+(hasHum?(e.extremes?' \u2022 ':'')+'Dew '+ft(e.dew_point_c):'');
+    $('e_hum').textContent=hasHum?e.humidity.toFixed(1)+'%':'--';
+    $('e_iaq').textContent=hasGas?'IAQ '+e.iaq+' ('+e.iaq_desc+') \u2022 '+e.gas_kohm.toFixed(1)+'k\u03a9'+(e.voc_baseline_kohm?' / base '+e.voc_baseline_kohm.toFixed(0)+'k':''):(hasHum?'Humidity & Dew Point (no VOC/IAQ)':'Temp/Baro only');
     $('e_prs').textContent=e.pressure_hpa.toFixed(1)+' hPa';
     $('e_trd').textContent=(e.trend_3h>=0?'+':'')+e.trend_3h.toFixed(1)+' hPa/3h \u2022 '+e.forecast;
     $('e_alt').textContent=e.altitude_m.toFixed(0)+' m';
