@@ -264,6 +264,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <b style="font-size:12px;color:var(--cyan);letter-spacing:.5px">LAN FLEET MONITOR</b>
     <input id="fl_sub" style="width:116px" placeholder="192.168.4.">
     <button type="button" class="sm" onclick="scanFleet()">Scan /24</button>
+    <button type="button" class="sec sm" onclick="refreshFleet()">Refresh</button>
     <button type="button" class="sec sm" onclick="fleetCmd('/api/identify')">Identify All</button>
     <button type="button" class="sec sm" onclick="fleetSyncCfg()">Sync Config</button>
     <button type="button" class="sec sm" onclick="exportFleetCsv()">Export CSV</button>
@@ -725,17 +726,27 @@ async function loadHist(){
 }
 let fleet=[];
 try{fleet=JSON.parse(localStorage.getItem('cyd_fleet')||'[]')||[];}catch(e){fleet=[];}
-function renderFleet(){
+function saveFleet(){try{localStorage.setItem('cyd_fleet',JSON.stringify(fleet));}catch(e){}}
+function normVer(v){return String(v||'').trim().replace(/^v/i,'').replace(/-rs$/i,'');}
+function parseAppDesc(buf){
+  if(buf.length<112)return null;
+  const dv=new DataView(buf.buffer,buf.byteOffset,buf.byteLength);
+  if(dv.getUint32(32,true)!==0xabcd5432)return null;
+  const td=new TextDecoder();
+  const str=(off,len)=>{let e=off;while(e<off+len&&buf[e]!==0)e++;return td.decode(buf.subarray(off,e)).trim();};
+  return {version:str(48,32),project:str(80,32)};
+}
+function renderFleet(keepSum){
   const fl=$('fl_list');fl.textContent='';
-  const tot=fleet.reduce((s,d)=>s+(d.rate_khs||0),0);
-  $('fl_sum').textContent=fleet.length?fleet.length+' node(s) \u2022 '+(tot>=1000?(tot/1000).toFixed(2)+' MH/s':tot.toFixed(1)+' KH/s'):'';
+  const tot=fleet.reduce((s,d)=>s+(d._offline?0:(d.rate_khs||0)),0);
+  if(!keepSum)$('fl_sum').textContent=fleet.length?fleet.length+' node(s) \u2022 '+(tot>=1000?(tot/1000).toFixed(2)+' MH/s':tot.toFixed(1)+' KH/s'):'';
   if(!fleet.length){fl.textContent='No cached nodes \u2014 click Scan /24';return;}
   fleet.forEach(d=>{
-    const row=document.createElement('div');row.style.cssText='display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid var(--bd)';
+    const row=document.createElement('div');row.style.cssText='display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid var(--bd)'+(d._offline?';opacity:.55':'');
     const ip=d._ip||d.ip||'';
     const a=document.createElement('a');a.href='http://'+ip+'/';a.target='_blank';a.rel='noopener';a.style.color='var(--cyan)';a.textContent=ip;
     const info=document.createElement('span');info.style.flex='1';
-    info.textContent=(d.hostname||'?')+' | '+String(d.version||'')+' | '+(Number(d.rate_khs)||0).toFixed(1)+'kH/s | best '+(Number(d.best_diff)||0).toFixed(1)+' | '+(d.temp_c?Number(d.temp_c).toFixed(0)+'C':'--');
+    info.textContent=(d.hostname||'?')+' | '+String(d.version||'')+(d._offline?' [offline]':' | '+(Number(d.rate_khs)||0).toFixed(1)+'kH/s | best '+(Number(d.best_diff)||0).toFixed(1)+' | '+(d.temp_c?Number(d.temp_c).toFixed(0)+'C':'--'));
     const bId=document.createElement('button');bId.type='button';bId.className='sec sm';bId.textContent='ID';bId.onclick=()=>fleetNodeCmd(ip,'/api/identify');
     const bRb=document.createElement('button');bRb.type='button';bRb.className='sec sm';bRb.textContent='Reboot';bRb.onclick=()=>{if(confirm('Reboot '+ip+'?'))fleetNodeCmd(ip,'/api/reboot');};
     const aOta=document.createElement('a');aOta.className='nav-btn';aOta.href='http://'+ip+'/update';aOta.target='_blank';aOta.textContent='OTA';
@@ -743,7 +754,21 @@ function renderFleet(){
     fl.append(row);
   });
 }
-function toggleFleet(){const b=$('fleet_box');b.style.display=b.style.display?'':'none';if(!b.style.display){renderFleet();b.scrollIntoView({behavior:'smooth'});}}
+async function refreshFleet(silent,force){
+  if(!fleet.length||(otaRunning&&!force))return;
+  if(!silent)$('fl_sum').textContent='Refreshing '+fleet.length+' node(s)...';
+  await Promise.all(fleet.map(async d=>{
+    const ip=d._ip||d.ip;if(!ip)return;
+    try{
+      const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),1800);
+      const r=await fetch('http://'+ip+'/probe',{signal:ac.signal});clearTimeout(tm);
+      if(r.ok){const pd=await r.json();if(pd&&pd.version){Object.assign(d,pd,{_ip:ip,_offline:false});return;}}
+    }catch(e){}
+    d._offline=true;
+  }));
+  saveFleet();renderFleet(!!silent);
+}
+function toggleFleet(){const b=$('fleet_box');b.style.display=b.style.display?'':'none';if(!b.style.display){renderFleet();b.scrollIntoView({behavior:'smooth'});if(fleet.length)refreshFleet();}}
 async function scanFleet(){
   const pre=$('fl_sub').value.trim();if(!pre)return;
   fleet=[];$('fl_sum').textContent='Scanning '+pre+'1..254...';$('fl_list').textContent='';
@@ -753,13 +778,13 @@ async function scanFleet(){
       const ip=pre+(nxt++);
       try{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),700);
         const r=await fetch('http://'+ip+'/probe',{signal:ac.signal});clearTimeout(tm);
-        if(r.ok){const d=await r.json();if(d&&d.version){d._ip=ip;fleet.push(d);}}
+        if(r.ok){const d=await r.json();if(d&&d.version){d._ip=ip;d._offline=false;fleet.push(d);}}
       }catch(e){}
     }
   }
   await Promise.all(Array.from({length:16},worker));
   fleet.sort((a,b)=>(a.hostname||'').localeCompare(b.hostname||''));
-  try{localStorage.setItem('cyd_fleet',JSON.stringify(fleet));}catch(e){}
+  saveFleet();
   renderFleet();
 }
 async function fleetNodeCmd(ip,ep){
@@ -805,11 +830,33 @@ async function fleetRollingOta(inp){
   const f=inp.files[0];inp.value='';if(!f||!fleet.length||otaRunning)return;
   const buf=new Uint8Array(await f.arrayBuffer());
   if(buf.length<1024||buf[0]!==0xe9){$('fl_sum').textContent='Invalid ESP32 firmware .bin (missing 0xE9 magic)';return;}
-  const targets=fleet.filter(d=>d.hasDualOta!==false);
-  if(!targets.length){$('fl_sum').textContent='No Dual-OTA nodes in fleet';return;}
-  if(!confirm('Rolling OTA '+f.name+' ('+f.size+'B) sequentially to '+targets.length+' nodes?'))return;
+  const desc=parseAppDesc(buf);
+  if(desc&&desc.project&&desc.project!=='cyd-miner-rs'){
+    if(!confirm('WARNING: firmware project is "'+desc.project+'" (expected cyd-miner-rs). Continue anyway?'))return;
+  }
   otaRunning=true;
   try{
+    $('fl_sum').textContent='Checking live versions on '+fleet.length+' node(s)...';
+    await refreshFleet(true,true);
+    const dual=fleet.filter(d=>d.hasDualOta!==false);
+    if(!dual.length){$('fl_sum').textContent='No Dual-OTA nodes in fleet';return;}
+    const binVer=desc&&desc.version?normVer(desc.version):'';
+    let skipped=[],targets=dual;
+    if(binVer){
+      skipped=dual.filter(d=>!d._offline&&normVer(d.version)===binVer);
+      targets=dual.filter(d=>d._offline||normVer(d.version)!==binVer);
+    }
+    const verTag=binVer?'v'+binVer+', ':'';
+    if(!targets.length){
+      if(!confirm('All '+dual.length+' Dual-OTA node(s) are already on v'+binVer+'. Force re-flash all '+dual.length+' anyway?')){
+        $('fl_sum').textContent='Skipped: all '+dual.length+' node(s) already on v'+binVer;
+        return;
+      }
+      targets=dual;skipped=[];
+    }else{
+      const skipMsg=skipped.length?' (Skipping '+skipped.length+' already on v'+binVer+': '+skipped.map(d=>d.hostname||d._ip).join(', ')+')':'';
+      if(!confirm('Rolling OTA '+f.name+' ('+verTag+f.size+'B) sequentially to '+targets.length+' node(s)?'+skipMsg)){renderFleet();return;}
+    }
     const sha=sha256Hex(buf);
     const tok=localStorage.getItem('cyd_tok');
     const lh=location.hostname.toLowerCase(),ch=curHost.toLowerCase();
@@ -820,7 +867,7 @@ async function fleetRollingOta(inp){
     const ordered=[...targets.filter(d=>!isSelf(d)),...targets.filter(isSelf)];
     let ok=0,failed=[];
     for(let i=0;i<ordered.length;i++){
-      const node=ordered[i],ip=node._ip||node.ip,name=node.hostname||ip,prevSlot=node.ota_slot||'';
+      const node=ordered[i],ip=node._ip||node.ip,name=node.hostname||ip,prevSlot=node.ota_slot||'',prevVer=normVer(node.version);
       $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] Flashing '+name+' ('+ip+')...';
       let flashed=false,lastErr='';
       for(let attempt=0;attempt<2&&!flashed;attempt++){
@@ -840,8 +887,10 @@ async function fleetRollingOta(inp){
           const pr=await fetch('http://'+ip+'/probe',{signal:ac.signal});clearTimeout(tm);
           if(pr.ok){
             const pd=await pr.json();
-            if((!prevSlot||pd.ota_slot!==prevSlot)||pd.uptime_s<45){
-              node.version=pd.version;node.ota_slot=pd.ota_slot;node.rate_khs=pd.rate_khs;up=true;break;
+            if((!prevSlot||pd.ota_slot!==prevSlot)||(binVer&&normVer(pd.version)===binVer&&prevVer!==binVer)||pd.uptime_s<45){
+              Object.assign(node,pd,{_ip:ip,_offline:false});
+              saveFleet();renderFleet(true);
+              up=true;break;
             }
           }
         }catch(e){}
@@ -849,9 +898,10 @@ async function fleetRollingOta(inp){
       }
       if(up)ok++;else failed.push(name+'(no-return)');
     }
-    try{localStorage.setItem('cyd_fleet',JSON.stringify(fleet));}catch(e){}
+    saveFleet();
     renderFleet();
-    $('fl_sum').textContent='Rolling OTA: '+ok+'/'+ordered.length+' updated'+(failed.length?' | failed: '+failed.join(', '):'!');
+    const skipTxt=skipped.length?', '+skipped.length+' skipped (v'+binVer+')':'';
+    $('fl_sum').textContent='Rolling OTA: '+ok+'/'+ordered.length+' updated'+skipTxt+(failed.length?' | failed: '+failed.join(', '):'!');
   }finally{otaRunning=false;}
 }
 async function toggleMining(){
