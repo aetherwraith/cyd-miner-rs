@@ -288,6 +288,9 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
 </div>
 <script>
 const $=id=>document.getElementById(id),hist=[];let lastUp=0,curMining=true,curRawTemp=null,curUseF=false,envHistAt=0,curIp='',curHost='';
+function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
+function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
+function lsDel(k){try{localStorage.removeItem(k);}catch(e){}}
 function renderSvgSpark(el,arr,col){
   if(!el||!arr||arr.length<2){if(el)el.innerHTML='';return;}
   const mx=Math.max(...arr),mn=Math.min(...arr),span=Math.max(mx-mn,0.2);
@@ -337,7 +340,7 @@ function applyTel(d){
   $('safe_ban').style.display=d.safe_mode?'':'none';
   if($('rr'))$('rr').textContent=d.reset_reason||'unknown';
   $('tokBtn').style.display=d.auth_enabled?'':'none';
-  $('tokBtn').textContent=localStorage.getItem('cyd_tok')?'Auth ✓':'Auth';
+  $('tokBtn').textContent=lsGet('cyd_tok')?'Auth ✓':'Auth';
   $('ota').textContent='slot: '+(d.ota_slot||'factory')+(d.wifi_rssi<0?' \u2022 '+d.wifi_rssi+'dBm':'')+(d.night_dimming?' \u2022 NIGHT':'');
   $('tmp').textContent=(d.temp_c?d.temp_c.toFixed(0)+'C':'--C')+(d.thermal_throttle?' HOT!':'')+(d.heap_min_free?' \u2022 '+Math.round(d.heap_min_free/1024)+'K min':'')+(d.last_crash?' \u2022 prev:'+d.last_crash:'');
   curMining=d.mining_enabled!==false;curUseF=!!d.use_fahrenheit;
@@ -375,16 +378,16 @@ function applyTel(d){
   }else{eb.style.display='none';curRawTemp=null;}
 }
 function setTok(){
-  const t=prompt('Enter admin password/token (blank to clear):',localStorage.getItem('cyd_tok')||'');
+  const t=prompt('Enter admin password/token (blank to clear):',lsGet('cyd_tok')||'');
   if(t===null)return;
-  if(t)localStorage.setItem('cyd_tok',t);else localStorage.removeItem('cyd_tok');
+  if(t)lsSet('cyd_tok',t);else lsDel('cyd_tok');
   $('tokBtn').textContent=t?'Auth ✓':'Auth';
   loadCfg();
 }
 async function apiReq(url,opts={}){
   const send=()=>{
     const h=Object.assign({},opts.headers||{});
-    const tok=localStorage.getItem('cyd_tok');
+    const tok=lsGet('cyd_tok');
     if(tok)h['Authorization']='Bearer '+tok;
     return fetch(url,Object.assign({},opts,{headers:h}));
   };
@@ -392,7 +395,7 @@ async function apiReq(url,opts={}){
   if(r.status===401){
     const t=prompt('Admin password required:');
     if(t!==null){
-      if(t)localStorage.setItem('cyd_tok',t);else localStorage.removeItem('cyd_tok');
+      if(t)lsSet('cyd_tok',t);else lsDel('cyd_tok');
       $('tokBtn').textContent=t?'Auth ✓':'Auth';
       r=await send();
     }
@@ -423,7 +426,7 @@ function startLive(){
   };
 }
 let prvT=null;
-function prv(p){clearTimeout(prvT);prvT=setTimeout(()=>{const tok=localStorage.getItem('cyd_tok');if(hasAuth&&!tok)return;const h={'Content-Type':'application/json'};if(tok)h['Authorization']='Bearer '+tok;fetch('/api/preview',{method:'POST',headers:h,body:JSON.stringify(p)}).catch(()=>{});},120);}
+function prv(p){clearTimeout(prvT);prvT=setTimeout(()=>{const tok=lsGet('cyd_tok');if(hasAuth&&!tok)return;const h={'Content-Type':'application/json'};if(tok)h['Authorization']='Bearer '+tok;fetch('/api/preview',{method:'POST',headers:h,body:JSON.stringify(p)}).catch(()=>{});},120);}
 function syncSw(hex){
   const h=(hex||'').toLowerCase();
   document.querySelectorAll('#sw_row .sw').forEach(b=>{
@@ -550,7 +553,7 @@ function applyPreset(){
   $('f_ph').value=h;$('f_pp').value=p;$('f_coin').value=c;$('f_pre').value='';
 }
 function sha256Bytes(u8){
-  const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  const K=[];for(let p=2;K.length<64;p++){let ok=1;for(let d=2;d*d<=p;d++)if(p%d===0){ok=0;break;}if(ok)K.push(((Math.cbrt(p)%1)*4294967296)|0);}
   let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
   const l=u8.length,pl=(((l+9)+63)>>6)<<6,b=new Uint8Array(pl);
   b.set(u8);b[l]=0x80;const dv=new DataView(b.buffer);dv.setUint32(pl-8,Math.floor(l/536870912),false);dv.setUint32(pl-4,(l<<3)>>>0,false);
@@ -572,16 +575,17 @@ function checkWallet(){
   if(low.startsWith('bc1')||low.startsWith('tb1')){
     const sep=low.lastIndexOf('1'),hrp=low.slice(0,sep),ds=low.slice(sep+1);
     const vals=[...ds].map(c=>B32.indexOf(c));
-    const progLen=Math.floor(((vals.length-7)*5)/8);
+    const dataBits=(vals.length-7)*5,progLen=Math.floor(dataBits/8),padBits=dataBits%8;
+    const badPad=padBits>=5||(padBits>0&&vals.length>=7&&(vals[vals.length-7]&((1<<padBits)-1))!==0);
     const badLen=vals[0]===0?(progLen!==20&&progLen!==32):(progLen<2||progLen>40);
-    if(mixed||(hrp!=='bc'&&hrp!=='tb')||raw.length>90||vals.length<7||vals.some(v=>v<0)||vals[0]>16||badLen){el.style.color='var(--warn)';el.textContent='\u26a0 bech32';return;}
+    if(mixed||(hrp!=='bc'&&hrp!=='tb')||raw.length>90||vals.length<7||vals.some(v=>v<0)||vals[0]>16||badLen||badPad){el.style.color='var(--warn)';el.textContent='\u26a0 bech32';return;}
     const exp=[...[...hrp].map(c=>c.charCodeAt(0)>>5),0,...[...hrp].map(c=>c.charCodeAt(0)&31),...vals];
     let chk=1;const G=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];
     for(const v of exp){const b=chk>>>25;chk=((chk&0x1ffffff)<<5)^v;for(let i=0;i<5;i++)if((b>>>i)&1)chk^=G[i];}
     const ok=(vals[0]===0&&chk===1)||(vals[0]>0&&chk===0x2bc830a3);
     el.style.color=ok?'var(--ok)':'var(--warn)';el.textContent=ok?'\u2713 Bech32':'\u26a0 checksum';return;
   }
-  if(low.startsWith('bitcoincash:')||(/^[qp][a-z0-9]{41}$/.test(low))){
+  if(low.startsWith('bitcoincash:')||/^[qp][a-z0-9]{41}$/.test(low)||/^[qp][a-z0-9]{53}$/.test(low)){
     const parts=low.split(':');
     if(mixed||parts.length>2){el.style.color='var(--warn)';el.textContent='\u26a0 cashaddr';return;}
     const body=parts.length===2?parts[1]:parts[0],pfx=parts.length===2?parts[0]:'bitcoincash';
@@ -610,9 +614,9 @@ function checkWallet(){
   }
   el.style.color='var(--mut)';el.textContent='';
 }
-let sndOn=localStorage.getItem('cyd_snd')==='1',audCtx=null;
+let sndOn=lsGet('cyd_snd')==='1',audCtx=null;
 function syncSndBtn(){if($('sndBtn'))$('sndBtn').textContent=sndOn?'Sound: ON':'Sound: OFF';}
-function toggleSnd(){sndOn=!sndOn;localStorage.setItem('cyd_snd',sndOn?'1':'0');syncSndBtn();if(sndOn){try{audCtx=audCtx||new(window.AudioContext||window.webkitAudioContext)();if(audCtx.state==='suspended')audCtx.resume().then(()=>playChime(false));else playChime(false);}catch(e){}}}
+function toggleSnd(){sndOn=!sndOn;lsSet('cyd_snd',sndOn?'1':'0');syncSndBtn();if(sndOn){try{audCtx=audCtx||new(window.AudioContext||window.webkitAudioContext)();if(audCtx.state==='suspended')audCtx.resume().then(()=>playChime(false));else playChime(false);}catch(e){}}}
 function playChime(isBlk){
   if(!sndOn)return;
   try{
@@ -663,10 +667,14 @@ $('cfg').onsubmit=async e=>{
   const authOn=$('f_auth').checked,newPw=$('f_apw').value.trim();
   if(authOn&&!newPw&&!hasAuth){$('msg').textContent='Enter Admin Password to enable Auth';return;}
   const full=buildBody(),body={};
+  if(($('f_ns').value.trim()&&full.night_start_mins<0)||($('f_ne').value.trim()&&full.night_end_mins<0)){
+    $('msg').textContent='Invalid Night Start/End (use HH:MM, 00:00-23:59)';return;
+  }
   for(const k in full){
     if(isImported||!lastBody||full[k]!==lastBody[k])body[k]=full[k];
   }
-  [['f_wpw','wifi_pw'],['f_pw','pool_pw'],['f_bpw','backup_pool_pw'],['f_mqpw','mqtt_pass'],['f_apw','auth_pass']].forEach(([id,k])=>{if($(id).value)body[k]=$(id).value;});
+  [['f_wpw','wifi_pw'],['f_pw','pool_pw'],['f_bpw','backup_pool_pw'],['f_mqpw','mqtt_pass']].forEach(([id,k])=>{if($(id).value)body[k]=$(id).value;});
+  if(newPw)body.auth_pass=newPw;
   if($('f_wpw_clr').checked)body.wifi_pw='';
   if($('f_mqpw_clr').checked)body.mqtt_pass='';
   if(!Object.keys(body).length){$('msg').textContent='No changes';setTimeout(()=>$('msg').textContent='',1500);return;}
@@ -675,10 +683,10 @@ $('cfg').onsubmit=async e=>{
     if(r.ok){
       document.documentElement.style.setProperty('--cyan',$('f_ac').value);
       lastBody=full;isImported=false;hasAuth=authOn;
-      if(newPw&&authOn)localStorage.setItem('cyd_tok',newPw);
-      if(!authOn)localStorage.removeItem('cyd_tok');
+      if(newPw&&authOn)lsSet('cyd_tok',newPw);
+      if(!authOn)lsDel('cyd_tok');
       $('tokBtn').style.display=hasAuth?'':'none';
-      $('tokBtn').textContent=localStorage.getItem('cyd_tok')?'Auth ✓':'Auth';
+      $('tokBtn').textContent=lsGet('cyd_tok')?'Auth ✓':'Auth';
       $('f_wpw_clr').checked=false;$('f_mqpw_clr').checked=false;
       ['f_wpw','f_pw','f_bpw','f_mqpw','f_apw'].forEach(id=>$(id).value='');
       $('msg').textContent='Saved!';
@@ -726,8 +734,8 @@ async function loadHist(){
   }catch(e){}
 }
 let fleet=[];
-try{fleet=JSON.parse(localStorage.getItem('cyd_fleet')||'[]')||[];}catch(e){fleet=[];}
-function saveFleet(){try{localStorage.setItem('cyd_fleet',JSON.stringify(fleet));}catch(e){}}
+try{fleet=JSON.parse(lsGet('cyd_fleet')||'[]')||[];}catch(e){fleet=[];}
+function saveFleet(){lsSet('cyd_fleet',JSON.stringify(fleet));}
 function normVer(v){return String(v||'').trim().replace(/^v/i,'').replace(/-rs$/i,'');}
 function parseAppDesc(buf){
   if(buf.length<112)return null;
@@ -760,27 +768,29 @@ async function refreshFleet(silent,force){
   if(!silent)$('fl_sum').textContent='Refreshing '+fleet.length+' node(s)...';
   await Promise.all(fleet.map(async d=>{
     const ip=d._ip||d.ip;if(!ip)return;
+    const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),1800);
     try{
-      const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),1800);
-      const r=await fetch('http://'+ip+'/probe',{signal:ac.signal});clearTimeout(tm);
+      const r=await fetch('http://'+ip+'/probe',{signal:ac.signal});
       if(r.ok){const pd=await r.json();if(pd&&pd.version){Object.assign(d,pd,{_ip:ip,_offline:false});return;}}
-    }catch(e){}
+    }catch(e){}finally{clearTimeout(tm);}
     d._offline=true;
   }));
   saveFleet();renderFleet(!!silent);
 }
 function toggleFleet(){const b=$('fleet_box');b.style.display=b.style.display?'':'none';if(!b.style.display){renderFleet();b.scrollIntoView({behavior:'smooth'});if(fleet.length)refreshFleet();}}
 async function scanFleet(){
+  if(otaRunning){$('fl_sum').textContent='Rolling OTA in progress';return;}
   const pre=$('fl_sub').value.trim();if(!pre)return;
   fleet=[];$('fl_sum').textContent='Scanning '+pre+'1..254...';$('fl_list').textContent='';
   let nxt=1;
   async function worker(){
     while(nxt<=254){
       const ip=pre+(nxt++);
-      try{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),700);
-        const r=await fetch('http://'+ip+'/probe',{signal:ac.signal});clearTimeout(tm);
+      const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),700);
+      try{
+        const r=await fetch('http://'+ip+'/probe',{signal:ac.signal});
         if(r.ok){const d=await r.json();if(d&&d.version){d._ip=ip;d._offline=false;fleet.push(d);}}
-      }catch(e){}
+      }catch(e){}finally{clearTimeout(tm);}
     }
   }
   await Promise.all(Array.from({length:16},worker));
@@ -789,11 +799,11 @@ async function scanFleet(){
   renderFleet();
 }
 async function fleetNodeCmd(ip,ep){
-  const tok=localStorage.getItem('cyd_tok'),h=tok?{'Authorization':'Bearer '+tok}:{};
+  const tok=lsGet('cyd_tok'),h=tok?{'Authorization':'Bearer '+tok}:{};
   try{const r=await fetch('http://'+ip+ep,{method:'POST',headers:h});$('fl_sum').textContent=ip+': '+(r.ok?'OK':'HTTP '+r.status);}catch(e){$('fl_sum').textContent=ip+': err';}
 }
 async function fleetCmd(ep){
-  const tok=localStorage.getItem('cyd_tok'),h=tok?{'Authorization':'Bearer '+tok}:{};
+  const tok=lsGet('cyd_tok'),h=tok?{'Authorization':'Bearer '+tok}:{};
   await Promise.all(fleet.map(d=>fetch('http://'+(d._ip||d.ip)+ep,{method:'POST',headers:h}).catch(()=>{})));
   $('fl_sum').textContent='Sent '+ep+' to '+fleet.length+' nodes';
 }
@@ -806,19 +816,21 @@ function exportFleetCsv(){
 }
 let otaRunning=false;
 async function fleetSyncCfg(){
+  if(otaRunning){$('fl_sum').textContent='Rolling OTA in progress';return;}
   if(!lastBody&&!isImported){$('fl_sum').textContent='Config not loaded \u2014 reload page first';return;}
   if(!fleet.length){$('fl_sum').textContent='Scan fleet first';return;}
   if(!confirm('Sync shared pool, location, night & display settings to '+fleet.length+' fleet nodes? (Preserves each node hostname, worker, static IP & colour)'))return;
   const full=buildBody(),shared={};
   ['pool_host','pool_port','wallet','pool_suggest_diff','pool_extranonce_sub','backup_pool_host','backup_pool_port','backup_wallet','backup_suggest_diff','backup_extranonce_sub','currency','coin','timezone','tz_offset_mins','latitude','longitude','night_dim','night_brightness','night_fade_mins','night_start_mins','night_end_mins','invert_colors','auto_brightness','temp_limit','chain_api_url','alert_url','ota_require_sha256'].forEach(k=>shared[k]=full[k]);
-  const tok=localStorage.getItem('cyd_tok'),h={'Content-Type':'application/json'};if(tok)h['Authorization']='Bearer '+tok;
+  const tok=lsGet('cyd_tok'),h={'Content-Type':'application/json'};if(tok)h['Authorization']='Bearer '+tok;
   let ok=0,errs=[];
   for(const d of fleet){
     const ip=d._ip||d.ip;$('fl_sum').textContent='Syncing '+ip+'...';
+    const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),6000);
     try{
-      const r=await fetch('http://'+ip+'/api/config',{method:'POST',headers:h,body:JSON.stringify(shared)});
+      const r=await fetch('http://'+ip+'/api/config',{method:'POST',headers:h,body:JSON.stringify(shared),signal:ac.signal});
       if(r.ok)ok++;else errs.push((d.hostname||ip)+'('+r.status+')');
-    }catch(e){errs.push((d.hostname||ip)+'(net)');}
+    }catch(e){errs.push((d.hostname||ip)+'(net)');}finally{clearTimeout(tm);}
   }
   $('fl_sum').textContent='Synced '+ok+'/'+fleet.length+' nodes'+(errs.length?' | failed: '+errs.join(', '):'');
 }
@@ -831,8 +843,11 @@ async function fleetRollingOta(inp){
   const f=inp.files[0];inp.value='';if(!f||!fleet.length||otaRunning)return;
   const buf=new Uint8Array(await f.arrayBuffer());
   if(buf.length<1024||buf[0]!==0xe9){$('fl_sum').textContent='Invalid ESP32 firmware .bin (missing 0xE9 magic)';return;}
+  const chipId=buf[12]|(buf[13]<<8);
+  if(chipId!==0){$('fl_sum').textContent='Invalid firmware: not built for ESP32 (chip_id='+chipId+')';return;}
   const desc=parseAppDesc(buf);
-  if(desc&&desc.project&&desc.project!=='cyd-miner-rs'){
+  if(!desc){$('fl_sum').textContent='Invalid firmware: missing ESP-IDF esp_app_desc header';return;}
+  if(desc.project&&desc.project!=='cyd-miner-rs'){
     if(!confirm('WARNING: firmware project is "'+desc.project+'" (expected cyd-miner-rs). Continue anyway?'))return;
   }
   otaRunning=true;
@@ -841,7 +856,7 @@ async function fleetRollingOta(inp){
     await refreshFleet(true,true);
     const dual=fleet.filter(d=>d.hasDualOta!==false);
     if(!dual.length){$('fl_sum').textContent='No Dual-OTA nodes in fleet';return;}
-    const binVer=desc&&desc.version?normVer(desc.version):'';
+    const binVer=desc.version?normVer(desc.version):'';
     let skipped=[],targets=dual;
     if(binVer){
       skipped=dual.filter(d=>!d._offline&&normVer(d.version)===binVer);
@@ -859,50 +874,65 @@ async function fleetRollingOta(inp){
       if(!confirm('Rolling OTA '+f.name+' ('+verTag+f.size+'B) sequentially to '+targets.length+' node(s)?'+skipMsg)){renderFleet();return;}
     }
     const sha=sha256Hex(buf);
-    const tok=localStorage.getItem('cyd_tok');
+    const tok=lsGet('cyd_tok');
     const lh=location.hostname.toLowerCase(),ch=curHost.toLowerCase();
     const isSelf=d=>{
       const ip=d._ip||d.ip||'',hn=(d.hostname||'').toLowerCase();
       return (ip&&(ip===lh||ip===curIp))||(hn&&(lh===hn||lh===hn+'.local'||(ch&&hn===ch)));
     };
     const ordered=[...targets.filter(d=>!isSelf(d)),...targets.filter(isSelf)];
-    let ok=0,failed=[];
+    let ok=0,failed=[],aborted=false;
     for(let i=0;i<ordered.length;i++){
       const node=ordered[i],ip=node._ip||node.ip,name=node.hostname||ip,prevSlot=node.ota_slot||'',prevVer=normVer(node.version);
       $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] Flashing '+name+' ('+ip+')...';
       let flashed=false,lastErr='';
       for(let attempt=0;attempt<2&&!flashed;attempt++){
+        const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),90000);
         try{
           const h={'X-Firmware-Sha256':sha,'Content-Type':'application/octet-stream'};if(tok)h['Authorization']='Bearer '+tok;
-          const r=await fetch('http://'+ip+'/update',{method:'POST',headers:h,body:buf});
-          if(r.ok){flashed=true;}else{lastErr='HTTP '+r.status;if(r.status===400||r.status===401)break;}
-        }catch(e){lastErr=e.message||'net';}
+          const r=await fetch('http://'+ip+'/update',{method:'POST',headers:h,body:buf,signal:ac.signal});
+          if(r.ok){flashed=true;}else{lastErr='HTTP '+r.status;if(r.status===400||r.status===401||r.status===403)break;}
+        }catch(e){lastErr=e.message||'net';}finally{clearTimeout(tm);}
         if(!flashed&&attempt===0)await new Promise(rs=>setTimeout(rs,2000));
       }
       if(!flashed){failed.push(name+'('+lastErr+')');continue;}
       $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] Waiting for '+name+' reboot...';
       await new Promise(rs=>setTimeout(rs,5500));
-      let up=false;
+      let up=false,rolledBack=false;
       for(let t=0;t<25;t++){
-        try{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),1500);
-          const pr=await fetch('http://'+ip+'/probe',{signal:ac.signal});clearTimeout(tm);
+        const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),1800);
+        try{
+          const pr=await fetch('http://'+ip+'/probe',{signal:ac.signal});
           if(pr.ok){
             const pd=await pr.json();
-            if((!prevSlot||pd.ota_slot!==prevSlot)||(binVer&&normVer(pd.version)===binVer&&prevVer!==binVer)||pd.uptime_s<45){
+            const slotFlipped=!!(prevSlot&&pd.ota_slot&&pd.ota_slot!==prevSlot);
+            const verChanged=!!(binVer&&normVer(pd.version)===binVer&&prevVer!==binVer);
+            if(slotFlipped||verChanged||(!prevSlot&&pd.uptime_s<45)){
               Object.assign(node,pd,{_ip:ip,_offline:false});
               saveFleet();renderFleet(true);
               up=true;break;
             }
+            if(prevSlot&&pd.ota_slot===prevSlot&&pd.uptime_s<45){
+              Object.assign(node,pd,{_ip:ip,_offline:false});
+              saveFleet();renderFleet(true);
+              rolledBack=true;break;
+            }
           }
-        }catch(e){}
+        }catch(e){}finally{clearTimeout(tm);}
         await new Promise(rs=>setTimeout(rs,2000));
       }
-      if(up)ok++;else failed.push(name+'(no-return)');
+      if(up){ok++;}
+      else if(rolledBack){
+        failed.push(name+'(ROLLBACK)');
+        aborted=true;
+        break;
+      }else{failed.push(name+'(no-return)');}
     }
     saveFleet();
     renderFleet();
     const skipTxt=skipped.length?', '+skipped.length+' skipped (v'+binVer+')':'';
-    $('fl_sum').textContent='Rolling OTA: '+ok+'/'+ordered.length+' updated'+skipTxt+(failed.length?' | failed: '+failed.join(', '):'!');
+    const abortTxt=aborted?' [ABORTED ON ROLLBACK]':'';
+    $('fl_sum').textContent='Rolling OTA: '+ok+'/'+ordered.length+' updated'+skipTxt+(failed.length?' | failed: '+failed.join(', '):'!')+abortTxt;
   }finally{otaRunning=false;}
 }
 async function toggleMining(){
@@ -921,9 +951,11 @@ async function calRoomTemp(){
   const v=parseFloat(s);if(!Number.isFinite(v))return;
   const actualC=curUseF?(v-32)/1.8:v;
   const off=Math.round(Math.min(20,Math.max(-20,actualC-curRawTemp))*100)/100;
+  const useIdle=!curMining&&Math.abs(parseFloat($('f_eio').value)||0)>0.001;
+  const key=useIdle?'env_idle_offset':'env_temp_offset',fld=useIdle?'f_eio':'f_eto';
   try{
-    const r=await apiPost('/api/config',{headers:{'Content-Type':'application/json'},body:JSON.stringify({env_temp_offset:off})});
-    if(r.ok){$('f_eto').value=off;if(lastBody)lastBody.env_temp_offset=off;$('msg').textContent='Calibrated offset: '+off+'\u00b0C';}
+    const r=await apiPost('/api/config',{headers:{'Content-Type':'application/json'},body:JSON.stringify({[key]:off})});
+    if(r.ok){$(fld).value=off;if(lastBody)lastBody[key]=off;$('msg').textContent='Calibrated '+(useIdle?'idle ':'')+'offset: '+off+'\u00b0C';}
   }catch(e){$('msg').textContent='Calibrate failed';}
   setTimeout(()=>$('msg').textContent='',3000);
 }

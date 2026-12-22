@@ -309,6 +309,7 @@ fn publish_telemetry(
     mac_id: &String<12>,
     rates: (f32, f32, f32),
     pool_luck_pct: u16,
+    tts_secs: u32,
 ) {
     let hstats = esp_alloc::HEAP.stats();
     let heap_free = hstats.size.saturating_sub(hstats.current_usage) as u32;
@@ -319,75 +320,106 @@ fn publish_telemetry(
     } else {
         0
     };
-    let tel_snap = WebTelemetry {
-        hostname: snap.hostname.clone(),
-        worker: snap.worker.clone(),
-        ip_str: snap.ip_str.clone(),
-        pool_host: snap.pool_host.clone(),
-        pool_port: snap.pool_port,
-        wifi_connected: snap.wifi_connected,
-        pool_connected: snap.pool_connected,
-        using_backup: snap.using_backup,
-        total_khs: snap.total_khs,
-        hw_khs: snap.hw_khs,
-        sw_khs: snap.sw_khs,
-        shares_ok: snap.shares_ok,
-        shares_rej: snap.shares_rej,
-        shares_stale: snap.shares_stale,
-        session_best: snap.session_best,
-        best_diff: snap.best_diff,
-        pool_diff: snap.pool_diff,
-        pool_ping_ms: snap.pool_ping_ms,
-        jobs_recv: snap.jobs_recv,
-        uptime_secs: snap.uptime_secs,
-        brightness: BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8,
-        screen_on,
-        block_height: BLOCK_HEIGHT.load(Ordering::Relaxed),
-        fast_fee_sat: FAST_FEE_SAT.load(Ordering::Relaxed) as u16,
-        btc_price: BTC_PRICE.load(Ordering::Relaxed),
-        has_dual_ota: HAS_DUAL_OTA.load(Ordering::Relaxed),
-        ota_slot: OTA_SLOT.try_lock().map(|g| *g).unwrap_or("factory"),
-        accent_rgb: preview.accent_rgb.unwrap_or(cfg.accent_rgb),
-        currency: cfg.currency.clone(),
-        coin: snap.coin,
-        net_diff: snap.net_diff,
-        blocks_found: snap.blocks_found,
-        night_dimming: snap.night_dimming,
-        flip_display: cfg.flip_display,
-        invert_colors: cfg.invert_colors,
-        temp_c: snap.temp_c,
-        thermal_throttle: snap.thermal_throttle,
-        heap_free,
-        heap_min_free,
-        wifi_rssi: snap.wifi_rssi,
-        rate_1m_khs: rates.0,
-        rate_15m_khs: rates.1,
-        rate_1h_khs: rates.2,
-        tts_secs: snap.tts_secs,
-        last_share_err: snap.last_share_err.clone(),
-        failover_reason: snap.failover_reason.clone(),
-        failover_retry_s: snap.failover_retry_s,
-        safe_mode: SAFE_MODE_AP.load(Ordering::Relaxed),
-        ap_mode,
-        reset_reason,
-        auth_enabled: cfg.active_auth_pass().is_some(),
-        night_dim_cfg: cfg.night_dim,
-        hw_false_hits: snap.hw_false_hits,
-        pool_luck_pct,
-        env: snap.env,
-        mac_id: mac_id.clone(),
-        use_fahrenheit: snap.use_fahrenheit,
-        mining_enabled: snap.mining_enabled,
-        auto_brightness: cfg.auto_brightness,
-        last_crash: last_crash.clone(),
-        hw_stalls: HW_STALLS.load(Ordering::Relaxed),
-        pool_reconnects: POOL_RECONNECTS.load(Ordering::Relaxed),
-        wifi_reconnects: WIFI_RECONNECTS.load(Ordering::Relaxed),
-        last_job_age_s,
-    };
+    let brightness = BRIGHTNESS_PCT.load(Ordering::Relaxed).min(100) as u8;
+    let block_height = BLOCK_HEIGHT.load(Ordering::Relaxed);
+    let fast_fee_sat = FAST_FEE_SAT.load(Ordering::Relaxed) as u16;
+    let btc_price = BTC_PRICE.load(Ordering::Relaxed);
+    let has_dual_ota = HAS_DUAL_OTA.load(Ordering::Relaxed);
+    let ota_slot = OTA_SLOT.try_lock().map(|g| *g).unwrap_or("factory");
+    let safe_mode = SAFE_MODE_AP.load(Ordering::Relaxed);
+    let hw_stalls = HW_STALLS.load(Ordering::Relaxed);
+    let pool_reconnects = POOL_RECONNECTS.load(Ordering::Relaxed);
+    let wifi_reconnects = WIFI_RECONNECTS.load(Ordering::Relaxed);
+    // Ensure heap slot exists outside critical section so interrupts are never masked during alloc.
+    let need_init = critical_section::with(|cs| SHARED_TELEMETRY.borrow(cs).borrow().is_none());
+    if need_init {
+        let init_box = alloc::boxed::Box::new(WebTelemetry::default());
+        critical_section::with(|cs| {
+            let mut slot = SHARED_TELEMETRY.borrow(cs).borrow_mut();
+            if slot.is_none() {
+                *slot = Some(init_box);
+            }
+        });
+    }
     critical_section::with(|cs| {
-        *SHARED_TELEMETRY.borrow(cs).borrow_mut() = Some(tel_snap);
+        let mut slot = SHARED_TELEMETRY.borrow(cs).borrow_mut();
+        if let Some(t) = slot.as_deref_mut() {
+            t.hostname.clone_from(&snap.hostname);
+            t.worker.clone_from(&snap.worker);
+            t.ip_str.clone_from(&snap.ip_str);
+            t.pool_host.clone_from(&snap.pool_host);
+            t.pool_port = snap.pool_port;
+            t.wifi_connected = snap.wifi_connected;
+            t.pool_connected = snap.pool_connected;
+            t.using_backup = snap.using_backup;
+            t.total_khs = snap.total_khs;
+            t.hw_khs = snap.hw_khs;
+            t.sw_khs = snap.sw_khs;
+            t.shares_ok = snap.shares_ok;
+            t.shares_rej = snap.shares_rej;
+            t.shares_stale = snap.shares_stale;
+            t.session_best = snap.session_best;
+            t.best_diff = snap.best_diff;
+            t.pool_diff = snap.pool_diff;
+            t.pool_ping_ms = snap.pool_ping_ms;
+            t.jobs_recv = snap.jobs_recv;
+            t.uptime_secs = snap.uptime_secs;
+            t.brightness = brightness;
+            t.screen_on = screen_on;
+            t.block_height = block_height;
+            t.fast_fee_sat = fast_fee_sat;
+            t.btc_price = btc_price;
+            t.has_dual_ota = has_dual_ota;
+            t.ota_slot = ota_slot;
+            t.accent_rgb = preview.accent_rgb.unwrap_or(cfg.accent_rgb);
+            t.currency.clone_from(&cfg.currency);
+            t.coin = snap.coin;
+            t.net_diff = snap.net_diff;
+            t.blocks_found = snap.blocks_found;
+            t.night_dimming = snap.night_dimming;
+            t.flip_display = cfg.flip_display;
+            t.invert_colors = cfg.invert_colors;
+            t.temp_c = snap.temp_c;
+            t.thermal_throttle = snap.thermal_throttle;
+            t.heap_free = heap_free;
+            t.heap_min_free = heap_min_free;
+            t.wifi_rssi = snap.wifi_rssi;
+            t.rate_1m_khs = rates.0;
+            t.rate_15m_khs = rates.1;
+            t.rate_1h_khs = rates.2;
+            t.tts_secs = tts_secs;
+            t.last_share_err.clone_from(&snap.last_share_err);
+            t.failover_reason.clone_from(&snap.failover_reason);
+            t.failover_retry_s = snap.failover_retry_s;
+            t.safe_mode = safe_mode;
+            t.ap_mode = ap_mode;
+            t.reset_reason = reset_reason;
+            t.auth_enabled = cfg.active_auth_pass().is_some();
+            t.night_dim_cfg = cfg.night_dim;
+            t.hw_false_hits = snap.hw_false_hits;
+            t.pool_luck_pct = pool_luck_pct;
+            t.env = snap.env;
+            t.mac_id.clone_from(mac_id);
+            t.use_fahrenheit = snap.use_fahrenheit;
+            t.mining_enabled = snap.mining_enabled;
+            t.auto_brightness = cfg.auto_brightness;
+            t.last_crash.clone_from(last_crash);
+            t.hw_stalls = hw_stalls;
+            t.pool_reconnects = pool_reconnects;
+            t.wifi_reconnects = wifi_reconnects;
+            t.last_job_age_s = last_job_age_s;
+        }
     });
+}
+
+fn read_env_history_if_needed(snap: &UiSnapshot) -> Option<cyd_miner_rs::env::EnvHistory> {
+    if snap.tab == ScreenTab::Env
+        && matches!(snap.env_page, EnvPage::Temperature | EnvPage::Barometer)
+    {
+        Some(read_env_history())
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
@@ -422,8 +454,8 @@ fn redraw_active_ui<DI>(
     DI: mipidsi::interface::Interface<Word = u8>,
 {
     if screen_on && !display.is_sleeping() && cal_step == 0 && ota_prev_pct == 255 {
-        let eh = read_env_history();
-        let _ = draw_full(display, snap, &eh);
+        let eh = read_env_history_if_needed(snap);
+        let _ = draw_full(display, snap, eh.as_ref());
         match prev_snap {
             Some(p) => (**p).clone_from(snap),
             None => *prev_snap = Some(alloc::boxed::Box::new(snap.clone())),
@@ -532,7 +564,7 @@ async fn main(spawner: Spawner) -> ! {
         *sguard = ota_slot;
     }
     info!("OTA partition check: has_dual_ota={} slot={}", dual_ota, ota_slot);
-    let mut cfg = load_config(&mut flash);
+    let mut cfg = alloc::boxed::Box::new(load_config(&mut flash));
     {
         let mut fguard = SHARED_FLASH.lock().await;
         *fguard = Some(flash);
@@ -546,8 +578,9 @@ async fn main(spawner: Spawner) -> ! {
     SHARES_STALE.store(cfg.shares_stale_total, Ordering::Relaxed);
     MINING_ENABLED.store(cfg.mining_enabled, Ordering::Relaxed);
     BRIGHTNESS_PCT.store(cfg.brightness.clamp(1, 100) as u32, Ordering::Relaxed);
+    let init_shared_cfg = cfg.clone();
     critical_section::with(|cs| {
-        *SHARED_CFG.borrow(cs).borrow_mut() = Some(cfg.clone());
+        *SHARED_CFG.borrow(cs).borrow_mut() = Some(init_shared_cfg);
     });
     info!(
         "Loaded config: ssid='{}' pw_set={} pool={}:{} worker={}",
@@ -752,7 +785,7 @@ async fn main(spawner: Spawner) -> ! {
                     let mut roll_sent = false;
                     let mut best_top64: u64 = u64::MAX;
                     let mut pool_top64: u64 = 0;
-                    const HW_CHUNK: u32 = 131_072;
+                    const HW_CHUNK: u32 = 524_288;
 
                     loop {
                         if FLASH_PAUSE.load(Ordering::Acquire) {
@@ -896,7 +929,7 @@ async fn main(spawner: Spawner) -> ! {
         None
     };
 
-    let mut snap = UiSnapshot::default();
+    let mut snap = alloc::boxed::Box::new(UiSnapshot::default());
     snap.genesis_ok = genesis_ok;
     snap.ap_mode = ap_mode;
     snap.safe_mode = safe_mode;
@@ -922,10 +955,9 @@ async fn main(spawner: Spawner) -> ! {
     snap.env_auto_cycle = cfg.env_auto_cycle;
     snap.env_cycle_secs = cfg.env_cycle_secs;
     snap.env_temp_offset = cfg.env_temp_offset;
-    let init_env_hist = read_env_history();
-    let _ = draw_full(&mut display, &snap, &init_env_hist);
-    let mut prev_snap: Option<alloc::boxed::Box<UiSnapshot>> =
-        Some(alloc::boxed::Box::new(snap.clone()));
+    let init_env_hist = read_env_history_if_needed(&snap);
+    let _ = draw_full(&mut display, &snap, init_env_hist.as_ref());
+    let mut prev_snap: Option<alloc::boxed::Box<UiSnapshot>> = Some(snap.clone());
 
     let mut sw_gen = 0u32;
     let mut sw_work: Option<PreparedWork> = None;
@@ -964,7 +996,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut cal_p1: (u16, u16) = (0, 0);
     let mut cal_raw_cur: Option<(u16, u16)> = None;
     let mut cal_started = Instant::now();
-    let mut rate_hist = RateHistory::new();
+    let mut rate_hist = alloc::boxed::Box::new(RateHistory::new());
     let mut history_2m = [0u16; 24];
     let mut sess_pool_hashes: u64 = 0;
     let mut boot_was_low = boot_btn.is_low();
@@ -1058,6 +1090,7 @@ async fn main(spawner: Spawner) -> ! {
                             reset_reason,
                             env: snap.env,
                         };
+                        let prev_coin_cli = cfg.resolved_coin(USING_BACKUP.load(Ordering::Relaxed));
                         let fx = handle_cli_line(&cli_buf, &mut cfg, &st);
                         if fx.config_dirty {
                             if MINING_ENABLED.swap(cfg.mining_enabled, Ordering::AcqRel)
@@ -1081,10 +1114,16 @@ async fn main(spawner: Spawner) -> ! {
                         }
                         if fx.clear_price {
                             BTC_PRICE.store(0, Ordering::Relaxed);
+                            if cfg.resolved_coin(USING_BACKUP.load(Ordering::Relaxed)) != prev_coin_cli {
+                                BLOCK_HEIGHT.store(0, Ordering::Relaxed);
+                                FAST_FEE_SAT.store(0, Ordering::Relaxed);
+                            }
                         }
-                        if let Some(bp) = fx.brightness_pct {
+                        if let Some(bp) = fx.brightness_pct
+                            && !(cfg.night_dim && last_night_frac > 0.0)
+                        {
                             BRIGHTNESS_PCT.store(bp as u32, Ordering::Relaxed);
-                            if screen_on {
+                            if screen_on && !display.is_sleeping() {
                                 brightness_dirty = true;
                             }
                         }
@@ -1110,134 +1149,6 @@ async fn main(spawner: Spawner) -> ! {
             } else {
                 break;
             }
-        }
-
-        // Handle extended MQTT remote commands
-        while let Ok(cmd) = PENDING_MQTT_CMD.try_receive() {
-            match cmd {
-                MqttCmd::Identify => IDENTIFY_REQ.store(true, Ordering::Relaxed),
-                MqttCmd::ScreenOn => SCREEN_CMD.store(1, Ordering::Relaxed),
-                MqttCmd::ScreenOff => SCREEN_CMD.store(2, Ordering::Relaxed),
-                MqttCmd::Reboot => REBOOT_REQ.store(true, Ordering::Relaxed),
-                MqttCmd::NightDim(b) => {
-                    cfg.night_dim = b;
-                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
-                }
-                MqttCmd::AutoBrightness(b) => {
-                    cfg.auto_brightness = b;
-                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
-                }
-                MqttCmd::Brightness(b) => {
-                    cfg.auto_brightness = false;
-                    cfg.brightness = b.clamp(1, 100);
-                    BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
-                    if screen_on {
-                        brightness_dirty = true;
-                    }
-                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
-                }
-                MqttCmd::Mining(b) => {
-                    cfg.mining_enabled = b;
-                    snap.mining_enabled = b;
-                    if MINING_ENABLED.swap(b, Ordering::AcqRel) && !b {
-                        abort_hw_mining();
-                    }
-                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
-                }
-            }
-        }
-
-        // Ephemeral web live preview (no flash write; don't wake a sleeping backlight)
-        while let Ok(p) = PENDING_PREVIEW.try_receive() {
-            if let Some(b) = p.brightness {
-                let bp = b.clamp(1, 100);
-                preview.brightness = Some(bp);
-                BRIGHTNESS_PCT.store(bp as u32, Ordering::Relaxed);
-                if screen_on {
-                    brightness_dirty = true;
-                }
-            }
-            if let Some(ac) = p.accent_rgb {
-                preview.accent_rgb = Some(ac & 0x00FF_FFFF);
-                let nc = rgb888_to_rgb565(ac);
-                if nc != snap.accent {
-                    snap.accent = nc;
-                    snap.accent_dim = dim_rgb565(nc);
-                    redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
-                }
-            }
-            if let Some(lc) = p.led_color {
-                preview.led_color = Some(lc & 0x00FF_FFFF);
-            }
-            if let Some(lb) = p.led_brightness {
-                preview.led_brightness = Some(lb.clamp(1, 100));
-            }
-            if let Some(lm) = p.led_mode {
-                preview.led_mode = Some(lm);
-            }
-        }
-
-        // Apply web config patch if received (queued via Channel<Box<ConfigPatch>, 2>)
-        while let Ok(patch) = PENDING_WEB_PATCH.try_receive() {
-            let prev_cur = cfg.currency.clone();
-            let prev_coin = cfg.resolved_coin(USING_BACKUP.load(Ordering::Relaxed));
-            let prev_auto = cfg.auto_brightness;
-            let prev_auto_qnh = cfg.auto_qnh;
-            let prev_lat = cfg.latitude;
-            let prev_lon = cfg.longitude;
-            preview = PreviewPatch::default();
-            let applied = apply_config_patch(&mut cfg, &patch);
-            if !cfg.currency.as_str().eq_ignore_ascii_case(prev_cur.as_str()) {
-                BTC_PRICE.store(0, Ordering::Relaxed);
-            }
-            if cfg.resolved_coin(USING_BACKUP.load(Ordering::Relaxed)) != prev_coin {
-                BTC_PRICE.store(0, Ordering::Relaxed);
-                BLOCK_HEIGHT.store(0, Ordering::Relaxed);
-                FAST_FEE_SAT.store(0, Ordering::Relaxed);
-            }
-            if cfg.auto_qnh
-                && (!prev_auto_qnh
-                    || (cfg.latitude - prev_lat).abs() > 1e-4
-                    || (cfg.longitude - prev_lon).abs() > 1e-4)
-            {
-                ENV_QNH_SYNC_REQ.store(true, Ordering::Release);
-            }
-            if !cfg.auto_brightness
-                && !(cfg.night_dim && last_night_frac > 0.0)
-                && (prev_auto || BRIGHTNESS_PCT.load(Ordering::Relaxed) != cfg.brightness as u32)
-            {
-                BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
-                if screen_on && !display.is_sleeping() {
-                    brightness_dirty = true;
-                }
-            }
-            if applied.any {
-                CONFIG_DIRTY.store(true, Ordering::Relaxed);
-            } else {
-                CFG_GEN.fetch_add(1, Ordering::Release);
-            }
-            if applied.wifi {
-                pending_wifi_reconnect = true;
-            }
-            if applied.ip {
-                pending_ip_reconfig = true;
-            }
-            if applied.pool {
-                POOL_RECONNECT.store(true, Ordering::Relaxed);
-            }
-            if MINING_ENABLED.swap(cfg.mining_enabled, Ordering::AcqRel) && !cfg.mining_enabled {
-                abort_hw_mining();
-            }
-            snap.use_fahrenheit = cfg.use_fahrenheit;
-            snap.mining_enabled = cfg.mining_enabled;
-            snap.env_auto_cycle = cfg.env_auto_cycle;
-            snap.env_cycle_secs = cfg.env_cycle_secs;
-            snap.env_temp_offset = cfg.env_temp_offset;
-            last_cycle = now;
-            info!(
-                "Applied web config patch (any={}, wifi={}, ip={}, pool={})",
-                applied.any, applied.wifi, applied.ip, applied.pool
-            );
         }
 
         // Never contend on SHARED_FLASH while OTA is streaming (prevents WDT starvation)
@@ -1274,7 +1185,7 @@ async fn main(spawner: Spawner) -> ! {
         if !ota_busy && FACTORY_RESET_REQ.load(Ordering::Acquire) {
             clear_boot_loop_guard();
             record_phase(PHASE_REBOOT, snap.uptime_secs);
-            cfg = MinerConfig::default();
+            *cfg = MinerConfig::default();
             let mut fguard = SHARED_FLASH.lock().await;
             if let Some(ref mut flash) = *fguard {
                 let _ = with_flash_paused(|| cyd_miner_rs::config::wipe_and_save_config(flash, &cfg)).await;
@@ -1283,6 +1194,7 @@ async fn main(spawner: Spawner) -> ! {
             quiesce_env_i2c().await;
             Timer::after(Duration::from_millis(60)).await;
             quiesce_env_i2c().await;
+            cyd_miner_rs::hw::clear_rtc_env();
             enter_flash_pause().await;
             software_reset();
         }
@@ -1290,8 +1202,9 @@ async fn main(spawner: Spawner) -> ! {
         // Persist config to flash if updated via CLI, Web, or stats flush
         if !ota_busy && CONFIG_DIRTY.swap(false, Ordering::AcqRel) {
             record_phase(PHASE_FLASH_SAVE, snap.uptime_secs);
+            let cfg_clone = cfg.clone();
             critical_section::with(|cs| {
-                *SHARED_CFG.borrow(cs).borrow_mut() = Some(cfg.clone());
+                *SHARED_CFG.borrow(cs).borrow_mut() = Some(cfg_clone);
             });
             CFG_GEN.fetch_add(1, Ordering::Release);
             let mut fguard = SHARED_FLASH.lock().await;
@@ -1431,8 +1344,8 @@ async fn main(spawner: Spawner) -> ! {
             _ => {}
         }
 
-        // 2-point touchscreen calibration trigger & state machine
-        if TOUCH_CAL_REQ.swap(false, Ordering::AcqRel) {
+        // 2-point touchscreen calibration trigger & state machine (gated while OTA is active)
+        if !ota_busy && ota_prev_pct == 255 && TOUCH_CAL_REQ.swap(false, Ordering::AcqRel) {
             cal_step = 1;
             cal_raw_cur = None;
             cal_started = now;
@@ -1459,15 +1372,145 @@ async fn main(spawner: Spawner) -> ! {
             let _ = draw_touch_cal_target(&mut display, 1, snap.accent);
         }
 
-        // BOOT button + Touch gestures / calibration (polled at 25 Hz to keep Core 0 APB bus quiet for Core 1 SHA)
+        // 25 Hz control & input tick (MQTT/Web/Preview channels + BOOT button + Touch; keeps APB & spinlocks quiet for Core 1 SHA)
         if now.saturating_duration_since(last_touch) >= Duration::from_millis(40) {
             last_touch = now;
+
+            while let Ok(cmd) = PENDING_MQTT_CMD.try_receive() {
+                match cmd {
+                    MqttCmd::Identify => IDENTIFY_REQ.store(true, Ordering::Relaxed),
+                    MqttCmd::ScreenOn => SCREEN_CMD.store(1, Ordering::Relaxed),
+                    MqttCmd::ScreenOff => SCREEN_CMD.store(2, Ordering::Relaxed),
+                    MqttCmd::Reboot => REBOOT_REQ.store(true, Ordering::Relaxed),
+                    MqttCmd::NightDim(b) => {
+                        cfg.night_dim = b;
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                    }
+                    MqttCmd::AutoBrightness(b) => {
+                        cfg.auto_brightness = b;
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                    }
+                    MqttCmd::Brightness(b) => {
+                        cfg.auto_brightness = false;
+                        cfg.brightness = b.clamp(1, 100);
+                        if !(cfg.night_dim && last_night_frac > 0.0) {
+                            BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
+                            if screen_on && !display.is_sleeping() {
+                                brightness_dirty = true;
+                            }
+                        }
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                    }
+                    MqttCmd::Mining(b) => {
+                        cfg.mining_enabled = b;
+                        snap.mining_enabled = b;
+                        if MINING_ENABLED.swap(b, Ordering::AcqRel) && !b {
+                            abort_hw_mining();
+                        }
+                        CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            while let Ok(p) = PENDING_PREVIEW.try_receive() {
+                if let Some(b) = p.brightness {
+                    let bp = b.clamp(1, 100);
+                    preview.brightness = Some(bp);
+                    BRIGHTNESS_PCT.store(bp as u32, Ordering::Relaxed);
+                    if screen_on && !display.is_sleeping() {
+                        brightness_dirty = true;
+                    }
+                }
+                if let Some(ac) = p.accent_rgb {
+                    preview.accent_rgb = Some(ac & 0x00FF_FFFF);
+                    let nc = rgb888_to_rgb565(ac);
+                    if nc != snap.accent {
+                        snap.accent = nc;
+                        snap.accent_dim = dim_rgb565(nc);
+                        redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
+                    }
+                }
+                if let Some(lc) = p.led_color {
+                    preview.led_color = Some(lc & 0x00FF_FFFF);
+                }
+                if let Some(lb) = p.led_brightness {
+                    preview.led_brightness = Some(lb.clamp(1, 100));
+                }
+                if let Some(lm) = p.led_mode {
+                    preview.led_mode = Some(lm);
+                }
+            }
+
+            while let Ok(patch) = PENDING_WEB_PATCH.try_receive() {
+                let prev_cur = cfg.currency.clone();
+                let prev_coin = cfg.resolved_coin(USING_BACKUP.load(Ordering::Relaxed));
+                let prev_auto = cfg.auto_brightness;
+                let prev_auto_qnh = cfg.auto_qnh;
+                let prev_lat = cfg.latitude;
+                let prev_lon = cfg.longitude;
+                preview = PreviewPatch::default();
+                let applied = apply_config_patch(&mut cfg, &patch);
+                if !cfg.currency.as_str().eq_ignore_ascii_case(prev_cur.as_str()) {
+                    BTC_PRICE.store(0, Ordering::Relaxed);
+                }
+                if cfg.resolved_coin(USING_BACKUP.load(Ordering::Relaxed)) != prev_coin {
+                    BTC_PRICE.store(0, Ordering::Relaxed);
+                    BLOCK_HEIGHT.store(0, Ordering::Relaxed);
+                    FAST_FEE_SAT.store(0, Ordering::Relaxed);
+                }
+                if cfg.auto_qnh
+                    && (!prev_auto_qnh
+                        || (cfg.latitude - prev_lat).abs() > 1e-4
+                        || (cfg.longitude - prev_lon).abs() > 1e-4)
+                {
+                    ENV_QNH_SYNC_REQ.store(true, Ordering::Release);
+                }
+                if !cfg.auto_brightness
+                    && !(cfg.night_dim && last_night_frac > 0.0)
+                    && (prev_auto || BRIGHTNESS_PCT.load(Ordering::Relaxed) != cfg.brightness as u32)
+                {
+                    BRIGHTNESS_PCT.store(cfg.brightness as u32, Ordering::Relaxed);
+                    if screen_on && !display.is_sleeping() {
+                        brightness_dirty = true;
+                    }
+                }
+                if applied.any {
+                    CONFIG_DIRTY.store(true, Ordering::Relaxed);
+                } else {
+                    CFG_GEN.fetch_add(1, Ordering::Release);
+                }
+                if applied.wifi {
+                    pending_wifi_reconnect = true;
+                }
+                if applied.ip {
+                    pending_ip_reconfig = true;
+                }
+                if applied.pool {
+                    POOL_RECONNECT.store(true, Ordering::Relaxed);
+                }
+                if MINING_ENABLED.swap(cfg.mining_enabled, Ordering::AcqRel) && !cfg.mining_enabled {
+                    abort_hw_mining();
+                }
+                snap.use_fahrenheit = cfg.use_fahrenheit;
+                snap.mining_enabled = cfg.mining_enabled;
+                snap.env_auto_cycle = cfg.env_auto_cycle;
+                snap.env_cycle_secs = cfg.env_cycle_secs;
+                snap.env_temp_offset = cfg.env_temp_offset;
+                last_cycle = now;
+                info!(
+                    "Applied web config patch (any={}, wifi={}, ip={}, pool={})",
+                    applied.any, applied.wifi, applied.ip, applied.pool
+                );
+            }
+
             let boot_low = boot_btn.is_low();
             if boot_low && !boot_was_low {
                 boot_down_at = Some(now);
                 boot_cal_fired = false;
             } else if boot_low {
                 if !boot_cal_fired
+                    && !ota_busy
+                    && ota_prev_pct == 255
                     && boot_down_at.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
                 {
                     boot_cal_fired = true;
@@ -1647,11 +1690,10 @@ async fn main(spawner: Spawner) -> ! {
                         } else {
                             rate_hist.fill_spark_24(snap.spark_window, &mut snap.history_khs);
                         }
-                        let eh = read_env_history();
-                        let _ = draw_update_diff(&mut display, &snap, prev_snap.as_deref(), &eh);
+                        let _ = draw_update_diff(&mut display, &snap, prev_snap.as_deref(), None);
                         match prev_snap {
                             Some(ref mut p) => (**p).clone_from(&snap),
-                            None => prev_snap = Some(alloc::boxed::Box::new(snap.clone())),
+                            None => prev_snap = Some(snap.clone()),
                         }
                     } else if snap.tab == ScreenTab::Env && ty >= 32 {
                         last_tap_info = None;
@@ -1688,7 +1730,7 @@ async fn main(spawner: Spawner) -> ! {
                             preview.brightness = None;
                             cfg.auto_brightness = !cfg.auto_brightness;
                             snap.auto_brightness = cfg.auto_brightness;
-                            if !cfg.auto_brightness {
+                            if !cfg.auto_brightness && !(cfg.night_dim && last_night_frac > 0.0) {
                                 BRIGHTNESS_PCT.store(cfg.brightness.clamp(1, 100) as u32, Ordering::Relaxed);
                                 brightness_dirty = true;
                             }
@@ -1822,6 +1864,8 @@ async fn main(spawner: Spawner) -> ! {
             let was_inactive = ota_prev_pct == 255;
             ota_prev_pct = ota_pct;
             if ota_pct <= 100 {
+                cal_step = 0;
+                cal_raw_cur = None;
                 last_activity = now;
                 let need_wake =
                     !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0;
@@ -2023,6 +2067,13 @@ async fn main(spawner: Spawner) -> ! {
             let mut flush_stats = false;
             if snap.blocks_found > cfg.blocks_found {
                 cfg.blocks_found = snap.blocks_found;
+                let mut bmsg: String<96> = String::new();
+                let _ = write!(
+                    bmsg,
+                    "{} found a block! (diff {:.2})",
+                    snap.hostname, snap.best_diff
+                );
+                queue_alert("BLOCK FOUND!", &bmsg);
                 flush_stats = true;
             }
             if cur_best > cfg.best_diff && now.saturating_duration_since(last_best_save).as_secs() >= 300 {
@@ -2062,7 +2113,7 @@ async fn main(spawner: Spawner) -> ! {
             } else {
                 0
             };
-            snap.tts_secs = if snap.total_khs > 0.0 && snap.pool_diff > 0.0 {
+            let tts_secs = if snap.total_khs > 0.0 && snap.pool_diff > 0.0 {
                 let est = (snap.pool_diff * 4_294_967.296) / (snap.total_khs as f64);
                 est.clamp(0.0, u32::MAX as f64) as u32
             } else {
@@ -2090,6 +2141,7 @@ async fn main(spawner: Spawner) -> ! {
                 &mac_id,
                 rates,
                 pool_luck_pct,
+                tts_secs,
             );
 
             if now.saturating_duration_since(last_rate_log).as_secs() >= 5 {
@@ -2262,21 +2314,24 @@ async fn main(spawner: Spawner) -> ! {
                             let _ = display.sleep(&mut delay);
                         }
                     } else {
-                        let eh = read_env_history();
+                        let eh = read_env_history_if_needed(&snap);
+                        if let Some(ref h) = eh {
+                            snap.env_spark_sig = ((h.spark_count as u16) << 8) | (h.spark_idx as u16);
+                        }
                         if display.is_sleeping() {
                             let _ = display.wake(&mut delay);
-                            let _ = draw_full(&mut display, &snap, &eh);
+                            let _ = draw_full(&mut display, &snap, eh.as_ref());
                         } else if cycled_full {
-                            let _ = draw_full(&mut display, &snap, &eh);
+                            let _ = draw_full(&mut display, &snap, eh.as_ref());
                         } else {
-                            let _ = draw_update_diff(&mut display, &snap, prev_snap.as_deref(), &eh);
+                            let _ = draw_update_diff(&mut display, &snap, prev_snap.as_deref(), eh.as_ref());
                         }
                         if BRIGHTNESS_PCT.swap(target_pct as u32, Ordering::Relaxed) != target_pct as u32 {
                             let _ = bl_ch.set_duty(target_pct);
                         }
                         match prev_snap {
                             Some(ref mut p) => (**p).clone_from(&snap),
-                            None => prev_snap = Some(alloc::boxed::Box::new(snap.clone())),
+                            None => prev_snap = Some(snap.clone()),
                         }
                     }
                 }

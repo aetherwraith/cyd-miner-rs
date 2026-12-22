@@ -265,7 +265,6 @@ pub fn sha256d(data: &[u8]) -> [u8; 32] {
 #[derive(Clone, Copy)]
 pub struct PreparedHeader {
     pub midstate: [u32; 8],
-    pub header: [u8; 80],
     pub bake: [u32; 15],
 }
 
@@ -310,11 +309,7 @@ impl PreparedHeader {
             .wrapping_add(K[3]);
         bake[14] = bsig0(a[5]).wrapping_add(maj(a[5], a[6], a[7]));
 
-        Self {
-            midstate,
-            header: *header,
-            bake,
-        }
+        Self { midstate, bake }
     }
 }
 
@@ -339,7 +334,9 @@ pub fn mine_chunk_sw(
 ) -> (Option<(u32, [u8; 32])>, u32) {
     let mut tail16 = [0u32; 4];
     let tail_bytes = unsafe { core::slice::from_raw_parts_mut(tail16.as_mut_ptr() as *mut u8, 16) };
-    tail_bytes[0..12].copy_from_slice(&job.header[64..76]);
+    tail_bytes[0..4].copy_from_slice(&job.bake[0].to_be_bytes());
+    tail_bytes[4..8].copy_from_slice(&job.bake[1].to_be_bytes());
+    tail_bytes[8..12].copy_from_slice(&job.bake[2].to_be_bytes());
 
     let end = start_nonce.wrapping_add(count);
     let mut nonce = start_nonce;
@@ -594,7 +591,8 @@ pub fn select_hw_loop(_sha_guard: &mut esp_hal::sha::Sha<'_>) -> &'static str {
     const NAMES: [&str; 3] = ["fast (247c)", "margin (257c)", "wide (317c)"];
     for tier in 0u8..3 {
         let f = active_pl_fn(tier);
-        if pl_selftest_fn(f) || pl_selftest_fn(f) || pl_selftest_fn(f) {
+        // Require 2 consecutive passes so marginal silicon schedules cannot pass by luck.
+        if pl_selftest_fn(f) && pl_selftest_fn(f) {
             HW_LOOP_TIER.store(tier, Ordering::Relaxed);
             return NAMES[tier as usize];
         }

@@ -377,8 +377,9 @@ pub fn parse_legacy_config_json(body: &str) -> Option<(MinerConfig, bool)> {
 
     if let Some(raw_wpw) = crate::json_str(body, &["webPassword", "webPass", "webpass", "WebPassword"]) {
         let s: String<32> = unescape_json_str(raw_wpw);
-        if !s.trim_ascii().is_empty() && !is_masked_secret(&s) && s.as_str() != "MineYourCoins" {
-            cfg.auth_pass = s;
+        let t = s.trim_ascii();
+        if !t.is_empty() && !is_masked_secret(t) && t != "MineYourCoins" {
+            cfg.auth_pass = crate::hstr(t);
             cfg.auth_enabled = true;
         }
     }
@@ -936,7 +937,7 @@ pub fn scan_nvs_altitemp_and_wifi<F: FlashRead>(
         pages[valid_count] = (seq, p_idx as u8);
         valid_count += 1;
         walk_nvs_written_items(page, |item, _| {
-            if item[0] == 0 && item[1] == NVS_TYPE_U8 && item[2] == 1 && nvs_item_crc_valid(item) {
+            if item[0] == 0 && item[1] == NVS_TYPE_U8 && item[2] == 1 {
                 let ns_name = cstr_bytes(&item[8..24]);
                 if ns_name == b"nvs.net80211" {
                     wifi_ns = Some(item[24]);

@@ -184,19 +184,43 @@ const HA_ENTITIES: &[HaEntity] = &[
 ];
 
 const HA_ENV_BASIC_ENTITIES: &[HaEntity] = &[
-    ("sensor", "env_temp_c", "Room Temperature", "{{ value_json.env_temp_c }}", "°C", "temperature", "measurement", ""),
-    ("sensor", "env_pressure", "Barometric Pressure", "{{ value_json.env_pressure_hpa }}", "hPa", "atmospheric_pressure", "measurement", ""),
-    ("sensor", "env_altitude", "Pressure Altitude", "{{ value_json.env_altitude_m }}", "m", "", "measurement", ""),
+    ("sensor", "env_temp_c", "Room Temperature", "{{ value_json.env_temp_c | default(none) }}", "°C", "temperature", "measurement", ""),
+    ("sensor", "env_pressure", "Barometric Pressure", "{{ value_json.env_pressure_hpa | default(none) }}", "hPa", "atmospheric_pressure", "measurement", ""),
+    ("sensor", "env_altitude", "Pressure Altitude", "{{ value_json.env_altitude_m | default(none) }}", "m", "", "measurement", ""),
 ];
 
 const HA_ENV_HUM_ENTITIES: &[HaEntity] = &[
-    ("sensor", "env_humidity", "Room Humidity", "{{ value_json.env_humidity }}", "%", "humidity", "measurement", ""),
+    ("sensor", "env_humidity", "Room Humidity", "{{ value_json.env_humidity | default(none) }}", "%", "humidity", "measurement", ""),
 ];
 
 const HA_ENV_GAS_ENTITIES: &[HaEntity] = &[
-    ("sensor", "env_gas", "VOC Gas Resistance", "{{ value_json.env_gas_kohm }}", "kOhm", "", "measurement", ""),
-    ("sensor", "env_iaq", "Air Quality Score", "{{ value_json.env_iaq }}", "", "", "measurement", ""),
+    ("sensor", "env_gas", "VOC Gas Resistance", "{{ value_json.env_gas_kohm | default(none) }}", "kOhm", "", "measurement", ""),
+    ("sensor", "env_iaq", "Air Quality Score", "{{ value_json.env_iaq | default(none) }}", "", "", "measurement", ""),
 ];
+
+async fn publish_ha_env_entities(
+    sock: &mut TcpSocket<'_>,
+    node_id: &str,
+    base_topic: &str,
+    kind: crate::env::SensorKind,
+    topic_buf: &mut String<80>,
+    payload_buf: &mut String<704>,
+) -> bool {
+    if !publish_ha_entities(sock, node_id, base_topic, HA_ENV_BASIC_ENTITIES, topic_buf, payload_buf).await {
+        return false;
+    }
+    if kind.has_humidity()
+        && !publish_ha_entities(sock, node_id, base_topic, HA_ENV_HUM_ENTITIES, topic_buf, payload_buf).await
+    {
+        return false;
+    }
+    if kind.has_gas()
+        && !publish_ha_entities(sock, node_id, base_topic, HA_ENV_GAS_ENTITIES, topic_buf, payload_buf).await
+    {
+        return false;
+    }
+    true
+}
 
 async fn publish_ha_entities(
     sock: &mut TcpSocket<'_>,
@@ -270,20 +294,23 @@ where
     M: Fn() -> Option<MqttConnCfg>,
     G: FnMut(MqttCmd),
 {
+    let mut fail_backoff_s: u64 = 5;
     loop {
         if !stack.is_link_up() {
+            fail_backoff_s = 5;
             Timer::after(Duration::from_secs(2)).await;
             continue;
         }
         stack.wait_config_up().await;
 
         let Some(conn_cfg) = get_conn() else {
+            fail_backoff_s = 5;
             Timer::after(Duration::from_secs(5)).await;
             continue;
         };
 
         // Heap-box active MQTT session so disabled MQTT uses ~0 B of static .bss.
-        let delay_s = alloc::boxed::Box::pin(run_mqtt_session(
+        let connected = alloc::boxed::Box::pin(run_mqtt_session(
             stack,
             conn_cfg,
             &get_cfg_gen,
@@ -292,6 +319,14 @@ where
             &mut on_cmd,
         ))
         .await;
+        let delay_s = if connected {
+            fail_backoff_s = 5;
+            5
+        } else {
+            let d = fail_backoff_s;
+            fail_backoff_s = (fail_backoff_s * 2).min(60);
+            d
+        };
         Timer::after(Duration::from_secs(delay_s)).await;
     }
 }
@@ -303,7 +338,7 @@ async fn run_mqtt_session<K, F, M, G>(
     get_tel: &F,
     get_conn: &M,
     on_cmd: &mut G,
-) -> u64
+) -> bool
 where
     K: Fn() -> u32,
     F: Fn() -> WebTelemetry,
@@ -316,7 +351,7 @@ where
     )
     .await
     else {
-        return 10;
+        return false;
     };
 
     let mut rx_buf = [0u8; 512];
@@ -335,7 +370,7 @@ where
     .await
     {
         Ok(Ok(())) => {}
-        _ => return 10,
+        _ => return false,
     }
 
     let host_name = conn_cfg.hostname.as_str();
@@ -364,10 +399,10 @@ where
         &conn_cfg.pass,
         &mut rx_stream,
     ) else {
-        return 10;
+        return false;
     };
     if sock.write_all(&rx_stream[..n_conn]).await.is_err() {
-        return 5;
+        return false;
     }
 
     // Accumulate 4-byte CONNACK cleanly across fragmented TCP reads.
@@ -384,15 +419,19 @@ where
         }
     }
     if !(rx_len == 4 && rx_stream[0] == 0x20 && rx_stream[1] == 0x02 && rx_stream[3] == 0x00) {
-        warn!("MQTT CONNACK failed");
-        return 10;
+        if rx_len == 4 && rx_stream[0] == 0x20 {
+            warn!("MQTT CONNACK rejected (rc={})", rx_stream[3]);
+        } else {
+            warn!("MQTT CONNACK failed (len={})", rx_len);
+        }
+        return false;
     }
     rx_len = 0;
     info!("MQTT connected to {}:{}", conn_cfg.host, conn_cfg.port);
 
     let mut last_cfg_gen = get_cfg_gen();
     if !stream_publish(&mut sock, &topic_buf, b"online", true).await {
-        return 5;
+        return true;
     }
     if !publish_ha_entities(
         &mut sock,
@@ -404,7 +443,7 @@ where
     )
     .await
     {
-        return 5;
+        return true;
     }
     let mut published_env_kind = crate::env::SensorKind::None;
 
@@ -413,12 +452,12 @@ where
     if let Some(n_sub) = build_subscribe(1, &topic_buf, &mut rx_stream)
         && sock.write_all(&rx_stream[..n_sub]).await.is_err()
     {
-        return 5;
+        return true;
     }
     if let Some(n_sub) = build_subscribe(2, "homeassistant/status", &mut rx_stream)
         && sock.write_all(&rx_stream[..n_sub]).await.is_err()
     {
-        return 5;
+        return true;
     }
 
     let mut last_pub: Option<Instant> = None;
@@ -457,41 +496,15 @@ where
                 }
             };
             if cur_env_kind != crate::env::SensorKind::None && cur_env_kind != published_env_kind {
-                if !publish_ha_entities(
+                if !publish_ha_env_entities(
                     &mut sock,
                     host_name,
                     base_topic,
-                    HA_ENV_BASIC_ENTITIES,
+                    cur_env_kind,
                     &mut topic_buf,
                     &mut payload_buf,
                 )
                 .await
-                {
-                    break;
-                }
-                if cur_env_kind.has_humidity()
-                    && !publish_ha_entities(
-                        &mut sock,
-                        host_name,
-                        base_topic,
-                        HA_ENV_HUM_ENTITIES,
-                        &mut topic_buf,
-                        &mut payload_buf,
-                    )
-                    .await
-                {
-                    break;
-                }
-                if cur_env_kind.has_gas()
-                    && !publish_ha_entities(
-                        &mut sock,
-                        host_name,
-                        base_topic,
-                        HA_ENV_GAS_ENTITIES,
-                        &mut topic_buf,
-                        &mut payload_buf,
-                    )
-                    .await
                 {
                     break;
                 }
@@ -651,19 +664,16 @@ where
                                     if !retained && cmd.eq_ignore_ascii_case("online") {
                                         ha_birth = true;
                                     }
-                                } else if pub_topic.strip_prefix(base_topic) == Some("/cmd") {
+                                } else if !retained && pub_topic.strip_prefix(base_topic) == Some("/cmd") {
+                                    // Never execute retained /cmd messages on reconnect (prevents stale overrides & flash wear).
                                     if cmd.eq_ignore_ascii_case("identify") {
-                                        if !retained {
-                                            on_cmd(MqttCmd::Identify);
-                                        }
+                                        on_cmd(MqttCmd::Identify);
                                     } else if cmd.eq_ignore_ascii_case("screen_off") {
                                         on_cmd(MqttCmd::ScreenOff);
                                     } else if cmd.eq_ignore_ascii_case("screen_on") {
                                         on_cmd(MqttCmd::ScreenOn);
                                     } else if cmd.eq_ignore_ascii_case("reboot") {
-                                        if !retained {
-                                            on_cmd(MqttCmd::Reboot);
-                                        }
+                                        on_cmd(MqttCmd::Reboot);
                                     } else if let Some(val) =
                                         crate::strip_prefix_ascii_case(cmd, "night_dim:")
                                         && let Some(b) = crate::parse_bool_flag(val)
@@ -719,5 +729,5 @@ where
             Err(_) => {}
         }
     }
-    5
+    true
 }

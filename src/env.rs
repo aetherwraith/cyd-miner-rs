@@ -515,10 +515,10 @@ impl Bme68xCalib {
         let var2 = var1 * (1.0 + K1[r] / 100.0);
         let var3 = 1.0 + K2[r] / 100.0;
         let denom = var3 * 0.000_000_125 * ((1u32 << r) as f32) * ((((gas_adc as f32) - 512.0) / var2) + 1.0);
-        if denom <= 0.0 {
+        if !denom.is_finite() || denom <= 1e-12 {
             0.0
         } else {
-            (1.0 / denom) / 1000.0
+            ((1.0 / denom) / 1000.0).min(99_999.9)
         }
     }
 
@@ -710,10 +710,10 @@ async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSenso
             }
             0x60 | 0x58 => {
                 let is_bme = id[0] == 0x60;
-                if is_bme {
-                    let _ = i2c.write_async(addr, &[0xE0, 0xB6]).await;
-                    Timer::after(Duration::from_millis(10)).await;
-                }
+                // Soft-reset both BME280 and BMP280 so config (0xF5) writes always take effect (Sleep mode)
+                // and NVM calibration is freshly loaded.
+                let _ = i2c.write_async(addr, &[0xE0, 0xB6]).await;
+                Timer::after(Duration::from_millis(10)).await;
                 let mut raw = [0u8; 24];
                 if i2c.write_read_async(addr, &[0x88], &mut raw).await.is_err() {
                     continue;
@@ -735,9 +735,10 @@ async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSenso
                 } else {
                     None
                 };
-                // Normal mode: osrs_t=2x, osrs_p=16x, standby=500ms, filter=16x
-                if i2c.write_async(addr, &[0xF5, (0x04 << 5) | (0x04 << 2)]).await.is_err()
-                    || i2c.write_async(addr, &[0xF4, (0x02 << 5) | (0x05 << 2) | 0x03]).await.is_err()
+                // Sleep mode with IIR filter=16x; each 2s loop iteration triggers a single Forced conversion
+                // (cuts sensor self-heating ~4x vs 2 Hz continuous Normal mode and avoids unready 0x80000 reads).
+                if i2c.write_async(addr, &[0xF5, 0x04 << 2]).await.is_err()
+                    || i2c.write_async(addr, &[0xF4, (0x02 << 5) | (0x05 << 2)]).await.is_err()
                 {
                     continue;
                 }
@@ -1118,9 +1119,11 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
         // Optional Open-Meteo QNH sync (after first sample so telemetry appears immediately)
         let manual_qnh = take_qnh_req();
         let net_ready = stack.is_link_up() && stack.config_v4().is_some();
+        let has_coords = lat != 0.0 || lon != 0.0;
         let qnh_due = manual_qnh
             || (snap.sample_count > 0
                 && auto_qnh
+                && has_coords
                 && net_ready
                 && last_qnh_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(qnh_retry_secs)));
         if qnh_due && net_ready && !is_paused() {
@@ -1235,24 +1238,71 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                     }
                 }
                 ActiveSensor::Bmx280 { addr, calib, hum } => {
-                    let mut buf = [0u8; 8];
-                    let n = if hum.is_some() { 8 } else { 6 };
-                    let ok = {
+                    // Trigger single Forced conversion: osrs_t=2x, osrs_p=16x, mode=forced (0x01)
+                    let trig_ok = {
                         let _busy = I2cBusyGuard::enter();
-                        i2c.write_read_async(*addr, &[0xF7], &mut buf[..n]).await.is_ok()
+                        i2c.write_async(*addr, &[0xF4, (0x02 << 5) | (0x05 << 2) | 0x01])
+                            .await
+                            .is_ok()
                     };
-                    if ok {
-                        let adc_p = (((buf[0] as u32) << 12) | ((buf[1] as u32) << 4) | ((buf[2] as u32) >> 4)) as i32;
-                        let adc_t = (((buf[3] as u32) << 12) | ((buf[4] as u32) << 4) | ((buf[5] as u32) >> 4)) as i32;
-                        let raw_t = calib.calc_temp(adc_t);
-                        let pres = calib.calc_pressure_hpa(adc_p);
-                        let rh = if let Some(hc) = hum {
-                            let adc_h = ((buf[6] as u16) << 8) | (buf[7] as u16);
-                            hc.calc_humidity(adc_h, calib.t_fine)
+                    if trig_ok {
+                        // Max conversion time for osrs_t=2x, osrs_p=16x, osrs_h=2x is ~48 ms; wait 50 ms then poll status (0xF3).
+                        Timer::after(Duration::from_millis(50)).await;
+                        let mut ready = false;
+                        for poll in 0..6u8 {
+                            if is_paused() {
+                                break;
+                            }
+                            if poll > 0 {
+                                Timer::after(Duration::from_millis(10)).await;
+                            }
+                            let mut st = [0u8; 1];
+                            let ok = {
+                                let _busy = I2cBusyGuard::enter();
+                                i2c.write_read_async(*addr, &[0xF3], &mut st).await.is_ok()
+                            };
+                            if ok && (st[0] & 0x08) == 0 {
+                                ready = true;
+                                break;
+                            }
+                        }
+                        if ready && !is_paused() {
+                            let mut buf = [0u8; 8];
+                            let n = if hum.is_some() { 8 } else { 6 };
+                            let ok = {
+                                let _busy = I2cBusyGuard::enter();
+                                i2c.write_read_async(*addr, &[0xF7], &mut buf[..n]).await.is_ok()
+                            };
+                            if ok {
+                                let adc_p = (((buf[0] as u32) << 12) | ((buf[1] as u32) << 4) | ((buf[2] as u32) >> 4)) as i32;
+                                let adc_t = (((buf[3] as u32) << 12) | ((buf[4] as u32) << 4) | ((buf[5] as u32) >> 4)) as i32;
+                                let adc_h = if hum.is_some() {
+                                    ((buf[6] as u16) << 8) | (buf[7] as u16)
+                                } else {
+                                    0
+                                };
+                                // Reject Bosch reset/unready sentinels (0x80000 for T/P, 0x8000 for H).
+                                if adc_t == 0x80000
+                                    || adc_p == 0x80000
+                                    || (hum.is_some() && adc_h == 0x8000)
+                                {
+                                    None
+                                } else {
+                                    let raw_t = calib.calc_temp(adc_t);
+                                    let pres = calib.calc_pressure_hpa(adc_p);
+                                    let rh = if let Some(hc) = hum {
+                                        hc.calc_humidity(adc_h, calib.t_fine)
+                                    } else {
+                                        0.0
+                                    };
+                                    Some((raw_t, pres, rh, 0.0))
+                                }
+                            } else {
+                                None
+                            }
                         } else {
-                            0.0
-                        };
-                        Some((raw_t, pres, rh, 0.0))
+                            None
+                        }
                     } else {
                         None
                     }
@@ -1289,8 +1339,13 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             snap.qnh_synced = use_live;
             snap.altitude_m = calculate_altitude_m(pres, qnh);
             snap.humidity_pct = hum;
+            let gas_kohm = if gas_kohm.is_finite() && gas_kohm >= 0.0 {
+                gas_kohm.min(99_999.9)
+            } else {
+                snap.gas_kohm
+            };
             snap.gas_kohm = gas_kohm;
-            if snap.sensor.has_gas() && gas_kohm > 1.0 && gas_kohm.is_finite() {
+            if snap.sensor.has_gas() && gas_kohm > 1.0 {
                 if voc_baseline < 5.0 {
                     voc_baseline = gas_kohm.max(25.0);
                 } else if gas_kohm > voc_baseline {

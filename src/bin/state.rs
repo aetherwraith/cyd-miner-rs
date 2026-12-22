@@ -92,13 +92,16 @@ pub static HW_STALLS: AtomicU32 = AtomicU32::new(0);
 pub static STATS_RESET_REQ: AtomicBool = AtomicBool::new(false);
 pub static CORE1_RESET_BEST: AtomicBool = AtomicBool::new(false);
 
-pub static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, String<512>> = Mutex::new(String::new());
+pub static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, Option<alloc::boxed::Box<String<512>>>> =
+    Mutex::new(None);
 pub static OTA_SLOT: Mutex<CriticalSectionRawMutex, &'static str> = Mutex::new("factory");
 pub static SHARED_FLASH: Mutex<CriticalSectionRawMutex, Option<Flash<'static, Blocking>>> =
     Mutex::new(None);
 pub static PENDING_MQTT_CMD: Channel<CriticalSectionRawMutex, MqttCmd, 4> = Channel::new();
-pub static SHARED_CFG: CsMutex<RefCell<Option<MinerConfig>>> = CsMutex::new(RefCell::new(None));
-pub static SHARED_TELEMETRY: CsMutex<RefCell<Option<WebTelemetry>>> = CsMutex::new(RefCell::new(None));
+pub static SHARED_CFG: CsMutex<RefCell<Option<alloc::boxed::Box<MinerConfig>>>> =
+    CsMutex::new(RefCell::new(None));
+pub static SHARED_TELEMETRY: CsMutex<RefCell<Option<alloc::boxed::Box<WebTelemetry>>>> =
+    CsMutex::new(RefCell::new(None));
 pub static SHARED_HISTORY: CsMutex<RefCell<HistorySnapshot>> = CsMutex::new(RefCell::new(HistorySnapshot {
     rate_1m: [0; 60],
     temp_1m: [0; 60],
@@ -121,13 +124,19 @@ pub static SHARE_QUEUE: CsMutex<RefCell<Vec<ShareSubmit, 4>>> = CsMutex::new(Ref
 pub static SHARE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static UDP_CELEBRATE_SIG: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static UDP_CELEBRATE_BLOCK: AtomicBool = AtomicBool::new(false);
-pub static ALERT_QUEUE: Channel<CriticalSectionRawMutex, (String<32>, String<96>), 4> =
-    Channel::new();
+pub static ALERT_QUEUE: Channel<
+    CriticalSectionRawMutex,
+    alloc::boxed::Box<(String<32>, String<96>)>,
+    4,
+> = Channel::new();
 
 pub fn queue_alert(title: &str, body: &str) {
     let enabled = with_config(|c| !c.alert_url.is_empty());
     if enabled {
-        let _ = ALERT_QUEUE.try_send((cyd_miner_rs::hstr(title), cyd_miner_rs::hstr(body)));
+        let _ = ALERT_QUEUE.try_send(alloc::boxed::Box::new((
+            cyd_miner_rs::hstr(title),
+            cyd_miner_rs::hstr(body),
+        )));
     }
 }
 pub static SHARED_ENV: CsMutex<RefCell<EnvSnapshot>> = CsMutex::new(RefCell::new(EnvSnapshot::new()));
@@ -146,15 +155,33 @@ pub const fn disp_rotation(flip: bool) -> Rotation {
 }
 
 pub fn build_sta_v4(cfg: &MinerConfig) -> embassy_net::ConfigV4 {
-    if let Ok(ip) = cfg.static_ip.trim().parse::<embassy_net::Ipv4Address>() {
-        let prefix = cyd_miner_rs::mask_to_prefix(&cfg.static_mask).unwrap_or(24);
-        let gateway = cfg.static_gw.trim().parse::<embassy_net::Ipv4Address>().ok();
+    let ip_s = cfg.static_ip.trim_ascii();
+    if !ip_s.is_empty()
+        && ip_s != "0.0.0.0"
+        && !ip_s.starts_with("127.")
+        && cyd_miner_rs::is_valid_ipv4(ip_s)
+        && let Ok(ip) = ip_s.parse::<embassy_net::Ipv4Address>()
+    {
+        let prefix = cyd_miner_rs::mask_to_prefix(&cfg.static_mask)
+            .filter(|&p| (1..=30).contains(&p))
+            .unwrap_or(24);
+        let gw_s = cfg.static_gw.trim_ascii();
+        let gateway = if !gw_s.is_empty() && gw_s != "0.0.0.0" && !gw_s.starts_with("127.") {
+            gw_s.parse::<embassy_net::Ipv4Address>().ok()
+        } else {
+            None
+        };
         let mut static_cfg = embassy_net::StaticConfigV4 {
             address: embassy_net::Ipv4Cidr::new(ip, prefix),
             gateway,
             dns_servers: Default::default(),
         };
-        if let Ok(d) = cfg.static_dns.trim().parse::<embassy_net::Ipv4Address>() {
+        let dns_s = cfg.static_dns.trim_ascii();
+        if !dns_s.is_empty()
+            && dns_s != "0.0.0.0"
+            && !dns_s.starts_with("127.")
+            && let Ok(d) = dns_s.parse::<embassy_net::Ipv4Address>()
+        {
             let _ = static_cfg.dns_servers.push(d);
         } else if let Some(gw) = gateway {
             let _ = static_cfg.dns_servers.push(gw);
@@ -219,17 +246,11 @@ pub fn update_best_diff(hash: &[u8; 32]) -> f64 {
 pub fn maybe_queue_share(work: &PreparedWork, nonce: u32, version_bits: Option<u32>, hash: &[u8; 32]) {
     let diff = update_best_diff(hash);
     if hash_meets_nbits(hash, &work.nbits) {
+        // Keep Core 1's 4 KB stack free of float formatting/heap allocs; Core 0 emits the webhook alert.
         BLOCKS_FOUND.fetch_add(1, Ordering::AcqRel);
         BLOCK_FOUND_FLASH.store(true, Ordering::Release);
         UDP_CELEBRATE_BLOCK.store(true, Ordering::Release);
         UDP_CELEBRATE_SIG.signal(());
-        let host = with_config(|c| c.resolved_hostname());
-        let mut bmsg: String<96> = String::new();
-        let _ = core::fmt::write(
-            &mut bmsg,
-            format_args!("{} found a block! (diff {:.2})", host, diff),
-        );
-        queue_alert("BLOCK FOUND!", &bmsg);
     }
     if POOL_CONNECTED.load(Ordering::Relaxed) && diff >= work.pool_diff {
         let pushed = critical_section::with(|cs| {
@@ -256,12 +277,13 @@ pub fn maybe_queue_share(work: &PreparedWork, nonce: u32, version_bits: Option<u
 pub fn with_config<R>(f: impl FnOnce(&MinerConfig) -> R) -> R {
     critical_section::with(|cs| {
         let g = SHARED_CFG.borrow(cs).borrow();
-        f(g.as_ref().expect("cfg init"))
+        f(g.as_deref().expect("cfg init"))
     })
 }
 
 pub fn read_telemetry() -> WebTelemetry {
-    critical_section::with(|cs| SHARED_TELEMETRY.borrow(cs).borrow().clone()).unwrap_or_default()
+    critical_section::with(|cs| SHARED_TELEMETRY.borrow(cs).borrow().as_deref().cloned())
+        .unwrap_or_default()
 }
 
 pub fn read_config() -> MinerConfig {
@@ -306,12 +328,9 @@ pub fn read_env_history() -> EnvHistory {
 pub fn read_scan_json() -> String<512> {
     WIFI_SCAN_JSON
         .try_lock()
-        .map(|g| {
-            if g.is_empty() {
-                cyd_miner_rs::hstr("[]")
-            } else {
-                g.clone()
-            }
+        .map(|g| match g.as_deref() {
+            Some(s) if !s.is_empty() => s.clone(),
+            _ => cyd_miner_rs::hstr("[]"),
         })
         .unwrap_or_else(|_| cyd_miner_rs::hstr("[]"))
 }

@@ -268,6 +268,7 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                     let htype = b.pkt[1];
                     let hlen = b.pkt[2];
                     let xid = [b.pkt[4], b.pkt[5], b.pkt[6], b.pkt[7]];
+                    let flags = [b.pkt[10], b.pkt[11]];
                     let mut chaddr = [0u8; 16];
                     chaddr.copy_from_slice(&b.pkt[28..44]);
 
@@ -276,9 +277,9 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                     b.pkt[1] = htype;
                     b.pkt[2] = hlen;
                     b.pkt[4..8].copy_from_slice(&xid);
-                    b.pkt[10..12].copy_from_slice(&[0x80, 0x00]); // Broadcast flag
-                    if is_inform {
-                        b.pkt[12..16].copy_from_slice(&ciaddr); // RFC 2131 §4.3.5 preserve ciaddr
+                    b.pkt[10..12].copy_from_slice(&flags); // RFC 2131 §4.1 echo client flags
+                    if is_inform || (!nak && ciaddr != [0u8; 4]) {
+                        b.pkt[12..16].copy_from_slice(&ciaddr); // RFC 2131 §4.3.5 / Table 3 preserve ciaddr
                     }
                     b.pkt[16..20].copy_from_slice(&yiaddr);
                     if !nak {
@@ -329,8 +330,12 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                     p += 1;
 
                     let tx_len = p.max(300); // Pad to 300 B BOOTP minimum
-                    let bcast = embassy_net::Ipv4Address::new(255, 255, 255, 255);
-                    let _ = sock.send_to(&b.pkt[..tx_len], (bcast, 68)).await;
+                    let dst_ip = if is_inform && ciaddr != [0u8; 4] {
+                        embassy_net::Ipv4Address::new(ciaddr[0], ciaddr[1], ciaddr[2], ciaddr[3])
+                    } else {
+                        embassy_net::Ipv4Address::new(255, 255, 255, 255)
+                    };
+                    let _ = sock.send_to(&b.pkt[..tx_len], (dst_ip, 68)).await;
                 }
                 Ok(Err(embassy_net::udp::RecvError::Truncated)) => continue,
                 _ => {}

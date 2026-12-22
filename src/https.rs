@@ -126,6 +126,31 @@ pub fn parse_http_url<'a>(url: &'a str) -> Result<ParsedHttpUrl<'a>, &'static st
     })
 }
 
+/// Format an HTTP/1.1 `GET` request into `req`, with optional `Range: bytes=<start>-`.
+fn write_http_get_inner(
+    req: &mut dyn Write,
+    hdr_host: &str,
+    path: &str,
+    prepend_slash: bool,
+    keep_alive: bool,
+    range_start: Option<u32>,
+) -> core::fmt::Result {
+    let slash = if prepend_slash { "/" } else { "" };
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    write!(
+        req,
+        "GET {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cyd-miner-rs/{}\r\nAccept-Encoding: identity\r\n",
+        slash,
+        path,
+        hdr_host,
+        env!("CARGO_PKG_VERSION"),
+    )?;
+    if let Some(off) = range_start {
+        write!(req, "Range: bytes={}-\r\n", off)?;
+    }
+    write!(req, "Connection: {}\r\n\r\n", conn)
+}
+
 /// Format an HTTP/1.1 `GET` request into `req`.
 pub fn write_http_get(
     req: &mut dyn Write,
@@ -134,17 +159,7 @@ pub fn write_http_get(
     prepend_slash: bool,
     keep_alive: bool,
 ) -> core::fmt::Result {
-    let slash = if prepend_slash { "/" } else { "" };
-    let conn = if keep_alive { "keep-alive" } else { "close" };
-    write!(
-        req,
-        "GET {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cyd-miner-rs/{}\r\nAccept-Encoding: identity\r\nConnection: {}\r\n\r\n",
-        slash,
-        path,
-        hdr_host,
-        env!("CARGO_PKG_VERSION"),
-        conn
-    )
+    write_http_get_inner(req, hdr_host, path, prepend_slash, keep_alive, None)
 }
 
 /// Format an HTTP/1.1 `GET` request from a `ParsedHttpUrl`, with optional `Range: bytes=<start>-`.
@@ -154,21 +169,7 @@ pub fn write_get_request_range(
     keep_alive: bool,
     range_start: Option<u32>,
 ) -> core::fmt::Result {
-    let hdr_host = u.header_host();
-    let slash = if u.prepend_slash { "/" } else { "" };
-    let conn = if keep_alive { "keep-alive" } else { "close" };
-    write!(
-        req,
-        "GET {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cyd-miner-rs/{}\r\nAccept-Encoding: identity\r\n",
-        slash,
-        u.path,
-        hdr_host,
-        env!("CARGO_PKG_VERSION"),
-    )?;
-    if let Some(off) = range_start {
-        write!(req, "Range: bytes={}-\r\n", off)?;
-    }
-    write!(req, "Connection: {}\r\n\r\n", conn)
+    write_http_get_inner(req, u.header_host(), u.path, u.prepend_slash, keep_alive, range_start)
 }
 
 /// Format an HTTP/1.1 `GET` request from a `ParsedHttpUrl`.
@@ -298,6 +299,7 @@ pub async fn read_http_head<R: AsyncRead>(
         close_conn: false,
         location_overflow: false,
     };
+    let mut interim_skips = 0u8;
     let mut hdr_lines = 0u16;
     let mut total_bytes = 0usize;
     let mut line_key = [0u8; 32];
@@ -319,6 +321,27 @@ pub async fn read_http_head<R: AsyncRead>(
         }
         if b == b'\n' {
             if line_chars == 0 {
+                // Skip RFC 9110 1xx interim responses (e.g. 100 Continue, 103 Early Hints).
+                if (100..200).contains(&head.status) && interim_skips < 4 {
+                    interim_skips += 1;
+                    head = HttpHead {
+                        status: 0,
+                        content_length: None,
+                        content_range_start: None,
+                        chunked: false,
+                        close_conn: false,
+                        location_overflow: false,
+                    };
+                    if let Some(loc) = loc_out.as_deref_mut() {
+                        loc.clear();
+                    }
+                    hdr_lines = 0;
+                    key_len = 0;
+                    val_len = 0;
+                    saw_colon = false;
+                    is_loc_hdr = false;
+                    continue;
+                }
                 break;
             }
             if hdr_lines == 0 {
@@ -341,7 +364,9 @@ pub async fn read_http_head<R: AsyncRead>(
                 let kt = k.trim_ascii();
                 let vt = v.trim_ascii();
                 if kt.eq_ignore_ascii_case("content-length") {
-                    head.content_length = vt.parse::<usize>().ok();
+                    if let Ok(cl) = vt.parse::<usize>() {
+                        head.content_length = Some(cl);
+                    }
                 } else if kt.eq_ignore_ascii_case("content-range") {
                     if let Some(after_bytes) = crate::strip_prefix_ascii_case(vt, "bytes ")
                         && let Some((start_s, _)) = after_bytes.trim_ascii().split_once('-')
@@ -681,7 +706,22 @@ pub async fn https_get_many(
         log::warn!("TLS {}: DNS failed/timeout", host);
         return;
     };
+    https_get_many_ip(stack, host, ip, paths, tls_rx, tls_tx, body_buf, on_resp).await;
+}
 
+/// Same as `https_get_many` with a pre-resolved `IpAddress` so callers can perform DNS before
+/// locking `TLS_GATE`, asserting `TLS_ACTIVE`, and allocating 17.6 KB TLS buffers.
+#[allow(clippy::too_many_arguments)]
+pub async fn https_get_many_ip(
+    stack: Stack<'static>,
+    host: &str,
+    ip: embassy_net::IpAddress,
+    paths: &[&str],
+    tls_rx: &mut [u8],
+    tls_tx: &mut [u8],
+    body_buf: &mut [u8],
+    on_resp: &mut dyn FnMut(usize, &str),
+) {
     let Some(mut rx_buf) = try_alloc_vec(2048, 0u8) else {
         return;
     };

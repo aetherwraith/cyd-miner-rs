@@ -859,6 +859,12 @@ fn read_verified_slot<'a>(
     Some((seq, s))
 }
 
+/// Validate WPA2 passphrase length: empty (open AP) or 8..=64 bytes (64 hex PMK / 8..=63 ASCII).
+pub fn is_valid_wifi_pw(pw: &str) -> bool {
+    pw.is_empty() || (8..=64).contains(&pw.len())
+}
+
+#[inline(never)]
 pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
     {
         let mut words = [0u32; CONFIG_BUF_WORDS];

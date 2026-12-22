@@ -2,8 +2,8 @@
 //! plus lightweight outbound webhook alerts (`ntfy.sh` / Discord / custom HTTP(S)).
 
 use crate::https::{
-    BufferedStream, alloc_tls_bufs, http_get_many, https_get_many, open_tcp_with_timeout, open_tls,
-    parse_http_url, read_http_head, send_all, try_alloc_vec,
+    BufferedStream, alloc_tls_bufs, http_get_many, https_get_many_ip, open_tcp_with_timeout,
+    open_tls, parse_http_url, read_http_head, send_all, try_alloc_vec,
 };
 use core::fmt::Write;
 use embassy_net::Stack;
@@ -54,6 +54,16 @@ async fn gated_https_get_many<P: Fn() -> bool>(
     if is_paused() {
         return false;
     }
+    // Resolve DNS before locking TLS_GATE, throttling Core 0 mining, or allocating 17.6 KB TLS buffers.
+    let Ok(Some(ip)) =
+        embassy_time::with_timeout(Duration::from_secs(5), crate::resolve_host(stack, host)).await
+    else {
+        warn!("TLS {}: DNS failed/timeout", host);
+        return true;
+    };
+    if is_paused() {
+        return false;
+    }
     let _gate = crate::TLS_GATE.lock().await;
     if is_paused() {
         return false;
@@ -62,7 +72,7 @@ async fn gated_https_get_many<P: Fn() -> bool>(
     let Some((mut tls_rx, mut tls_tx)) = alloc_tls_bufs() else {
         return false;
     };
-    https_get_many(stack, host, paths, &mut tls_rx, &mut tls_tx, resp_buf, on_resp).await;
+    https_get_many_ip(stack, host, ip, paths, &mut tls_rx, &mut tls_tx, resp_buf, on_resp).await;
     true
 }
 
@@ -220,6 +230,13 @@ async fn poll_chain_once<P: Fn() -> bool>(
     let mut got_fee = false;
 
     // Optional self-hosted plain-HTTP mempool/esplora endpoint override (zero TLS RAM).
+    if coin != "bch" && !chain_url.is_empty() {
+        if let Ok(u) = parse_http_url(chain_url)
+            && u.is_tls
+        {
+            warn!("chain_api_url must use http:// (ignoring https:// override)");
+        }
+    }
     if coin != "bch"
         && !chain_url.is_empty()
         && let Ok(u) = parse_http_url(chain_url)
@@ -460,13 +477,15 @@ where
                 if !sent && !is_paused() && stack.is_link_up() {
                     // Single delayed retry for transient WAN blips (e.g. during pool failover)
                     Timer::after(Duration::from_secs(3)).await;
-                    let _ = alloc::boxed::Box::pin(send_webhook_alert(
-                        stack,
-                        url.as_str(),
-                        title.as_str(),
-                        body.as_str(),
-                    ))
-                    .await;
+                    if !is_paused() && stack.is_link_up() {
+                        let _ = alloc::boxed::Box::pin(send_webhook_alert(
+                            stack,
+                            url.as_str(),
+                            title.as_str(),
+                            body.as_str(),
+                        ))
+                        .await;
+                    }
                 }
             }
         }

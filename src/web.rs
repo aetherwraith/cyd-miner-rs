@@ -686,6 +686,16 @@ pub fn validate_config_patch(patch: &ConfigPatch, cur: &MinerConfig) -> Result<(
     let eff_ip = patch.static_ip.as_deref().unwrap_or(cur.static_ip.as_str()).trim();
     let eff_gw = patch.static_gw.as_deref().unwrap_or(cur.static_gw.as_str()).trim();
     let eff_mk = patch.static_mask.as_deref().unwrap_or(cur.static_mask.as_str()).trim();
+    let eff_dns = patch.static_dns.as_deref().unwrap_or(cur.static_dns.as_str()).trim();
+    if !eff_dns.is_empty() && (eff_dns == "0.0.0.0" || eff_dns.starts_with("127.")) {
+        return Err("invalid static_dns address");
+    }
+    if let Some(ref pw) = patch.wifi_pw
+        && pw.as_str() != "********"
+        && !crate::config::is_valid_wifi_pw(pw)
+    {
+        return Err("wifi_pw must be empty (open) or 8..=64 chars");
+    }
     if !eff_ip.is_empty() {
         if eff_ip == "0.0.0.0" || eff_ip.starts_with("127.") {
             return Err("invalid static_ip host address");
@@ -1071,10 +1081,10 @@ fn prepare_config_patch<C: Fn() -> MinerConfig>(
     req_buf: &[u8],
     body_start: usize,
     total: usize,
-    cl_hdr: usize,
+    cl_opt: Option<usize>,
     get_cfg: &C,
 ) -> Result<(Box<ConfigPatch>, bool), (bool, &'static str)> {
-    let body = extract_body_or_err(req_buf, body_start, total, cl_hdr)?;
+    let body = extract_body_or_err(req_buf, body_start, total, cl_opt)?;
     let patch = ConfigPatch::from_json(body).map_err(|e| (false, e))?;
     let cur_cfg = get_cfg();
     if let Err(msg) = validate_config_patch(&patch, &cur_cfg) {
@@ -1088,9 +1098,9 @@ fn extract_body_or_err(
     req_buf: &[u8],
     body_start: usize,
     total: usize,
-    cl_hdr: usize,
+    cl_opt: Option<usize>,
 ) -> Result<&str, (bool, &'static str)> {
-    extract_req_body(req_buf, body_start, total, cl_hdr).map_err(|trunc| {
+    extract_req_body(req_buf, body_start, total, cl_opt).map_err(|trunc| {
         if trunc {
             (true, "body truncated or oversized")
         } else {
@@ -1103,18 +1113,20 @@ fn extract_req_body(
     req_buf: &[u8],
     body_start: usize,
     total: usize,
-    cl_hdr: usize,
+    cl_opt: Option<usize>,
 ) -> Result<&str, bool> {
     if body_start > total {
         return Err(false);
     }
-    if cl_hdr > 0 && total < body_start.saturating_add(cl_hdr) {
-        return Err(true); // Truncated / 413
-    }
-    let body_end = if cl_hdr > 0 {
-        body_start + cl_hdr
-    } else {
-        total
+    let body_end = match cl_opt {
+        Some(cl) => {
+            let end = body_start.saturating_add(cl);
+            if total < end {
+                return Err(true); // Truncated / 413
+            }
+            end
+        }
+        None => total,
     };
     core::str::from_utf8(&req_buf[body_start..body_end]).map_err(|_| false)
 }
@@ -1298,6 +1310,7 @@ struct PoolProbeRes {
     latency_ms: u64,
     stratum_ok: bool,
     auth_ok: bool,
+    got_auth_reply: bool,
     en2_size: u8,
 }
 
@@ -1332,8 +1345,75 @@ fn apply_probe_reply_line(line: &str, res: &mut PoolProbeRes) {
             }
         }
     } else if id == 2 {
+        res.got_auth_reply = true;
         res.auth_ok = crate::json_bool(l, &["result"]).unwrap_or(false);
     }
+}
+
+struct PoolTestReq {
+    host: String<64>,
+    port: u16,
+    user: String<128>,
+    pass: String<32>,
+}
+
+#[inline(never)]
+fn parse_pool_test_body<C: Fn() -> MinerConfig>(
+    req_buf: &[u8],
+    body_start: usize,
+    total: usize,
+    cl_opt: Option<usize>,
+    get_cfg: &C,
+) -> Result<Box<PoolTestReq>, (bool, &'static str)> {
+    let body = extract_body_or_err(req_buf, body_start, total, cl_opt)?;
+    let h_raw = crate::json_str(body, &["host"]).ok_or((false, "invalid json"))?;
+    let mut h_bytes = [0u8; 64];
+    let h_len = crate::unescape_json_bytes(h_raw, &mut h_bytes, true)
+        .map_err(|_| (false, "valid host and port required"))?;
+    let h = core::str::from_utf8(&h_bytes[..h_len])
+        .map_err(|_| (false, "valid host and port required"))?
+        .trim_ascii();
+    let p = crate::json_u32(body, &["port"]).unwrap_or(0);
+    let mut host: String<64> = String::new();
+    if p == 0 || p > 65535 || h.is_empty() || host.push_str(h).is_err() {
+        return Err((false, "valid host and port required"));
+    }
+    let mut user: String<128> = String::new();
+    if let Some(u_raw) = crate::json_str(body, &["user", "wallet"]) {
+        let mut ub = [0u8; 128];
+        if let Ok(n) = crate::unescape_json_bytes(u_raw, &mut ub, false)
+            && let Ok(us) = core::str::from_utf8(&ub[..n])
+        {
+            let _ = user.push_str(us.trim_ascii());
+        }
+    }
+    let mut pass: String<32> = String::new();
+    if let Some(pw_raw) = crate::json_str(body, &["pass", "password"]) {
+        let mut pb = [0u8; 32];
+        if let Ok(n) = crate::unescape_json_bytes(pw_raw, &mut pb, false)
+            && let Ok(ps) = core::str::from_utf8(&pb[..n])
+        {
+            let _ = pass.push_str(ps.trim_ascii());
+        }
+    }
+    // If UI sent blank password (because GET /api/config masks passwords), inherit matching saved pool password.
+    if pass.is_empty() || pass.as_str() == "********" {
+        pass.clear();
+        let cfg = get_cfg();
+        if cfg.pool_host.as_str().eq_ignore_ascii_case(host.as_str()) && !cfg.pool_pw.is_empty() {
+            let _ = pass.push_str(&cfg.pool_pw);
+        } else if cfg.backup_pool_host.as_str().eq_ignore_ascii_case(host.as_str())
+            && !cfg.backup_pool_pw.is_empty()
+        {
+            let _ = pass.push_str(&cfg.backup_pool_pw);
+        }
+    }
+    Ok(Box::new(PoolTestReq {
+        host,
+        port: p as u16,
+        user,
+        pass,
+    }))
 }
 
 /// Heap-boxed end-to-end pool TCP + Stratum (`mining.subscribe` + optional `mining.authorize`) probe
@@ -1341,12 +1421,9 @@ fn apply_probe_reply_line(line: &str, res: &mut PoolProbeRes) {
 #[inline(never)]
 async fn probe_pool_stratum(
     stack: Stack<'static>,
-    host: String<64>,
-    port: u16,
-    user: String<128>,
-    pass: String<32>,
+    req: Box<PoolTestReq>,
 ) -> Result<PoolProbeRes, &'static str> {
-    let ip = crate::resolve_host(stack, host.as_str())
+    let ip = crate::resolve_host(stack, req.host.as_str())
         .await
         .ok_or("dns failed")?;
     let mut trx = [0u8; 512];
@@ -1355,7 +1432,7 @@ async fn probe_pool_stratum(
     tsock.set_timeout(Some(Duration::from_secs(4)));
     let t0 = Instant::now();
     if !matches!(
-        embassy_time::with_timeout(Duration::from_secs(4), tsock.connect((ip, port))).await,
+        embassy_time::with_timeout(Duration::from_secs(4), tsock.connect((ip, req.port))).await,
         Ok(Ok(()))
     ) {
         return Err("connect failed");
@@ -1365,29 +1442,21 @@ async fn probe_pool_stratum(
         latency_ms,
         stratum_ok: false,
         auth_ok: false,
+        got_auth_reply: false,
         en2_size: 0,
     };
 
-    // Transmit subscribe and authorize separately so long wallets/passwords never truncate.
-    let mut sub_req: String<128> = String::new();
-    let _ = write!(
-        sub_req,
-        "{{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/{}\"]}}\n",
-        env!("CARGO_PKG_VERSION")
-    );
-    let mut auth_req: String<256> = String::new();
-    let want_auth = !user.is_empty();
-    if want_auth {
-        let _ = auth_req.push_str("{\"id\":2,\"method\":\"mining.authorize\",\"params\":[");
-        let _ = write_json_str(&mut auth_req, user.as_str());
-        let _ = auth_req.push(',');
-        let _ = write_json_str(&mut auth_req, if pass.is_empty() { "x" } else { pass.as_str() });
-        let _ = auth_req.push_str("]}\n");
-    }
+    let want_auth = !req.user.is_empty();
+    let mut tx_msg: String<384> = String::new();
     let tx_ok = embassy_time::with_timeout(Duration::from_secs(2), async {
-        tsock.write_all(sub_req.as_bytes()).await?;
+        crate::stratum::format_subscribe(1, &mut tx_msg);
+        tsock.write_all(tx_msg.as_bytes()).await?;
         if want_auth {
-            tsock.write_all(auth_req.as_bytes()).await?;
+            let pw = if req.pass.is_empty() { "x" } else { req.pass.as_str() };
+            crate::stratum::format_authorize(2, req.user.as_str(), pw, &mut tx_msg);
+            if tx_msg.ends_with('\n') {
+                tsock.write_all(tx_msg.as_bytes()).await?;
+            }
         }
         tsock.flush().await
     })
@@ -1413,7 +1482,7 @@ async fn probe_pool_stratum(
                                 && let Ok(s) = core::str::from_utf8(&line_buf[..line_len])
                             {
                                 apply_probe_reply_line(s, &mut res);
-                                if res.stratum_ok && (!want_auth || res.auth_ok) {
+                                if res.stratum_ok && (!want_auth || res.got_auth_reply) {
                                     break 'read;
                                 }
                             }
@@ -1435,6 +1504,52 @@ async fn probe_pool_stratum(
     }
     tsock.abort();
     Ok(res)
+}
+
+/// Allow browser cross-origin mutating requests only from RFC-1918 / link-local / localhost / `.local` / `.lan` origins.
+pub fn is_allowed_lan_origin(origin: &str) -> bool {
+    let o = origin.trim_ascii();
+    let Some(rest) = crate::strip_prefix_ascii_case(o, "http://")
+        .or_else(|| crate::strip_prefix_ascii_case(o, "https://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(b) = host_port.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() || host.bytes().any(|b| b <= 0x20 || b == b'\\') {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || !host.contains('.')
+    {
+        return true;
+    }
+    if [".local", ".lan", ".home", ".internal"]
+        .iter()
+        .any(|suf| host.len() > suf.len() && host[host.len() - suf.len()..].eq_ignore_ascii_case(suf))
+    {
+        return true;
+    }
+    let mut oct = [0u8; 4];
+    let mut parts = host.split('.');
+    for slot in &mut oct {
+        let Some(p) = parts.next() else { return false };
+        let Ok(v) = p.parse::<u8>() else { return false };
+        *slot = v;
+    }
+    if parts.next().is_some() {
+        return false;
+    }
+    oct[0] == 10
+        || (oct[0] == 192 && oct[1] == 168)
+        || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+        || (oct[0] == 169 && oct[1] == 254)
 }
 
 pub fn etag_matches(hdr_bytes: &[u8], etag: &str) -> bool {
@@ -1487,6 +1602,7 @@ async fn serve_gzip_cached(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 async fn write_http_response_inner(
     sock: &mut TcpSocket<'_>,
     status: &str,
@@ -1498,31 +1614,33 @@ async fn write_http_response_inner(
     body: &[u8],
     head_only: bool,
 ) {
-    let mut hdr: String<288> = String::new();
-    let enc = if gzip {
-        "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
-    } else {
-        ""
-    };
-    let cc = if cacheable {
-        "Cache-Control: public, max-age=300\r\n"
-    } else {
-        ""
-    };
     let no_body_status = status.starts_with("204 ") || status.starts_with("304 ");
-    let _ = write!(
-        hdr,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{}{}{}",
-        status, content_type, enc, cc, extra_hdr
-    );
-    if let Some(et) = etag {
-        let _ = write!(hdr, "ETag: {}\r\n", et);
+    {
+        let mut hdr: String<240> = String::new();
+        let enc = if gzip {
+            "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+        } else {
+            ""
+        };
+        let cc = if cacheable {
+            "Cache-Control: public, max-age=300\r\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            hdr,
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\n{}{}{}",
+            status, content_type, enc, cc, extra_hdr
+        );
+        if let Some(et) = etag {
+            let _ = write!(hdr, "ETag: {}\r\n", et);
+        }
+        if !no_body_status {
+            let _ = write!(hdr, "Content-Length: {}\r\n", body.len());
+        }
+        let _ = hdr.push_str("Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+        let _ = sock.write_all(hdr.as_bytes()).await;
     }
-    if !no_body_status {
-        let _ = write!(hdr, "Content-Length: {}\r\n", body.len());
-    }
-    let _ = hdr.push_str("Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
-    let _ = sock.write_all(hdr.as_bytes()).await;
     if !head_only && !no_body_status && !body.is_empty() {
         let _ = sock.write_all(body).await;
     }
@@ -1587,7 +1705,7 @@ fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
         .map(|_| out)
 }
 
-async fn write_auth_required(sock: &mut TcpSocket<'_>) {
+async fn write_auth_required(sock: &mut TcpSocket<'_>, is_head: bool) {
     write_http_response_inner(
         sock,
         "401 Unauthorized",
@@ -1597,7 +1715,7 @@ async fn write_auth_required(sock: &mut TcpSocket<'_>) {
         None,
         "WWW-Authenticate: Bearer realm=\"cyd-miner-rs\"\r\n",
         b"{\"error\":\"auth required\"}",
-        false,
+        is_head,
     )
     .await;
 }
@@ -1642,8 +1760,21 @@ async fn finish_ota_reply<G: FnMut(WebAction) -> bool>(
                 let _ = f.write_char('}');
                 f.len
             };
-            write_http_response(sock, "500 Internal Server Error", "application/json", &io_buf[..n])
-                .await;
+            let is_client_err = msg.starts_with("invalid ")
+                || msg.starts_with("firmware ")
+                || msg.starts_with("esp32 ")
+                || msg.starts_with("missing ")
+                || msg.starts_with("image ")
+                || msg.starts_with("multipart ")
+                || msg.starts_with("malformed ")
+                || msg.starts_with("empty ")
+                || msg.starts_with("sha256 ");
+            let status = if is_client_err {
+                "400 Bad Request"
+            } else {
+                "500 Internal Server Error"
+            };
+            write_http_response(sock, status, "application/json", &io_buf[..n]).await;
         }
     }
 }
@@ -1678,7 +1809,7 @@ where
     U: AsyncFnMut(&str, Option<[u8; 32]>) -> Result<usize, &'static str>,
     R: AsyncFnMut() -> Result<&'static str, &'static str>,
 {
-    let mut rx_buf = [0u8; 1536];
+    let mut rx_buf = [0u8; 1024];
     let mut tx_buf = [0u8; 1024];
     // Single shared request/response buffer (saves ~9.2 KB .bss across 4 http_task workers).
     let mut io_buf = [0u8; 2560];
@@ -1747,8 +1878,9 @@ where
             };
             let method = method_buf.as_str();
             let path = path_buf.as_str();
-            let cl_hdr = match crate::parse_content_length(&io_buf[..hdr_end]) {
-                Ok(opt) => opt.unwrap_or(0),
+            let is_head = method == "HEAD";
+            let cl_opt = match crate::parse_content_length(&io_buf[..hdr_end]) {
+                Ok(opt) => opt,
                 Err(()) => {
                     reply_json_err(&mut sock, false, "invalid content-length", false, &mut io_buf)
                         .await;
@@ -1757,9 +1889,15 @@ where
                     continue;
                 }
             };
+            let cl_hdr = cl_opt.unwrap_or(0);
             let ap_mode_now = get_tel().ap_mode;
+            let origin_blocked = method == "POST"
+                && crate::find_http_header(&io_buf[..hdr_end], "origin")
+                    .is_some_and(|o| !is_allowed_lan_origin(o));
+            let cors_allow_origin = crate::find_http_header(&io_buf[..hdr_end], "origin")
+                .is_none_or(is_allowed_lan_origin);
 
-            // Phase 2: Gate auth BEFORE sending `100 Continue` or reading body.
+            // Phase 2: Gate cross-origin CSRF & auth BEFORE sending `100 Continue` or reading body.
             let protected = (method == "POST"
                 && !matches!(
                     path,
@@ -1771,16 +1909,28 @@ where
                 ))
                 || (matches!(method, "GET" | "HEAD") && matches!(path, "/api/config" | "/api/logs"));
             if protected {
-                let auth_ok = {
+                let (auth_required, auth_ok) = {
                     let c = get_cfg();
                     match c.active_auth_pass() {
-                        Some(p) => crate::check_http_auth(&io_buf[..hdr_end], p),
-                        None => true,
+                        Some(p) => (true, crate::check_http_auth(&io_buf[..hdr_end], p)),
+                        None => (false, true),
                     }
                 };
+                if origin_blocked && !auth_required {
+                    write_http_response(
+                        &mut sock,
+                        "403 Forbidden",
+                        "application/json",
+                        b"{\"error\":\"cross-origin post forbidden\"}",
+                    )
+                    .await;
+                    sock.close();
+                    Timer::after(Duration::from_millis(2)).await;
+                    continue;
+                }
                 if !auth_ok {
                     Timer::after(Duration::from_millis(250)).await;
-                    write_auth_required(&mut sock).await;
+                    write_auth_required(&mut sock, is_head).await;
                     sock.close();
                     Timer::after(Duration::from_millis(2)).await;
                     continue;
@@ -1877,7 +2027,6 @@ where
                 }
             }
 
-            let is_head = method == "HEAD";
             let eff_method = if is_head { "GET" } else { method };
             match (eff_method, path) {
                 ("GET", "/") => {
@@ -1928,33 +2077,54 @@ where
                 }
                 ("GET", "/api/env") => {
                     let n = build_env_buf(&get_tel, &mut io_buf);
-                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                    write_http_response_maybe_head(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        &io_buf[..n],
+                        is_head,
+                    )
+                    .await;
                 }
                 ("GET", "/api/env/history") => {
                     if !get_tel().env.connected {
-                        write_http_response(
+                        write_http_response_maybe_head(
                             &mut sock,
                             "404 Not Found",
                             "application/json",
                             b"{\"error\":\"no env sensor\"}",
+                            is_head,
                         )
                         .await;
                     } else {
                         let n = build_env_history_buf(&get_env_hist, &mut io_buf);
-                        write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n])
-                            .await;
+                        write_http_response_maybe_head(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            &io_buf[..n],
+                            is_head,
+                        )
+                        .await;
                     }
                 }
                 ("GET", "/api/sensor") | ("GET", "/api/temp") => {
                     if let Some(n) = build_ambient_sensor_buf(&get_tel, &mut io_buf) {
-                        write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n])
-                            .await;
+                        write_http_response_maybe_head(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            &io_buf[..n],
+                            is_head,
+                        )
+                        .await;
                     } else {
-                        write_http_response(
+                        write_http_response_maybe_head(
                             &mut sock,
                             "404 Not Found",
                             "application/json",
                             b"{\"error\":\"no env sensor\"}",
+                            is_head,
                         )
                         .await;
                     }
@@ -2055,7 +2225,14 @@ where
                     } else {
                         b"{\"captive\":false}"
                     };
-                    write_http_response(&mut sock, "200 OK", "application/captive+json", body).await;
+                    write_http_response_maybe_head(
+                        &mut sock,
+                        "200 OK",
+                        "application/captive+json",
+                        body,
+                        is_head,
+                    )
+                    .await;
                 }
                 ("GET", "/api/logs") => {
                     let n = {
@@ -2063,11 +2240,12 @@ where
                         crate::logs::read_logs(&mut f);
                         f.len
                     };
-                    write_http_response(
+                    write_http_response_maybe_head(
                         &mut sock,
                         "200 OK",
                         "text/plain; charset=utf-8",
                         &io_buf[..n],
+                        is_head,
                     )
                     .await;
                 }
@@ -2083,7 +2261,7 @@ where
                     .await;
                 }
                 ("POST", "/api/config") => {
-                    match prepare_config_patch(&io_buf, body_start, total, cl_hdr, &get_cfg) {
+                    match prepare_config_patch(&io_buf, body_start, total, cl_opt, &get_cfg) {
                         Ok((patch, net_chg)) => {
                             let gen0 = get_cfg_gen();
                             if !on_action(WebAction::UpdateConfig(patch)) {
@@ -2143,7 +2321,14 @@ where
                         );
                         f.len
                     };
-                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                    write_http_response_maybe_head(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        &io_buf[..n],
+                        is_head,
+                    )
+                    .await;
                 }
                 ("POST", "/update") => {
                     let mut b_buf: String<128> = String::new();
@@ -2187,7 +2372,7 @@ where
                     }
                     // Heap-allocate unescaped URL on demand so `String<768>` never sits in 4× http_task `.bss`.
                     let parse_res: Result<(alloc::string::String, Option<[u8; 32]>), (bool, &'static str)> =
-                        extract_body_or_err(&io_buf, body_start, total, cl_hdr).and_then(|body| {
+                        extract_body_or_err(&io_buf, body_start, total, cl_opt).and_then(|body| {
                             let u_raw = crate::json_str(body, &["url"])
                                 .ok_or((false, "invalid json: missing url"))?;
                             let mut url_bytes = [0u8; 768];
@@ -2274,45 +2459,8 @@ where
                         .await;
                 }
                 ("POST", "/api/pools/test") => {
-                    let mut host_s: String<64> = String::new();
-                    let mut user_s: String<128> = String::new();
-                    let mut pass_s: String<32> = String::new();
-                    let mut port_v = 0u16;
-                    let parse_res = extract_body_or_err(&io_buf, body_start, total, cl_hdr)
-                        .and_then(|body| {
-                            let h_raw =
-                                crate::json_str(body, &["host"]).ok_or((false, "invalid json"))?;
-                            let mut h_bytes = [0u8; 64];
-                            let h_len = crate::unescape_json_bytes(h_raw, &mut h_bytes, true)
-                                .map_err(|_| (false, "valid host and port required"))?;
-                            let h = core::str::from_utf8(&h_bytes[..h_len])
-                                .map_err(|_| (false, "valid host and port required"))?
-                                .trim_ascii();
-                            let p = crate::json_u32(body, &["port"]).unwrap_or(0);
-                            if p == 0 || p > 65535 || h.is_empty() || host_s.push_str(h).is_err() {
-                                return Err((false, "valid host and port required"));
-                            }
-                            if let Some(u_raw) = crate::json_str(body, &["user", "wallet"]) {
-                                let mut ub = [0u8; 128];
-                                if let Ok(n) = crate::unescape_json_bytes(u_raw, &mut ub, false)
-                                    && let Ok(us) = core::str::from_utf8(&ub[..n])
-                                {
-                                    let _ = user_s.push_str(us.trim_ascii());
-                                }
-                            }
-                            if let Some(pw_raw) = crate::json_str(body, &["pass", "password"]) {
-                                let mut pb = [0u8; 32];
-                                if let Ok(n) = crate::unescape_json_bytes(pw_raw, &mut pb, false)
-                                    && let Ok(ps) = core::str::from_utf8(&pb[..n])
-                                {
-                                    let _ = pass_s.push_str(ps.trim_ascii());
-                                }
-                            }
-                            port_v = p as u16;
-                            Ok(())
-                        });
-                    match parse_res {
-                        Ok(()) => {
+                    match parse_pool_test_body(&io_buf, body_start, total, cl_opt, &get_cfg) {
+                        Ok(req) => {
                             if POOL_TEST_BUSY.swap(true, Ordering::AcqRel) {
                                 write_http_response(
                                     &mut sock,
@@ -2323,10 +2471,7 @@ where
                                 .await;
                             } else {
                                 let _pt_guard = PoolTestGuard;
-                                let probe_res = Box::pin(probe_pool_stratum(
-                                    stack, host_s, port_v, user_s, pass_s,
-                                ))
-                                .await;
+                                let probe_res = Box::pin(probe_pool_stratum(stack, req)).await;
                                 let n = {
                                     let mut f = SliceWriter::new(&mut io_buf);
                                     match probe_res {
@@ -2362,7 +2507,14 @@ where
                 }
                 ("GET", "/api/wifi/scan") => {
                     let n = copy_str_buf(&get_scan, &mut io_buf);
-                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                    write_http_response_maybe_head(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        &io_buf[..n],
+                        is_head,
+                    )
+                    .await;
                 }
                 ("POST", "/api/wifi/scan") => {
                     do_scan().await;
@@ -2379,7 +2531,7 @@ where
                     )
                     .await;
                 }
-                ("POST", "/api/preview") => match extract_body_or_err(&io_buf, body_start, total, cl_hdr) {
+                ("POST", "/api/preview") => match extract_body_or_err(&io_buf, body_start, total, cl_opt) {
                     Ok(body) => {
                         if let Some(p) = parse_preview_patch(body) {
                             let _ = on_action(WebAction::Preview(p));
@@ -2399,7 +2551,7 @@ where
                         reply_json_err(&mut sock, is_413, msg, true, &mut io_buf).await;
                     }
                 },
-                ("POST", "/api/screen") => match extract_body_or_err(&io_buf, body_start, total, cl_hdr) {
+                ("POST", "/api/screen") => match extract_body_or_err(&io_buf, body_start, total, cl_opt) {
                     Ok(body) => {
                         let next =
                             crate::json_bool(body, &["on"]).unwrap_or_else(|| !get_tel().screen_on);
@@ -2416,6 +2568,12 @@ where
                         reply_json_err(&mut sock, is_413, msg, true, &mut io_buf).await;
                     }
                 },
+                ("GET", "/events") if is_head => {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.flush().await;
+                }
                 ("GET", "/events") => {
                     let claimed = SSE_ACTIVE
                         .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
@@ -2455,11 +2613,17 @@ where
                             let mut sse_rx = [0u8; 64];
                             'sse: loop {
                                 // Single telemetry snapshot -> single SSE frame write + flush.
-                                let (n, overflowed) = {
+                                // Sync baselines downward on /api/stats/reset so share/block alerts keep firing.
+                                let (n, overflowed, next_ok, next_blk) = {
                                     let tel = get_tel();
+                                    if tel.shares_ok < prev_ok {
+                                        prev_ok = tel.shares_ok;
+                                    }
+                                    if tel.blocks_found < prev_blk {
+                                        prev_blk = tel.blocks_found;
+                                    }
                                     let mut f = SliceWriter::new(&mut io_buf);
                                     if tel.shares_ok > prev_ok {
-                                        prev_ok = tel.shares_ok;
                                         let _ = write!(
                                             f,
                                             "event: share\ndata: {{\"shares_ok\":{},\"session_best\":{:.3}}}\n\n",
@@ -2467,7 +2631,6 @@ where
                                         );
                                     }
                                     if tel.blocks_found > prev_blk {
-                                        prev_blk = tel.blocks_found;
                                         let _ = write!(
                                             f,
                                             "event: block\ndata: {{\"blocks_found\":{}}}\n\n",
@@ -2477,19 +2640,24 @@ where
                                     let _ = f.write_str("event: state\ndata: ");
                                     append_status_json(&tel, &mut f);
                                     let _ = f.write_str("\n\n");
-                                    (f.len, f.overflowed)
+                                    (f.len, f.overflowed, tel.shares_ok, tel.blocks_found)
                                 };
                                 let sent = if overflowed {
                                     true
                                 } else {
-                                    matches!(
+                                    let ok = matches!(
                                         embassy_time::with_timeout(Duration::from_secs(5), async {
                                             sock.write_all(&io_buf[..n]).await?;
                                             sock.flush().await
                                         })
                                         .await,
                                         Ok(Ok(()))
-                                    )
+                                    );
+                                    if ok {
+                                        prev_ok = next_ok;
+                                        prev_blk = next_blk;
+                                    }
+                                    ok
                                 };
                                 if !sent
                                     || sock.state() != embassy_net::tcp::State::Established
@@ -2560,25 +2728,21 @@ where
                     send_redirect_captive(&mut sock).await;
                 }
                 ("OPTIONS", _) => {
-                    write_http_response_inner(
-                        &mut sock,
-                        "204 No Content",
-                        "text/plain",
-                        false,
-                        false,
-                        None,
-                        "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, X-Firmware-Sha256\r\nAccess-Control-Max-Age: 600\r\n",
-                        b"",
-                        true,
-                    )
-                    .await;
+                    let resp: &[u8] = if cors_allow_origin {
+                        b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, X-Firmware-Sha256\r\nAccess-Control-Max-Age: 600\r\nConnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp).await;
+                    let _ = sock.flush().await;
                 }
                 _ => {
-                    write_http_response(
+                    write_http_response_maybe_head(
                         &mut sock,
                         "404 Not Found",
                         "application/json",
                         b"{\"error\":\"not found\"}",
+                        is_head,
                     )
                     .await;
                 }

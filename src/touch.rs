@@ -58,19 +58,13 @@ impl<'d> TouchXpt2046<'d> {
         (((hi & 0x7F) << 8) | lo) >> 3
     }
 
-    fn sample_once(&mut self) -> Option<(u16, u16)> {
-        self.cs.set_low();
+    fn sample_inner(&mut self) -> Option<(u16, u16)> {
         let z1 = self.read_channel(0xB1);
         if z1 < 100 {
-            let _ = self.read_channel(0x80);
-            self.cs.set_high();
             return None;
         }
         let x_raw = self.read_channel(0xD1);
         let y_raw = self.read_channel(0x91);
-        let _ = self.read_channel(0x80);
-        self.cs.set_high();
-
         if x_raw == 0 || x_raw >= 4095 || y_raw == 0 || y_raw >= 4095 {
             return None;
         }
@@ -81,13 +75,19 @@ impl<'d> TouchXpt2046<'d> {
         if self.irq.is_high() {
             return None;
         }
-        let s0 = self.sample_once()?;
-        let s1 = self.sample_once()?;
-        let s2 = self.sample_once()?;
-        Some((
-            median3(s0.0 as i32, s1.0 as i32, s2.0 as i32) as u16,
-            median3(s0.1 as i32, s1.1 as i32, s2.1 as i32) as u16,
-        ))
+        self.cs.set_low();
+        let res = (|| {
+            let s0 = self.sample_inner()?;
+            let s1 = self.sample_inner()?;
+            let s2 = self.sample_inner()?;
+            Some((
+                median3(s0.0 as i32, s1.0 as i32, s2.0 as i32) as u16,
+                median3(s0.1 as i32, s1.1 as i32, s2.1 as i32) as u16,
+            ))
+        })();
+        let _ = self.read_channel(0x80);
+        self.cs.set_high();
+        res
     }
 
     pub fn poll(&mut self, cal: [u16; 4], flip: bool) -> Option<(i32, i32)> {

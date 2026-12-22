@@ -165,6 +165,7 @@ pub struct RtcEnvBackup {
     pub press_24h: [u16; 48],
 }
 
+const _: () = assert!(core::mem::size_of::<RtcEnvBackup>() == 316);
 const RTC_ENV_DATA_WORDS: usize = core::mem::size_of::<RtcEnvBackup>().div_ceil(4);
 const RTC_ENV_SLOT_WORDS: usize = 2 + RTC_ENV_DATA_WORDS;
 
@@ -194,6 +195,14 @@ pub fn save_rtc_env(b: &RtcEnvBackup) {
             core::ptr::write_volatile(base.add(2 + i), core::ptr::read_unaligned(src.add(i)));
         }
         core::ptr::write_volatile(base, RTC_ENV_MAGIC);
+    }
+}
+
+/// Clear `rtc_fast` environmental backup (called on factory reset so old history does not survive wipe).
+pub fn clear_rtc_env() {
+    unsafe {
+        let base = (&raw mut RTC_ENV_WORDS).cast::<u32>();
+        core::ptr::write_volatile(base, 0);
     }
 }
 

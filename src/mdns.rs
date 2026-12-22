@@ -444,7 +444,7 @@ where
     F: Fn() -> MdnsMeta,
 {
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
-    let mut rx_buf = [0u8; 512];
+    let mut rx_buf = [0u8; 1024];
     let mut tx_meta = [PacketMetadata::EMPTY; 2];
     let mut tx_buf = [0u8; 512];
 
@@ -474,9 +474,12 @@ where
             meta.hostname, ip[0], ip[1], ip[2], ip[3]
         );
 
-        // Unsolicited announcement on boot/connect (build_ptr_response already includes A record)
-        let mut buf = [0u8; 512];
+        // Two unsolicited announcements spaced 1 s apart per RFC 6762 §8.3 (resilient to multicast drop).
+        let mut buf = [0u8; 1024];
         send_mdns_records(&sock, None, [0, 0], &meta, ip, 120, true, false, true, true, &mut buf)
+            .await;
+        Timer::after(Duration::from_secs(1)).await;
+        send_mdns_records(&sock, None, [0, 0], &meta, ip, 120, true, false, true, false, &mut buf)
             .await;
 
         let mut last_meta = meta;
@@ -550,13 +553,15 @@ where
                         let legacy = ep.endpoint.port != MDNS_PORT;
                         let txid = if legacy && n >= 2 { [buf[0], buf[1]] } else { [0, 0] };
                         let dst = if legacy || qm.unicast { Some(ep) } else { None };
+                        // RFC 6762 §6.7: legacy unicast replies MUST cap TTL <= 10s and omit cache-flush.
+                        let ttl = if legacy { 10 } else { 120 };
                         send_mdns_records(
                             &sock,
                             dst,
                             txid,
                             &m,
                             cur_ip,
-                            120,
+                            ttl,
                             !legacy,
                             qm.want_a && !qm.want_ptr,
                             qm.want_ptr,

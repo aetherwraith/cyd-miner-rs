@@ -134,7 +134,6 @@ pub struct UiSnapshot {
     pub hostname: String<24>,
     pub wifi_rssi: i8,
     pub failover_retry_s: u32,
-    pub tts_secs: u32,
     pub last_share_err: String<64>,
     pub failover_reason: String<32>,
     pub night_dim: bool,
@@ -149,6 +148,7 @@ pub struct UiSnapshot {
     pub env_pinned: bool,
     pub env_cycle_secs: u16,
     pub env_temp_offset: f32,
+    pub env_spark_sig: u16,
     pub clock_dt: Option<(i32, u8, u8, u8, u8, u8, u8)>,
     pub use_fahrenheit: bool,
     pub mining_enabled: bool,
@@ -209,7 +209,6 @@ impl Default for UiSnapshot {
             hostname: String::new(),
             wifi_rssi: 0,
             failover_retry_s: 0,
-            tts_secs: 0,
             last_share_err: String::new(),
             failover_reason: String::new(),
             night_dim: false,
@@ -224,6 +223,7 @@ impl Default for UiSnapshot {
             env_pinned: false,
             env_cycle_secs: 10,
             env_temp_offset: 0.0,
+            env_spark_sig: 0,
             clock_dt: None,
             use_fahrenheit: false,
             mining_enabled: true,
@@ -524,15 +524,40 @@ pub fn draw_ota_progress<D: DrawTarget<Color = Rgb565>>(
     if fill_w > 0 {
         fill_rect(disp, 42, 128, fill_w, 14, accent)?;
     }
+    if fill_w < 236 {
+        fill_rect(disp, 42 + fill_w as i32, 128, 236 - fill_w, 14, CARD_TOP)?;
+    }
     Ok(())
 }
+
+/// Quantize finite `f32` to integer rounding steps so slow monotonic drift never freezes differential redraws.
+#[inline(always)]
+fn q_f32(v: f32, scale: f32) -> i32 {
+    if !v.is_finite() {
+        return i32::MIN;
+    }
+    let s = v * scale;
+    (if s >= 0.0 { s + 0.5 } else { s - 0.5 }) as i32
+}
+
+#[inline(always)]
+fn q_f64(v: f64, scale: f64) -> i64 {
+    if !v.is_finite() {
+        return i64::MIN;
+    }
+    let s = v * scale;
+    (if s >= 0.0 { s + 0.5 } else { s - 0.5 }) as i64
+}
+
+static EMPTY_ENV_HIST: crate::env::EnvHistory = crate::env::EnvHistory::new();
 
 /// Draw the full 320x240 frame (used on boot and tab switch).
 pub fn draw_full<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     snap: &UiSnapshot,
-    env_hist: &crate::env::EnvHistory,
+    env_hist: Option<&crate::env::EnvHistory>,
 ) -> Result<(), D::Error> {
+    let eh = env_hist.unwrap_or(&EMPTY_ENV_HIST);
     disp.clear(BG)?;
     draw_header(disp, snap)?;
     if snap.show_qr && !snap.ap_mode {
@@ -540,8 +565,8 @@ pub fn draw_full<D: DrawTarget<Color = Rgb565>>(
     } else {
         match snap.tab {
             ScreenTab::Dash if snap.ap_mode => draw_ap_setup(disp, snap)?,
-            ScreenTab::Dash => draw_dash(disp, snap, env_hist)?,
-            ScreenTab::Env => draw_env(disp, snap, env_hist)?,
+            ScreenTab::Dash => draw_dash(disp, snap, eh)?,
+            ScreenTab::Env => draw_env(disp, snap, eh)?,
             ScreenTab::Bench => draw_bench(disp, snap)?,
             ScreenTab::Info => draw_info(disp, snap)?,
         }
@@ -619,8 +644,9 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     snap: &UiSnapshot,
     prev: Option<&UiSnapshot>,
-    env_hist: &crate::env::EnvHistory,
+    env_hist: Option<&crate::env::EnvHistory>,
 ) -> Result<(), D::Error> {
+    let env_hist = env_hist.unwrap_or(&EMPTY_ENV_HIST);
     let hdr_worker_dirty = prev.map_or(false, |p| p.worker != snap.worker || p.accent != snap.accent);
     if hdr_worker_dirty {
         draw_header(disp, snap)?;
@@ -696,18 +722,18 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
             }
 
             let hero_dirty = prev.map_or(true, |p| {
-                (p.total_khs - snap.total_khs).abs() >= 0.05
-                    || (p.hw_khs - snap.hw_khs).abs() >= 0.05
-                    || (p.sw_khs - snap.sw_khs).abs() >= 0.05
+                q_f32(p.total_khs, 10.0) != q_f32(snap.total_khs, 10.0)
+                    || q_f32(p.hw_khs, 10.0) != q_f32(snap.hw_khs, 10.0)
+                    || q_f32(p.sw_khs, 10.0) != q_f32(snap.sw_khs, 10.0)
                     || p.accent != snap.accent
                     || p.block_alert != snap.block_alert
             });
             let sub2_dirty = prev.map_or(true, |p| {
                 p.fast_fee_sat != snap.fast_fee_sat
-                    || (p.net_diff - snap.net_diff).abs() >= 1.0
+                    || q_f64(p.net_diff, 1.0) != q_f64(snap.net_diff, 1.0)
                     || p.blocks_found != snap.blocks_found
                     || (p.total_khs == 0.0) != (snap.total_khs == 0.0)
-                    || (p.total_khs - snap.total_khs).abs() >= 5.0
+                    || q_f32(p.total_khs, 0.1) != q_f32(snap.total_khs, 0.1)
             });
             if hero_dirty {
                 fill_rect(disp, 14, 54, 172, 46, CARD_BG)?;
@@ -824,9 +850,9 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 p.env.connected != snap.env.connected
                     || p.use_fahrenheit != snap.use_fahrenheit
                     || p.env.storm_alert != snap.env.storm_alert
-                    || (p.env.temp_c - snap.env.temp_c).abs() >= 0.05
-                    || (p.env.humidity_pct - snap.env.humidity_pct).abs() >= 0.5
-                    || (p.env.pressure_hpa - snap.env.pressure_hpa).abs() >= 0.5
+                    || q_f32(p.env.temp_c, 10.0) != q_f32(snap.env.temp_c, 10.0)
+                    || q_f32(p.env.humidity_pct, 1.0) != q_f32(snap.env.humidity_pct, 1.0)
+                    || q_f32(p.env.pressure_hpa, 1.0) != q_f32(snap.env.pressure_hpa, 1.0)
             });
             if dash_env_dirty && (snap.env.connected || prev.is_some_and(|p| p.env.connected)) {
                 fill_rect(disp, 188, 107, 122, 11, CARD_BG)?;
@@ -862,7 +888,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 p.shares_ok != snap.shares_ok
                     || p.shares_rej != snap.shares_rej
                     || p.shares_stale != snap.shares_stale
-                    || (p.pool_diff - snap.pool_diff).abs() >= 0.01
+                    || q_f64(p.pool_diff, 100.0) != q_f64(snap.pool_diff, 100.0)
                     || p.pool_ping_ms != snap.pool_ping_ms
             });
             if shares_dirty {
@@ -894,8 +920,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
             }
 
             let best_dirty = prev.map_or(true, |p| {
-                (p.session_best - snap.session_best).abs() >= 0.005
-                    || (p.best_diff - snap.best_diff).abs() >= 0.005
+                q_f64(p.session_best, 100.0) != q_f64(snap.session_best, 100.0)
+                    || q_f64(p.best_diff, 100.0) != q_f64(snap.best_diff, 100.0)
             });
             if best_dirty {
                 fill_rect(disp, 117, 150, 88, 40, CARD_BG)?;
@@ -937,9 +963,9 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
         }
         ScreenTab::Bench => {
             let bench_dirty = prev.map_or(true, |p| {
-                (p.total_khs - snap.total_khs).abs() >= 0.05
-                    || (p.hw_khs - snap.hw_khs).abs() >= 0.05
-                    || (p.sw_khs - snap.sw_khs).abs() >= 0.05
+                q_f32(p.total_khs, 10.0) != q_f32(snap.total_khs, 10.0)
+                    || q_f32(p.hw_khs, 10.0) != q_f32(snap.hw_khs, 10.0)
+                    || q_f32(p.sw_khs, 10.0) != q_f32(snap.sw_khs, 10.0)
             });
             if bench_dirty {
                 draw_bench_values(disp, snap)?;
@@ -953,7 +979,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 p.hostname != snap.hostname
                     || p.ota_slot != snap.ota_slot
                     || p.blocks_found != snap.blocks_found
-                    || (p.temp_c - snap.temp_c).abs() >= 0.5
+                    || q_f32(p.temp_c, 1.0) != q_f32(snap.temp_c, 1.0)
                     || p.wifi_rssi != snap.wifi_rssi
                     || p.pool_ping_ms != snap.pool_ping_ms
                     || p.shares_ok != snap.shares_ok
@@ -1067,7 +1093,7 @@ fn draw_dash<D: DrawTarget<Color = Rgb565>>(
     Text::new("BEST DIFF", Point::new(119, 141), lbl_style).draw(disp)?;
     Text::new("JOBS / IP", Point::new(224, 141), lbl_style).draw(disp)?;
 
-    draw_update_diff(disp, snap, None, env_hist)
+    draw_update_diff(disp, snap, None, Some(env_hist))
 }
 
 /// Zero-flicker 2x scaled glyph renderer streaming 1 contiguous DMA transfer per changed character
@@ -1377,6 +1403,9 @@ fn draw_env_values<D: DrawTarget<Color = Rgb565>>(
     prev: Option<&UiSnapshot>,
     env_hist: &crate::env::EnvHistory,
 ) -> Result<(), D::Error> {
+    if prev.is_some_and(|p| p.env.connected != snap.env.connected || p.env.sensor != snap.env.sensor) {
+        return draw_env(disp, snap, env_hist);
+    }
     let p_eff = prev.filter(|p| {
         p.tab == ScreenTab::Env
             && p.env_page == snap.env_page
@@ -1402,7 +1431,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     let unit = if snap.use_fahrenheit { "F" } else { "C" };
 
     let qnh_dirty = prev.is_none_or(|p| {
-        (p.env.qnh_hpa - e.qnh_hpa).abs() >= 0.05
+        q_f32(p.env.qnh_hpa, 10.0) != q_f32(e.qnh_hpa, 10.0)
             || p.env.qnh_synced != e.qnh_synced
             || p.env_auto_cycle != snap.env_auto_cycle
             || p.env_pinned != snap.env_pinned
@@ -1449,9 +1478,9 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     }
 
     let hero_left_dirty = prev.is_none_or(|p| {
-        (disp_temp(p.env.temp_c) - disp_temp(e.temp_c)).abs() >= 0.05
-            || (disp_temp(p.env.min_temp_c) - disp_temp(e.min_temp_c)).abs() >= 0.05
-            || (disp_temp(p.env.max_temp_c) - disp_temp(e.max_temp_c)).abs() >= 0.05
+        q_f32(disp_temp(p.env.temp_c), 10.0) != q_f32(disp_temp(e.temp_c), 10.0)
+            || q_f32(disp_temp(p.env.min_temp_c), 10.0) != q_f32(disp_temp(e.min_temp_c), 10.0)
+            || q_f32(disp_temp(p.env.max_temp_c), 10.0) != q_f32(disp_temp(e.max_temp_c), 10.0)
             || p.env.extremes_valid != e.extremes_valid
     });
     if hero_left_dirty {
@@ -1487,10 +1516,10 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
 
     let hero_right_dirty = prev.is_none_or(|p| {
         p.env.iaq_score != e.iaq_score
-            || (p.env.gas_kohm - e.gas_kohm).abs() >= 0.1
-            || (disp_temp(p.env.dew_point_c) - disp_temp(e.dew_point_c)).abs() >= 0.05
-            || (p.env.pressure_hpa - e.pressure_hpa).abs() >= 0.5
-            || (p.env.pressure_delta_3h - e.pressure_delta_3h).abs() >= 0.1
+            || q_f32(p.env.gas_kohm, 10.0) != q_f32(e.gas_kohm, 10.0)
+            || q_f32(disp_temp(p.env.dew_point_c), 10.0) != q_f32(disp_temp(e.dew_point_c), 10.0)
+            || q_f32(p.env.pressure_hpa, 1.0) != q_f32(e.pressure_hpa, 1.0)
+            || q_f32(p.env.pressure_delta_3h, 10.0) != q_f32(e.pressure_delta_3h, 10.0)
             || p.env.storm_alert != e.storm_alert
     });
     if hero_right_dirty {
@@ -1560,9 +1589,9 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     }
 
     let hum_dirty = prev.is_none_or(|p| {
-        (p.env.humidity_pct - e.humidity_pct).abs() >= 0.05
-            || (p.env.min_hum_pct - e.min_hum_pct).abs() >= 0.5
-            || (p.env.max_hum_pct - e.max_hum_pct).abs() >= 0.5
+        q_f32(p.env.humidity_pct, 10.0) != q_f32(e.humidity_pct, 10.0)
+            || q_f32(p.env.min_hum_pct, 1.0) != q_f32(e.min_hum_pct, 1.0)
+            || q_f32(p.env.max_hum_pct, 1.0) != q_f32(e.max_hum_pct, 1.0)
             || p.env.extremes_valid != e.extremes_valid
     });
     if hum_dirty {
@@ -1595,8 +1624,8 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     }
 
     let press_dirty = prev.is_none_or(|p| {
-        (p.env.pressure_hpa - e.pressure_hpa).abs() >= 0.05
-            || (p.env.pressure_delta_3h - e.pressure_delta_3h).abs() >= 0.05
+        q_f32(p.env.pressure_hpa, 10.0) != q_f32(e.pressure_hpa, 10.0)
+            || q_f32(p.env.pressure_delta_3h, 10.0) != q_f32(e.pressure_delta_3h, 10.0)
     });
     if press_dirty {
         fill_rect(disp, 115, 146, 90, 44, CARD_BG)?;
@@ -1619,8 +1648,8 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     }
 
     let alt_dirty = prev.is_none_or(|p| {
-        (p.env.altitude_m - e.altitude_m).abs() >= 0.5
-            || (p.env.pressure_delta_3h - e.pressure_delta_3h).abs() >= 0.1
+        q_f32(p.env.altitude_m, 1.0) != q_f32(e.altitude_m, 1.0)
+            || q_f32(p.env.pressure_delta_3h, 10.0) != q_f32(e.pressure_delta_3h, 10.0)
     });
     if alt_dirty {
         fill_rect(disp, 220, 146, 90, 44, CARD_BG)?;
@@ -1662,6 +1691,20 @@ fn draw_env_temp_values<D: DrawTarget<Color = Rgb565>>(
         .draw(disp)?;
     }
 
+    if !e.connected {
+        if prev.is_none() {
+            fill_rect(disp, 14, 54, 294, 136, CARD_BG)?;
+            Text::with_alignment(
+                "Sensor offline",
+                Point::new(160, 118),
+                MonoTextStyle::new(&FONT_9X15_BOLD, TEXT_MUTED),
+                Alignment::Center,
+            )
+            .draw(disp)?;
+        }
+        return Ok(());
+    }
+
     let to_disp = |c: f32| if snap.use_fahrenheit { c * 1.8 + 32.0 } else { c };
     let (p_val, p_unit, s_val, s_unit) = if snap.use_fahrenheit {
         (e.temp_c * 1.8 + 32.0, "F", e.temp_c, "C")
@@ -1669,7 +1712,7 @@ fn draw_env_temp_values<D: DrawTarget<Color = Rgb565>>(
         (e.temp_c, "C", e.temp_c * 1.8 + 32.0, "F")
     };
 
-    let temp_dirty = prev.is_none_or(|p| (p.env.temp_c - e.temp_c).abs() >= 0.05);
+    let temp_dirty = prev.is_none_or(|p| q_f32(p.env.temp_c, 10.0) != q_f32(e.temp_c, 10.0));
     if temp_dirty {
         let mut hero: String<16> = String::new();
         let _ = write!(hero, "{:.1} {}", p_val, p_unit);
@@ -1709,11 +1752,11 @@ fn draw_env_temp_values<D: DrawTarget<Color = Rgb565>>(
     }
 
     let stat_dirty = prev.is_none_or(|p| {
-        (p.env.min_temp_c - e.min_temp_c).abs() >= 0.05
-            || (p.env.max_temp_c - e.max_temp_c).abs() >= 0.05
-            || (p.env.dew_point_c - e.dew_point_c).abs() >= 0.05
+        q_f32(p.env.min_temp_c, 10.0) != q_f32(e.min_temp_c, 10.0)
+            || q_f32(p.env.max_temp_c, 10.0) != q_f32(e.max_temp_c, 10.0)
+            || q_f32(p.env.dew_point_c, 10.0) != q_f32(e.dew_point_c, 10.0)
             || p.env.extremes_valid != e.extremes_valid
-            || (p.env_temp_offset - snap.env_temp_offset).abs() >= 0.05
+            || q_f32(p.env_temp_offset, 10.0) != q_f32(snap.env_temp_offset, 10.0)
     });
     if stat_dirty {
         fill_rect(disp, 14, 118, 294, 15, CARD_BG)?;
@@ -1752,7 +1795,8 @@ fn draw_env_temp_values<D: DrawTarget<Color = Rgb565>>(
         .draw(disp)?;
     }
 
-    if temp_dirty {
+    let chart_dirty = temp_dirty || prev.is_none_or(|p| p.env_spark_sig != snap.env_spark_sig);
+    if chart_dirty {
         let mut pts = [0i32; 49];
         let cur_t10 = (e.temp_c * 10.0 + if e.temp_c >= 0.0 { 0.5 } else { -0.5 }) as i32;
         let (len, lo, hi) = collect_spark_24h(env_hist, false, cur_t10, 10, &mut pts);
@@ -1797,7 +1841,21 @@ fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
         .draw(disp)?;
     }
 
-    let press_dirty = prev.is_none_or(|p| (p.env.pressure_hpa - e.pressure_hpa).abs() >= 0.05);
+    if !e.connected {
+        if prev.is_none() {
+            fill_rect(disp, 14, 52, 294, 138, CARD_BG)?;
+            Text::with_alignment(
+                "Sensor offline",
+                Point::new(160, 118),
+                MonoTextStyle::new(&FONT_9X15_BOLD, TEXT_MUTED),
+                Alignment::Center,
+            )
+            .draw(disp)?;
+        }
+        return Ok(());
+    }
+
+    let press_dirty = prev.is_none_or(|p| q_f32(p.env.pressure_hpa, 10.0) != q_f32(e.pressure_hpa, 10.0));
     if press_dirty {
         let mut p_hero: String<18> = String::new();
         let _ = write!(p_hero, "{:.1} hPa", e.pressure_hpa);
@@ -1837,9 +1895,9 @@ fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
     }
 
     let fc_dirty = prev.is_none_or(|p| {
-        (p.env.pressure_hpa - e.pressure_hpa).abs() >= 0.5
-            || (p.env.pressure_delta_3h - e.pressure_delta_3h).abs() >= 0.05
-            || (p.env.qnh_hpa - e.qnh_hpa).abs() >= 0.05
+        q_f32(p.env.pressure_hpa, 1.0) != q_f32(e.pressure_hpa, 1.0)
+            || q_f32(p.env.pressure_delta_3h, 10.0) != q_f32(e.pressure_delta_3h, 10.0)
+            || q_f32(p.env.qnh_hpa, 10.0) != q_f32(e.qnh_hpa, 10.0)
             || p.env.storm_alert != e.storm_alert
     });
     if fc_dirty {
@@ -1895,7 +1953,8 @@ fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
         .draw(disp)?;
     }
 
-    if press_dirty {
+    let baro_chart_dirty = press_dirty || prev.is_none_or(|p| p.env_spark_sig != snap.env_spark_sig);
+    if baro_chart_dirty {
         let mut pts = [0i32; 49];
         let cur_p10 = (e.pressure_hpa * 10.0 + 0.5) as i32;
         let (len, lo, hi) = collect_spark_24h(env_hist, true, cur_p10, 15, &mut pts);
@@ -1919,9 +1978,9 @@ fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
     }
 
     let alt_dirty = prev.is_none_or(|p| {
-        (p.env.altitude_m - e.altitude_m).abs() >= 0.5
-            || (p.env.min_press_hpa - e.min_press_hpa).abs() >= 0.05
-            || (p.env.max_press_hpa - e.max_press_hpa).abs() >= 0.05
+        q_f32(p.env.altitude_m, 1.0) != q_f32(e.altitude_m, 1.0)
+            || q_f32(p.env.min_press_hpa, 10.0) != q_f32(e.min_press_hpa, 10.0)
+            || q_f32(p.env.max_press_hpa, 10.0) != q_f32(e.max_press_hpa, 10.0)
             || p.env.extremes_valid != e.extremes_valid
     });
     if alt_dirty {
@@ -1992,8 +2051,8 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
     // Card 1: Temp extremes
     let t_dirty = prev.is_none_or(|p| {
         p.env.extremes_valid != e.extremes_valid
-            || (p.env.min_temp_c - e.min_temp_c).abs() >= 0.05
-            || (p.env.max_temp_c - e.max_temp_c).abs() >= 0.05
+            || q_f32(p.env.min_temp_c, 10.0) != q_f32(e.min_temp_c, 10.0)
+            || q_f32(p.env.max_temp_c, 10.0) != q_f32(e.max_temp_c, 10.0)
             || p.env.min_temp_hhmm != e.min_temp_hhmm
             || p.env.max_temp_hhmm != e.max_temp_hhmm
     });
@@ -2016,8 +2075,8 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
     // Card 2: Pressure extremes
     let p_dirty = prev.is_none_or(|p| {
         p.env.extremes_valid != e.extremes_valid
-            || (p.env.min_press_hpa - e.min_press_hpa).abs() >= 0.05
-            || (p.env.max_press_hpa - e.max_press_hpa).abs() >= 0.05
+            || q_f32(p.env.min_press_hpa, 10.0) != q_f32(e.min_press_hpa, 10.0)
+            || q_f32(p.env.max_press_hpa, 10.0) != q_f32(e.max_press_hpa, 10.0)
             || p.env.min_press_hhmm != e.min_press_hhmm
             || p.env.max_press_hhmm != e.max_press_hhmm
     });
@@ -2046,13 +2105,13 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
     // Card 3: Humidity extremes (or Altitude/QNH on BMP280)
     let h_dirty = prev.is_none_or(|p| {
         p.env.extremes_valid != e.extremes_valid
-            || (p.env.min_hum_pct - e.min_hum_pct).abs() >= 0.05
-            || (p.env.max_hum_pct - e.max_hum_pct).abs() >= 0.05
+            || q_f32(p.env.min_hum_pct, 10.0) != q_f32(e.min_hum_pct, 10.0)
+            || q_f32(p.env.max_hum_pct, 10.0) != q_f32(e.max_hum_pct, 10.0)
             || p.env.min_hum_hhmm != e.min_hum_hhmm
             || p.env.max_hum_hhmm != e.max_hum_hhmm
             || (!e.sensor.has_humidity()
-                && ((p.env.altitude_m - e.altitude_m).abs() >= 0.5
-                    || (p.env.qnh_hpa - e.qnh_hpa).abs() >= 0.05
+                && (q_f32(p.env.altitude_m, 1.0) != q_f32(e.altitude_m, 1.0)
+                    || q_f32(p.env.qnh_hpa, 100.0) != q_f32(e.qnh_hpa, 100.0)
                     || p.env.qnh_synced != e.qnh_synced))
     });
     if h_dirty {
@@ -2167,34 +2226,40 @@ fn draw_env_clock_values<D: DrawTarget<Color = Rgb565>>(
     // Bottom room + mining strip (only redraws when room or mining stats change)
     let e = &snap.env;
     let strip1_dirty = prev.is_none_or(|p| {
-        (p.env.temp_c - e.temp_c).abs() >= 0.05
-            || (p.env.humidity_pct - e.humidity_pct).abs() >= 0.5
-            || (p.env.pressure_hpa - e.pressure_hpa).abs() >= 0.05
+        p.env.connected != e.connected
+            || q_f32(p.env.temp_c, 10.0) != q_f32(e.temp_c, 10.0)
+            || q_f32(p.env.humidity_pct, 1.0) != q_f32(e.humidity_pct, 1.0)
+            || q_f32(p.env.pressure_hpa, 10.0) != q_f32(e.pressure_hpa, 10.0)
+            || q_f32(p.env.altitude_m, 1.0) != q_f32(e.altitude_m, 1.0)
             || p.env.iaq_score != e.iaq_score
     });
     if strip1_dirty {
         fill_rect(disp, 14, 150, 294, 20, CARD_BG)?;
-        let disp_temp = if snap.use_fahrenheit {
-            e.temp_c * 1.8 + 32.0
-        } else {
-            e.temp_c
-        };
-        let unit = if snap.use_fahrenheit { "F" } else { "C" };
         let mut l1: String<42> = String::new();
-        if e.sensor.has_gas() {
-            let _ = write!(
-                l1,
-                "{:.1}{} | {:.0}% | {:.1}hPa | IAQ {}",
-                disp_temp, unit, e.humidity_pct, e.pressure_hpa, e.iaq_score
-            );
-        } else if e.sensor.has_humidity() {
-            let _ = write!(
-                l1,
-                "{:.1}{} | {:.0}% | {:.1}hPa | {:.0}m",
-                disp_temp, unit, e.humidity_pct, e.pressure_hpa, e.altitude_m
-            );
+        if !e.connected {
+            let _ = l1.push_str("Sensor offline");
         } else {
-            let _ = write!(l1, "{:.1}{} | {:.1} hPa | {:.0}m", disp_temp, unit, e.pressure_hpa, e.altitude_m);
+            let disp_temp = if snap.use_fahrenheit {
+                e.temp_c * 1.8 + 32.0
+            } else {
+                e.temp_c
+            };
+            let unit = if snap.use_fahrenheit { "F" } else { "C" };
+            if e.sensor.has_gas() {
+                let _ = write!(
+                    l1,
+                    "{:.1}{} | {:.0}% | {:.1}hPa | IAQ {}",
+                    disp_temp, unit, e.humidity_pct, e.pressure_hpa, e.iaq_score
+                );
+            } else if e.sensor.has_humidity() {
+                let _ = write!(
+                    l1,
+                    "{:.1}{} | {:.0}% | {:.1}hPa | {:.0}m",
+                    disp_temp, unit, e.humidity_pct, e.pressure_hpa, e.altitude_m
+                );
+            } else {
+                let _ = write!(l1, "{:.1}{} | {:.1} hPa | {:.0}m", disp_temp, unit, e.pressure_hpa, e.altitude_m);
+            }
         }
         Text::with_alignment(
             l1.as_str(),
@@ -2208,8 +2273,8 @@ fn draw_env_clock_values<D: DrawTarget<Color = Rgb565>>(
     let strip2_dirty = prev.is_none_or(|p| {
         p.mining_enabled != snap.mining_enabled
             || p.shares_ok != snap.shares_ok
-            || (p.env.qnh_hpa - e.qnh_hpa).abs() >= 0.05
-            || (p.total_khs - snap.total_khs).abs() >= 10.0
+            || q_f32(p.env.qnh_hpa, 10.0) != q_f32(e.qnh_hpa, 10.0)
+            || q_f32(p.total_khs, 0.1) != q_f32(snap.total_khs, 0.1)
             || (p.total_khs >= 1000.0) != (snap.total_khs >= 1000.0)
     });
     if strip2_dirty {
@@ -2281,23 +2346,37 @@ fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnaps
     Ok(())
 }
 
-fn draw_ap_setup<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
-    draw_card(disp, 6, 34, 308, 162)?;
-    // 8px white quiet zone around 29x29 QR at 4px/module (116x116 inside 132x132) without double-drawing center
-    fill_rect(disp, 14, 42, 132, 8, Rgb565::WHITE)?;
-    fill_rect(disp, 14, 166, 132, 8, Rgb565::WHITE)?;
-    fill_rect(disp, 14, 50, 8, 116, Rgb565::WHITE)?;
-    fill_rect(disp, 138, 50, 8, 116, Rgb565::WHITE)?;
-    let qr_pixels = (0..(116usize * 116usize)).map(|i| {
-        let r = (i / 116) / 4;
-        let c = (i % 116) / 4;
-        if (AP_QR_29[r] >> c) & 1 != 0 {
+fn draw_qr_matrix<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    rows: &[u32],
+    x: i32,
+    y: i32,
+    scale: usize,
+    quiet: u32,
+) -> Result<(), D::Error> {
+    let px = (rows.len() * scale) as u32;
+    let total = px + 2 * quiet;
+    let qi = quiet as i32;
+    fill_rect(disp, x, y, total, quiet, Rgb565::WHITE)?;
+    fill_rect(disp, x, y + qi + px as i32, total, quiet, Rgb565::WHITE)?;
+    fill_rect(disp, x, y + qi, quiet, px, Rgb565::WHITE)?;
+    fill_rect(disp, x + qi + px as i32, y + qi, quiet, px, Rgb565::WHITE)?;
+    let side = px as usize;
+    let qr_pixels = (0..(side * side)).map(|i| {
+        let r = (i / side) / scale;
+        let c = (i % side) / scale;
+        if (rows[r] >> c) & 1 != 0 {
             Rgb565::BLACK
         } else {
             Rgb565::WHITE
         }
     });
-    disp.fill_contiguous(&Rectangle::new(Point::new(22, 50), Size::new(116, 116)), qr_pixels)?;
+    disp.fill_contiguous(&Rectangle::new(Point::new(x + qi, y + qi), Size::new(px, px)), qr_pixels)
+}
+
+fn draw_ap_setup<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+    draw_card(disp, 6, 34, 308, 162)?;
+    draw_qr_matrix(disp, &AP_QR_29, 14, 42, 4, 8)?;
     Text::new(
         "Open AP (no pass)",
         Point::new(26, 188),
@@ -2405,21 +2484,7 @@ fn draw_ip_qr<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) ->
     let mut url: String<32> = String::new();
     let _ = write!(url, "http://{}/", snap.ip_str);
     if let Some(qr) = encode_qr_v2_l(url.as_str()) {
-        // 12px (3-module) white quiet zone around 25x25 QR at 4px/module (100x100 inside 124x124)
-        fill_rect(disp, 14, 42, 124, 12, Rgb565::WHITE)?;
-        fill_rect(disp, 14, 154, 124, 12, Rgb565::WHITE)?;
-        fill_rect(disp, 14, 54, 12, 100, Rgb565::WHITE)?;
-        fill_rect(disp, 126, 54, 12, 100, Rgb565::WHITE)?;
-        let qr_pixels = (0..(100usize * 100usize)).map(|i| {
-            let r = (i / 100) / 4;
-            let c = (i % 100) / 4;
-            if (qr[r] >> c) & 1 != 0 {
-                Rgb565::BLACK
-            } else {
-                Rgb565::WHITE
-            }
-        });
-        disp.fill_contiguous(&Rectangle::new(Point::new(26, 54), Size::new(100, 100)), qr_pixels)?;
+        draw_qr_matrix(disp, &qr, 14, 42, 4, 12)?;
     }
     Text::new(
         "DASHBOARD QR",

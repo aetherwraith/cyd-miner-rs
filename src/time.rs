@@ -198,6 +198,9 @@ fn parse_posix_offset<'a>(s: &'a str) -> Option<(i32, &'a str)> {
     let h: i32 = parts.next()?.parse().ok()?;
     let m: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     let sec: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    if !(0..=24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        return None;
+    }
     Some((sign * (h * 3600 + m * 60 + sec), &rest[end..]))
 }
 
@@ -214,6 +217,9 @@ fn parse_time_of_day(s: &str) -> i32 {
     let h: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(2);
     let m: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     let sec: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    if !(0..=167).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        return 2 * 3600;
+    }
     sign * (h * 3600 + m * 60 + sec)
 }
 
@@ -464,6 +470,11 @@ impl SolarCache {
     }
 
     pub fn night_fraction(&mut self, utc_secs: u32, lat_deg: f32, lon_deg: f32, fade_mins: u8) -> f32 {
+        if !lat_deg.is_finite() || !lon_deg.is_finite() {
+            return 0.0;
+        }
+        let lat_deg = lat_deg.clamp(-89.9, 89.9);
+        let lon_deg = lon_deg.clamp(-180.0, 180.0);
         let days = (utc_secs as i64).div_euclid(86_400);
         let tod_secs = (utc_secs as i64).rem_euclid(86_400);
         let lat_m = (lat_deg * 1000.0) as i32;

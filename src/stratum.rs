@@ -105,6 +105,7 @@ pub struct SubscribeInfo {
 
 pub enum StratumEvent {
     ConfigureOk { version_mask: u32 },
+    SetVersionMask(u32),
     SubscribeOk(SubscribeInfo),
     SubscribeErr,
     SetExtranonce(SubscribeInfo),
@@ -323,6 +324,18 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
                     return StratumEvent::SetExtranonce(info);
                 }
             }
+            "mining.set_version_mask" => {
+                if let Some(params) = find_array_after(trimmed, "params") {
+                    let mut cur = params.strip_prefix('[').unwrap_or("").trim_ascii_start();
+                    if cur.starts_with('"')
+                        && let Some(m_hex) = next_quoted_str(&mut cur)
+                    {
+                        let clean = m_hex.trim_start_matches("0x").trim_start_matches("0X");
+                        let mask = u32::from_str_radix(clean, 16).unwrap_or(0) & 0x1FFF_E000;
+                        return StratumEvent::SetVersionMask(mask);
+                    }
+                }
+            }
             "client.reconnect" => {
                 let mut host: Option<String<64>> = None;
                 let mut port: Option<u16> = None;
@@ -375,7 +388,8 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
     if let Some(id_val) = crate::json_u32(trimmed, &["id"]) {
         if conf_id > 0 && id_val == conf_id {
             let mut mask = 0u32;
-            if crate::json_bool_in(trimmed, &["version-rolling"], None) == Some(true)
+            if !has_non_null_error(trimmed)
+                && crate::json_bool_in(trimmed, &["version-rolling"], None) == Some(true)
                 && let Some(m_hex) = crate::json_str_in(trimmed, &["version-rolling.mask"], None)
             {
                 let clean = m_hex.trim_start_matches("0x").trim_start_matches("0X");
@@ -410,6 +424,14 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
 }
 
 fn has_stale_error(s: &str) -> bool {
+    if let Some(err_val) = crate::find_json_val(s, "error")
+        && let Some(inner) = err_val.strip_prefix('[')
+    {
+        let code_tok = inner.trim_ascii_start().split([',', ']']).next().unwrap_or("").trim_ascii();
+        if code_tok == "21" {
+            return true;
+        }
+    }
     let b = s.as_bytes();
     b.windows(5).any(|w| w.eq_ignore_ascii_case(b"stale"))
         || b.windows(13).any(|w| w.eq_ignore_ascii_case(b"job not found"))

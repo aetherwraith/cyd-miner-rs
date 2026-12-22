@@ -288,6 +288,11 @@ pub fn parse_f64_ascii(s: &str) -> Option<f64> {
     }
     let mut val = mant as f64;
     if scale != 0 && val != 0.0 {
+        // Split huge negative exponents so `10^|scale|` doesn't overflow to `inf` before dividing.
+        while scale < -300 {
+            val /= 1e250_f64;
+            scale += 250;
+        }
         let mut e = scale.unsigned_abs();
         let mut p = 10.0_f64;
         let mut factor = 1.0_f64;

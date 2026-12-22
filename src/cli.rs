@@ -355,6 +355,8 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 if let (Some(ssid), Some(pw)) = (next_arg(), next_arg()) {
                     if ssid.len() > cfg.ssid.capacity() || pw.len() > cfg.wifi_pw.capacity() {
                         say("ERR: ssid/password exceeds max length (32/64)");
+                    } else if !crate::config::is_valid_wifi_pw(pw) {
+                        say("ERR: WiFi password must be empty (open) or 8-64 chars");
                     } else {
                         cfg.ssid = crate::hstr(ssid);
                         cfg.wifi_pw = crate::hstr(pw);
@@ -367,21 +369,37 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             Some("pool") => {
-                if let (Some(host), Some(port_s), Some(wallet)) =
+                if let (Some(host_raw), Some(port_s), Some(wallet)) =
                     (next_arg(), next_arg(), next_arg())
                 {
+                    let host = host_raw.trim_ascii();
                     let worker_opt = next_arg();
-                    if host.len() > cfg.pool_host.capacity()
-                        || wallet.len() > cfg.wallet.capacity()
+                    let bad_user = worker_opt.is_none()
+                        && wallet
+                            .rsplit_once('.')
+                            .map_or(wallet.len() > cfg.wallet.capacity(), |(w, _)| {
+                                w.len() > cfg.wallet.capacity()
+                            });
+                    if host.is_empty() {
+                        say("ERR: pool host cannot be empty");
+                    } else if host.len() > cfg.pool_host.capacity()
+                        || (worker_opt.is_some() && wallet.len() > cfg.wallet.capacity())
+                        || bad_user
                         || worker_opt.is_some_and(|w| w.len() > cfg.worker.capacity())
                     {
                         say("ERR: pool argument exceeds maximum length");
                     } else if let Some(port) = port_s.parse::<u16>().ok().filter(|&p| p > 0) {
                         cfg.pool_host = crate::hstr(host);
                         cfg.pool_port = port;
-                        cfg.wallet = crate::hstr(wallet);
                         if let Some(worker) = worker_opt {
+                            cfg.wallet = crate::hstr(wallet);
                             cfg.worker = crate::hstr(worker);
+                        } else {
+                            crate::config::split_user_worker(
+                                &mut cfg.wallet,
+                                &mut cfg.worker,
+                                wallet,
+                            );
                         }
                         fx.config_dirty = true;
                         fx.pool_reconnect = true;
@@ -390,7 +408,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                         say("ERR: invalid port");
                     }
                 } else {
-                    say("ERR: usage: set pool <host> <port> <wallet> [worker]");
+                    say("ERR: usage: set pool <host> <port> <wallet[.worker]> [worker]");
                 }
             }
             Some("static") => match next_arg() {
@@ -447,7 +465,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     fx.pool_reconnect = true;
                     say("OK: Backup pool disabled");
                 } else if let Some(port_s) = next_arg() {
-                    let host = first;
+                    let host = first.trim_ascii();
                     let user_opt = next_arg();
                     let pw_opt = next_arg();
                     let sd_opt = next_arg();
@@ -461,7 +479,9 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                         None => Ok(None),
                         Some(s) => s.parse::<u32>().map(Some).map_err(|_| ()),
                     };
-                    if host.len() > cfg.backup_pool_host.capacity()
+                    if host.is_empty() {
+                        say("ERR: backup pool host cannot be empty");
+                    } else if host.len() > cfg.backup_pool_host.capacity()
                         || bad_user
                         || pw_opt.is_some_and(|p| p.len() > cfg.backup_pool_pw.capacity())
                     {
@@ -599,8 +619,11 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     fx.config_dirty = true;
                     say("OK: MQTT disabled");
                 }
-                Some(host) => {
-                    if let Some(port) = next_arg()
+                Some(host_raw) => {
+                    let host = host_raw.trim_ascii();
+                    if host.is_empty() {
+                        say("ERR: mqtt host cannot be empty");
+                    } else if let Some(port) = next_arg()
                         .and_then(|p| p.parse::<u16>().ok())
                         .filter(|&p| p > 0)
                     {
@@ -703,6 +726,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     if crate::time::lookup_city(q).is_some() {
                         if cfg.set_city(q, true) {
                             fx.config_dirty = true;
+                            fx.qnh_sync = cfg.auto_qnh;
                         }
                         say_fmt(format_args!(
                             "OK: city ({:.4}, {:.4}, {})",
