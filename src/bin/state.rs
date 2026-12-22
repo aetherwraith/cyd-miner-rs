@@ -4,6 +4,7 @@ use critical_section::Mutex as CsMutex;
 use cyd_miner_rs::config::MinerConfig;
 use cyd_miner_rs::env::{EnvHistory, EnvSnapshot};
 use cyd_miner_rs::mqtt::{MqttCmd, MqttConnCfg};
+use cyd_miner_rs::ota::AltSlotMeta;
 use cyd_miner_rs::sha256_miner::{abort_hw_mining, hash_to_difficulty};
 use cyd_miner_rs::stratum::{PreparedWork, hash_meets_nbits};
 use cyd_miner_rs::web::{ConfigPatch, HistorySnapshot, NotableShare, PreviewPatch, WebTelemetry};
@@ -91,6 +92,13 @@ pub static LAST_JOB_UPTIME_S: AtomicU32 = AtomicU32::new(0);
 pub static HW_STALLS: AtomicU32 = AtomicU32::new(0);
 pub static STATS_RESET_REQ: AtomicBool = AtomicBool::new(false);
 pub static CORE1_RESET_BEST: AtomicBool = AtomicBool::new(false);
+pub static LDR_RAW: AtomicU32 = AtomicU32::new(0);
+pub static ALT_OTA_META: CsMutex<RefCell<AltSlotMeta>> = CsMutex::new(RefCell::new(AltSlotMeta {
+    slot: "",
+    version: String::new(),
+    build_date: String::new(),
+    valid: false,
+}));
 
 pub static WIFI_SCAN_JSON: Mutex<CriticalSectionRawMutex, Option<alloc::boxed::Box<String<512>>>> =
     Mutex::new(None);

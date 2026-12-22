@@ -2,12 +2,42 @@
 
 use crate::web::WebTelemetry;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as AsyncWrite;
 use heapless::String;
 use log::{info, warn};
+
+static MQTT_CONNECTED: AtomicBool = AtomicBool::new(false);
+static MQTT_GOODBYE_SIG: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static MQTT_EVENT_QUEUE: Channel<CriticalSectionRawMutex, (String<24>, String<96>), 4> =
+    Channel::new();
+
+/// Signal the MQTT client to publish `offline` + clean `DISCONNECT` before rebooting.
+pub fn signal_mqtt_goodbye() {
+    if MQTT_CONNECTED.load(Ordering::Acquire) {
+        MQTT_GOODBYE_SIG.signal(());
+    }
+}
+
+/// Queue an immediate non-retained `{base_topic}/event` JSON pulse (dropped if MQTT isn't connected).
+pub fn queue_mqtt_event(event: &str, detail: &str) {
+    if MQTT_CONNECTED.load(Ordering::Acquire) {
+        let _ = MQTT_EVENT_QUEUE.try_send((crate::hstr(event), crate::hstr(detail)));
+    }
+}
+
+struct MqttConnGuard;
+impl Drop for MqttConnGuard {
+    fn drop(&mut self) {
+        MQTT_CONNECTED.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct MqttConnCfg {
@@ -163,15 +193,15 @@ const HA_ENTITIES: &[HaEntity] = &[
     ("sensor", "hashrate", "Hashrate", "{{ value_json.rate_khs }}", "kH/s", "", "measurement", ""),
     ("sensor", "shares_ok", "Accepted Shares", "{{ value_json.shares_ok }}", "", "", "total_increasing", ""),
     ("sensor", "shares_rej", "Rejected Shares", "{{ value_json.shares_rej }}", "", "", "total_increasing", ""),
-    ("sensor", "shares_stale", "Stale Shares", "{{ value_json.shares_stale }}", "", "", "total_increasing", ""),
+    ("sensor", "shares_stale", "Stale Shares", "{{ value_json.shares_stale }}", "", "", "total_increasing", ",\"ent_cat\":\"diagnostic\""),
     ("sensor", "best_diff", "Best Difficulty", "{{ value_json.best_diff }}", "", "", "measurement", ""),
     ("sensor", "blocks_found", "Blocks Found", "{{ value_json.blocks_found }}", "", "", "total_increasing", ""),
-    ("sensor", "pool_ping", "Pool Ping", "{{ value_json.pool_ping_ms }}", "ms", "duration", "measurement", ""),
+    ("sensor", "pool_ping", "Pool Ping", "{{ value_json.pool_ping_ms }}", "ms", "duration", "measurement", ",\"ent_cat\":\"diagnostic\""),
     ("sensor", "pool_luck", "Pool Luck", "{{ value_json.pool_luck_pct }}", "%", "", "measurement", ""),
     ("sensor", "block_height", "Chain Height", "{{ value_json.block_height }}", "", "", "measurement", ""),
     ("sensor", "temp_c", "Chip Temperature", "{{ value_json.temp_c }}", "°C", "temperature", "measurement", ""),
-    ("sensor", "wifi_rssi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength", "measurement", ""),
-    ("sensor", "uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration", "total_increasing", ""),
+    ("sensor", "wifi_rssi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength", "measurement", ",\"ent_cat\":\"diagnostic\""),
+    ("sensor", "uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration", "total_increasing", ",\"ent_cat\":\"diagnostic\""),
     ("binary_sensor", "pool", "Pool Online", "{{ 'ON' if value_json.pool else 'OFF' }}", "", "connectivity", "", ""),
     ("binary_sensor", "thermal", "Thermal Throttle", "{{ 'ON' if value_json.thermal_throttle else 'OFF' }}", "", "problem", "", ""),
     ("switch", "screen", "Screen", "{{ 'ON' if value_json.screen_on else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"screen_on\",\"pl_off\":\"screen_off\""),
@@ -191,6 +221,8 @@ const HA_ENV_BASIC_ENTITIES: &[HaEntity] = &[
 
 const HA_ENV_HUM_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_humidity", "Room Humidity", "{{ value_json.env_humidity | default(none) }}", "%", "humidity", "measurement", ""),
+    ("sensor", "env_abs_hum", "Absolute Humidity", "{{ value_json.env_abs_hum | default(none) }}", "g/m³", "", "measurement", ""),
+    ("sensor", "env_comfort", "Room Comfort", "{{ value_json.env_comfort | default(none) }}", "", "", "", ""),
 ];
 
 const HA_ENV_GAS_ENTITIES: &[HaEntity] = &[
@@ -202,20 +234,21 @@ async fn publish_ha_env_entities(
     sock: &mut TcpSocket<'_>,
     node_id: &str,
     base_topic: &str,
+    ip_str: &str,
     kind: crate::env::SensorKind,
     topic_buf: &mut String<80>,
     payload_buf: &mut String<704>,
 ) -> bool {
-    if !publish_ha_entities(sock, node_id, base_topic, HA_ENV_BASIC_ENTITIES, topic_buf, payload_buf).await {
+    if !publish_ha_entities(sock, node_id, base_topic, ip_str, HA_ENV_BASIC_ENTITIES, topic_buf, payload_buf).await {
         return false;
     }
     if kind.has_humidity()
-        && !publish_ha_entities(sock, node_id, base_topic, HA_ENV_HUM_ENTITIES, topic_buf, payload_buf).await
+        && !publish_ha_entities(sock, node_id, base_topic, ip_str, HA_ENV_HUM_ENTITIES, topic_buf, payload_buf).await
     {
         return false;
     }
     if kind.has_gas()
-        && !publish_ha_entities(sock, node_id, base_topic, HA_ENV_GAS_ENTITIES, topic_buf, payload_buf).await
+        && !publish_ha_entities(sock, node_id, base_topic, ip_str, HA_ENV_GAS_ENTITIES, topic_buf, payload_buf).await
     {
         return false;
     }
@@ -226,6 +259,7 @@ async fn publish_ha_entities(
     sock: &mut TcpSocket<'_>,
     node_id: &str,
     base_topic: &str,
+    ip_str: &str,
     entities: &[HaEntity],
     topic_buf: &mut String<80>,
     payload_buf: &mut String<704>,
@@ -263,6 +297,9 @@ async fn publish_ha_entities(
         ok = ok && crate::write_json_str(payload_buf, node_id).is_ok();
         ok = ok && write!(payload_buf, "],\"name\":").is_ok();
         ok = ok && crate::write_json_str(payload_buf, node_id).is_ok();
+        if ok && !ip_str.is_empty() && ip_str != "--" {
+            ok = write!(payload_buf, ",\"cu\":\"http://{}/\"", ip_str).is_ok();
+        }
         ok = ok
             && write!(
                 payload_buf,
@@ -427,7 +464,15 @@ where
         return false;
     }
     rx_len = 0;
+    MQTT_GOODBYE_SIG.reset();
+    MQTT_CONNECTED.store(true, Ordering::Release);
+    let _conn_guard = MqttConnGuard;
     info!("MQTT connected to {}:{}", conn_cfg.host, conn_cfg.port);
+
+    let mut ip_buf: String<16> = String::new();
+    if let Some(v4) = stack.config_v4() {
+        let _ = write!(ip_buf, "{}", v4.address.address());
+    }
 
     let mut last_cfg_gen = get_cfg_gen();
     if !stream_publish(&mut sock, &topic_buf, b"online", true).await {
@@ -437,6 +482,7 @@ where
         &mut sock,
         host_name,
         base_topic,
+        ip_buf.as_str(),
         HA_ENTITIES,
         &mut topic_buf,
         &mut payload_buf,
@@ -500,6 +546,7 @@ where
                     &mut sock,
                     host_name,
                     base_topic,
+                    ip_buf.as_str(),
                     cur_env_kind,
                     &mut topic_buf,
                     &mut payload_buf,
@@ -549,7 +596,17 @@ where
                     )
                     .is_ok();
                     if ok && tel.env.sensor.has_humidity() {
-                        ok = write!(payload_buf, ",\"env_humidity\":{:.1}", tel.env.humidity_pct).is_ok();
+                        let comf = crate::env::comfort_desc(
+                            tel.env.temp_c,
+                            tel.env.humidity_pct,
+                            tel.env.dew_point_c,
+                        );
+                        ok = write!(
+                            payload_buf,
+                            ",\"env_humidity\":{:.1},\"env_abs_hum\":{:.1},\"env_comfort\":\"{}\"",
+                            tel.env.humidity_pct, tel.env.abs_humidity_gm3, comf
+                        )
+                        .is_ok();
                     }
                     if ok && tel.env.sensor.has_gas() {
                         ok = write!(
@@ -576,6 +633,21 @@ where
             }
         }
 
+        // Drain any pending instant non-retained MQTT events (`{base_topic}/event`).
+        while let Ok((ev, detail)) = MQTT_EVENT_QUEUE.try_receive() {
+            topic_buf.clear();
+            let _ = write!(topic_buf, "{}/event", base_topic);
+            payload_buf.clear();
+            let _ = payload_buf.push_str("{\"event\":");
+            let _ = crate::write_json_str(&mut payload_buf, &ev);
+            let _ = payload_buf.push_str(",\"detail\":");
+            let _ = crate::write_json_str(&mut payload_buf, &detail);
+            let _ = write!(payload_buf, ",\"uptime_s\":{}}}", Instant::now().as_secs());
+            if !stream_publish(&mut sock, &topic_buf, payload_buf.as_bytes(), false).await {
+                return true;
+            }
+        }
+
         let rem = |limit: Duration, elapsed: Duration| {
             limit.checked_sub(elapsed).unwrap_or(Duration::from_secs(0))
         };
@@ -587,9 +659,36 @@ where
             .min(Duration::from_secs(5))
             .max(Duration::from_millis(50));
 
-        match embassy_time::with_timeout(wait_for, sock.read(&mut rx_stream[rx_len..])).await {
-            Ok(Ok(0)) | Ok(Err(_)) => break,
-            Ok(Ok(n)) => {
+        match embassy_futures::select::select3(
+            MQTT_GOODBYE_SIG.wait(),
+            MQTT_EVENT_QUEUE.receive(),
+            embassy_time::with_timeout(wait_for, sock.read(&mut rx_stream[rx_len..])),
+        )
+        .await
+        {
+            embassy_futures::select::Either3::First(()) => {
+                topic_buf.clear();
+                let _ = write!(topic_buf, "{}/status", base_topic);
+                let _ = stream_publish(&mut sock, &topic_buf, b"offline", true).await;
+                let _ = sock.write_all(&[0xE0, 0x00]).await;
+                let _ = sock.flush().await;
+                break;
+            }
+            embassy_futures::select::Either3::Second((ev, detail)) => {
+                topic_buf.clear();
+                let _ = write!(topic_buf, "{}/event", base_topic);
+                payload_buf.clear();
+                let _ = payload_buf.push_str("{\"event\":");
+                let _ = crate::write_json_str(&mut payload_buf, &ev);
+                let _ = payload_buf.push_str(",\"detail\":");
+                let _ = crate::write_json_str(&mut payload_buf, &detail);
+                let _ = write!(payload_buf, ",\"uptime_s\":{}}}", Instant::now().as_secs());
+                if !stream_publish(&mut sock, &topic_buf, payload_buf.as_bytes(), false).await {
+                    break;
+                }
+            }
+            embassy_futures::select::Either3::Third(Ok(Ok(0)) | Ok(Err(_))) => break,
+            embassy_futures::select::Either3::Third(Ok(Ok(n))) => {
                 last_rx = Instant::now();
                 if drain_rem > 0 {
                     let skip = drain_rem.min(n);
@@ -714,6 +813,7 @@ where
                         &mut sock,
                         host_name,
                         base_topic,
+                        ip_buf.as_str(),
                         HA_ENTITIES,
                         &mut topic_buf,
                         &mut payload_buf,
@@ -726,7 +826,7 @@ where
                     last_pub = None;
                 }
             }
-            Err(_) => {}
+            embassy_futures::select::Either3::Third(Err(_)) => {}
         }
     }
     true

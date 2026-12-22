@@ -110,6 +110,12 @@ pub struct MinerConfig {
     pub night_start_mins: i16,
     pub night_end_mins: i16,
     pub ota_require_sha256: bool,
+    pub mine_start_mins: i16,
+    pub mine_end_mins: i16,
+    pub ntp_host: String<48>,
+    pub ota_hmac_key: String<32>,
+    pub dac_chime: bool,
+    pub local_only_chain: bool,
 }
 
 impl Default for MinerConfig {
@@ -186,6 +192,12 @@ impl Default for MinerConfig {
             night_start_mins: -1,
             night_end_mins: -1,
             ota_require_sha256: false,
+            mine_start_mins: -1,
+            mine_end_mins: -1,
+            ntp_host: String::new(),
+            ota_hmac_key: String::new(),
+            dac_chime: false,
+            local_only_chain: false,
         }
     }
 }
@@ -564,6 +576,18 @@ impl MinerConfig {
                     cfg.night_end_mins = if (0..1440).contains(&v) { v } else { -1 };
                 }
                 "ota_require_sha256" => cfg.ota_require_sha256 = json_val_bool(raw)?,
+                "mine_start_mins" => {
+                    let v: i16 = json_val_num(raw)?;
+                    cfg.mine_start_mins = if (0..1440).contains(&v) { v } else { -1 };
+                }
+                "mine_end_mins" => {
+                    let v: i16 = json_val_num(raw)?;
+                    cfg.mine_end_mins = if (0..1440).contains(&v) { v } else { -1 };
+                }
+                "ntp_host" => cfg.ntp_host = json_val_str(raw, false)?,
+                "ota_hmac_key" => cfg.ota_hmac_key = json_val_str(raw, false)?,
+                "dac_chime" => cfg.dac_chime = json_val_bool(raw)?,
+                "local_only_chain" => cfg.local_only_chain = json_val_bool(raw)?,
                 _ => {}
             }
             Ok(())
@@ -698,7 +722,7 @@ impl MinerConfig {
         };
         write!(
             out,
-            ",\"env_temp_offset\":{:.2},\"env_idle_offset\":{:.2},\"env_temp_limit\":{:.1},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{},\"night_start_mins\":{},\"night_end_mins\":{},\"ota_require_sha256\":{}",
+            ",\"env_temp_offset\":{:.2},\"env_idle_offset\":{:.2},\"env_temp_limit\":{:.1},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{},\"night_start_mins\":{},\"night_end_mins\":{},\"ota_require_sha256\":{},\"mine_start_mins\":{},\"mine_end_mins\":{},\"dac_chime\":{},\"local_only_chain\":{}",
             env_off,
             env_idle_off,
             env_tlim,
@@ -710,10 +734,16 @@ impl MinerConfig {
             self.env_cycle_secs.clamp(3, 300),
             self.night_start_mins,
             self.night_end_mins,
-            self.ota_require_sha256
+            self.ota_require_sha256,
+            self.mine_start_mins,
+            self.mine_end_mins,
+            self.dac_chime,
+            self.local_only_chain
         )?;
         w_str(out, false, "chain_api_url", &self.chain_api_url)?;
         w_str(out, false, "alert_url", &self.alert_url)?;
+        w_str(out, false, "ntp_host", &self.ntp_host)?;
+        w_str(out, false, "ota_hmac_key", mask_or(masked_web, &self.ota_hmac_key))?;
         if !masked_web {
             let bd = if self.best_diff.is_finite()
                 && self.best_diff >= 0.0
@@ -730,6 +760,12 @@ impl MinerConfig {
             )?;
         }
         out.write_char('}')
+    }
+
+    /// Active OTA HMAC-SHA256 key (`None` if disabled/empty).
+    pub fn active_ota_hmac_key(&self) -> Option<&str> {
+        let k = self.ota_hmac_key.trim_ascii();
+        if k.is_empty() { None } else { Some(k) }
     }
 }
 

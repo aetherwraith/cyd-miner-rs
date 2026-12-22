@@ -138,3 +138,27 @@ test("parseAppDesc, normVer, parseHHMM, fmtHHMM", () => {
   assert.equal(fmtHHMM(1350), "22:30");
   assert.equal(fmtHHMM(-1), "");
 });
+
+test("v1.1.0 UI controls & endpoints wired cleanly in index.html and update.html", () => {
+  for (const needle of [
+    "/api/diag",
+    "/api/diag/i2c_scan",
+    "/api/peers",
+    "/api/alert/test",
+    "mine_start_mins",
+    "ntp_host",
+    "ota_hmac_key",
+    "dac_chime",
+    "local_only_chain",
+    "X-Firmware-Sig",
+    "fl_can",
+    "fl_auto",
+    "fleetBackupAll",
+    "sc_pool",
+  ]) {
+    assert.ok(indexHtml.includes(needle), `index.html missing ${needle}`);
+  }
+  for (const needle of ["X-Firmware-Sig", "otaProgressPct", "altVersion", "hmacRequired"]) {
+    assert.ok(updateHtml.includes(needle), `update.html missing ${needle}`);
+  }
+});

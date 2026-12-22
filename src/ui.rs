@@ -966,6 +966,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 q_f32(p.total_khs, 10.0) != q_f32(snap.total_khs, 10.0)
                     || q_f32(p.hw_khs, 10.0) != q_f32(snap.hw_khs, 10.0)
                     || q_f32(p.sw_khs, 10.0) != q_f32(snap.sw_khs, 10.0)
+                    || p.mining_enabled != snap.mining_enabled
+                    || p.accent != snap.accent
             });
             if bench_dirty {
                 draw_bench_values(disp, snap)?;
@@ -1517,6 +1519,8 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     let hero_right_dirty = prev.is_none_or(|p| {
         p.env.iaq_score != e.iaq_score
             || q_f32(p.env.gas_kohm, 10.0) != q_f32(e.gas_kohm, 10.0)
+            || q_f32(p.env.humidity_pct, 1.0) != q_f32(e.humidity_pct, 1.0)
+            || q_f32(p.env.abs_humidity_gm3, 10.0) != q_f32(e.abs_humidity_gm3, 10.0)
             || q_f32(disp_temp(p.env.dew_point_c), 10.0) != q_f32(disp_temp(e.dew_point_c), 10.0)
             || q_f32(p.env.pressure_hpa, 1.0) != q_f32(e.pressure_hpa, 1.0)
             || q_f32(p.env.pressure_delta_3h, 10.0) != q_f32(e.pressure_delta_3h, 10.0)
@@ -1563,8 +1567,27 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
             )
             .draw(disp)?;
         } else if e.sensor.has_humidity() {
-            let mut d_s: String<20> = String::new();
-            let _ = write!(d_s, "Dew {:.1}{}", disp_temp(e.dew_point_c), unit);
+            let comf = crate::env::comfort_desc(e.temp_c, e.humidity_pct, e.dew_point_c);
+            let comf_col = match comf {
+                "MOLD RISK" => AMBER,
+                "HUMID" | "DRY" => GOLD,
+                _ => EMERALD,
+            };
+            Text::with_alignment(
+                comf,
+                Point::new(306, 72),
+                MonoTextStyle::new(&FONT_7X13_BOLD, comf_col),
+                Alignment::Right,
+            )
+            .draw(disp)?;
+            let mut d_s: String<26> = String::new();
+            let _ = write!(
+                d_s,
+                "Dew {:.1}{} | {:.1}g/m3",
+                disp_temp(e.dew_point_c),
+                unit,
+                e.abs_humidity_gm3
+            );
             Text::with_alignment(
                 d_s.as_str(),
                 Point::new(306, 90),
@@ -1590,21 +1613,24 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
 
     let hum_dirty = prev.is_none_or(|p| {
         q_f32(p.env.humidity_pct, 10.0) != q_f32(e.humidity_pct, 10.0)
-            || q_f32(p.env.min_hum_pct, 1.0) != q_f32(e.min_hum_pct, 1.0)
-            || q_f32(p.env.max_hum_pct, 1.0) != q_f32(e.max_hum_pct, 1.0)
-            || p.env.extremes_valid != e.extremes_valid
+            || q_f32(p.env.abs_humidity_gm3, 10.0) != q_f32(e.abs_humidity_gm3, 10.0)
+            || q_f32(p.env.temp_c, 10.0) != q_f32(e.temp_c, 10.0)
     });
     if hum_dirty {
         fill_rect(disp, 10, 146, 90, 44, CARD_BG)?;
         let mut c1: String<14> = String::new();
         let mut c1s: String<16> = String::new();
+        let mut c1_col = TEXT_MUTED;
         if e.sensor.has_humidity() {
             let _ = write!(c1, "{:.1}%", e.humidity_pct);
-            if e.extremes_valid {
-                let _ = write!(c1s, "L:{:.0} H:{:.0}%", e.min_hum_pct, e.max_hum_pct);
-            } else {
-                let _ = c1s.push_str("RH");
-            }
+            let comf = crate::env::comfort_desc(e.temp_c, e.humidity_pct, e.dew_point_c);
+            let short = if comf == "MOLD RISK" { "MOLD!" } else { comf };
+            c1_col = match comf {
+                "MOLD RISK" => AMBER,
+                "HUMID" | "DRY" => GOLD,
+                _ => EMERALD,
+            };
+            let _ = write!(c1s, "{:.1}g {}", e.abs_humidity_gm3, short);
         } else {
             let _ = c1.push_str("--");
             let _ = c1s.push_str("BMP280");
@@ -1616,9 +1642,9 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
         )
         .draw(disp)?;
         Text::new(
-            c1s.as_str(),
+            crate::prefix_chars(c1s.as_str(), 14),
             Point::new(14, 186),
-            MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+            MonoTextStyle::new(&FONT_6X10, c1_col),
         )
         .draw(disp)?;
     }
@@ -2343,6 +2369,26 @@ fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnaps
     line.clear();
     let _ = write!(line, "{:>6.1} KH/s", snap.total_khs);
     Text::new(line.as_str(), Point::new(132, 134), MonoTextStyle::new(&FONT_7X13_BOLD, EMERALD)).draw(disp)?;
+
+    // Interactive Mining Pause / Resume pill (tap x=216..306, y=152..184)
+    let (pill_bg, pill_fg, pill_txt) = if snap.mining_enabled {
+        (EMERALD, BG, "MINING")
+    } else {
+        (AMBER, BG, "PAUSED")
+    };
+    RoundedRectangle::with_equal_corners(
+        Rectangle::new(Point::new(220, 154), Size::new(84, 26)),
+        Size::new(6, 6),
+    )
+    .into_styled(PrimitiveStyle::with_fill(pill_bg))
+    .draw(disp)?;
+    Text::with_alignment(
+        pill_txt,
+        Point::new(262, 171),
+        MonoTextStyle::new(&FONT_7X13_BOLD, pill_fg),
+        Alignment::Center,
+    )
+    .draw(disp)?;
     Ok(())
 }
 

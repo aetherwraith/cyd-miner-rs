@@ -3,7 +3,7 @@ autobins     = false
 edition      = "2024"
 name         = "cyd-miner-rs"
 rust-version = "1.100"
-version      = "1.0.3"
+version      = "1.1.0"
 
 [[bin]]
 name = "cyd-miner-rs"

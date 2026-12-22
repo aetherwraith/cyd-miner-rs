@@ -261,6 +261,66 @@ pub fn sha256d(data: &[u8]) -> [u8; 32] {
     sha256(&first)
 }
 
+/// Streaming RFC 2104 HMAC-SHA256 for optional OTA cryptographic authenticity (`X-Firmware-Sig`).
+#[derive(Clone, Copy)]
+pub struct HmacSha256 {
+    inner: Sha256State,
+    outer_pad: [u8; 64],
+}
+
+impl HmacSha256 {
+    pub fn new(key: &[u8]) -> Self {
+        let mut k_block = [0u8; 64];
+        if key.len() > 64 {
+            k_block[..32].copy_from_slice(&sha256(key));
+        } else {
+            k_block[..key.len()].copy_from_slice(key);
+        }
+        let mut inner_pad = [0x36u8; 64];
+        let mut outer_pad = [0x5Cu8; 64];
+        for i in 0..64 {
+            inner_pad[i] ^= k_block[i];
+            outer_pad[i] ^= k_block[i];
+        }
+        let mut inner = Sha256State::new();
+        inner.update(&inner_pad);
+        Self { inner, outer_pad }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        let inner_hash = self.inner.finalize();
+        let mut outer = Sha256State::new();
+        outer.update(&self.outer_pad);
+        outer.update(&inner_hash);
+        outer.finalize()
+    }
+}
+
+/// Constant-time 32-byte equality check (for HMAC/SHA-256 verification).
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+pub fn active_hw_loop_tier() -> u8 {
+    HW_LOOP_TIER.load(Ordering::Relaxed)
+}
+
+pub const fn hw_loop_tier_name(tier: u8) -> &'static str {
+    match tier {
+        0 => "fast (247c)",
+        1 => "margin (257c)",
+        _ => "wide (317c)",
+    }
+}
+
 /// Precomputed job context for fast 80-byte Bitcoin block header mining.
 #[derive(Clone, Copy)]
 pub struct PreparedHeader {

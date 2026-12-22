@@ -16,7 +16,6 @@ use cyd_miner_rs::stratum::{
 };
 use cyd_miner_rs::time::local_offset_secs;
 use cyd_miner_rs::web::{NotableShare, WebAction, last_http_activity_secs, run_http_server};
-use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{Runner, Stack};
@@ -269,7 +268,7 @@ pub async fn env_task(
                 } else {
                     c.env_temp_offset
                 };
-                (eff_off, c.qnh_hpa, c.auto_qnh, c.latitude, c.longitude)
+                (eff_off, c.qnh_hpa, c.auto_qnh, c.latitude, c.longitude, c.local_only_chain)
             })
         },
         || {
@@ -353,6 +352,7 @@ pub async fn chain_task(stack: Stack<'static>) {
             with_config(|c| c.resolved_coin(bkup))
         },
         || with_config(|c| c.chain_api_url.clone()),
+        || with_config(|c| c.local_only_chain),
         || with_config(|c| c.alert_url.clone()),
         || ALERT_QUEUE.try_receive().ok().map(|b| *b),
         || OTA_ACTIVE.load(Ordering::Relaxed),
@@ -390,9 +390,22 @@ async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
             continue;
         }
 
+        let mut last_hb: Option<Instant> = None;
         loop {
             if !stack.is_link_up() {
                 break;
+            }
+            if last_hb.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                last_hb = Some(Instant::now());
+                let host = with_config(|c| c.resolved_hostname());
+                let len = {
+                    let mut sw = cyd_miner_rs::SliceWriter::new(&mut pkt);
+                    let _ = sw.write_str("{\"event\":\"hb\",\"host\":");
+                    let _ = cyd_miner_rs::write_json_str(&mut sw, &host);
+                    let _ = sw.write_char('}');
+                    sw.len
+                };
+                let _ = sock.send_to(&pkt[..len], (Ipv4Addr::BROADCAST, 33339)).await;
             }
             match embassy_futures::select::select3(
                 Timer::after(Duration::from_secs(5)),
@@ -424,10 +437,17 @@ async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
                     if local_ip != Some(ep.endpoint.addr)
                         && let Ok(s) = core::str::from_utf8(&pkt[..n])
                     {
+                        let sender = cyd_miner_rs::json_str(s, &["host"]).unwrap_or("");
+                        let embassy_net::IpAddress::Ipv4(v4) = ep.endpoint.addr;
+                        cyd_miner_rs::web::record_lan_peer(
+                            v4.octets(),
+                            sender,
+                            Instant::now().as_secs() as u32,
+                        );
                         match cyd_miner_rs::json_str(s, &["event"]) {
                             Some("block") => {
-                                let sender = cyd_miner_rs::json_str(s, &["host"]).unwrap_or("peer");
-                                info!("Fleet block celebration received from {}", sender);
+                                let name = if sender.is_empty() { "peer" } else { sender };
+                                info!("Fleet block celebration received from {}", name);
                                 BLOCK_FOUND_FLASH.store(true, Ordering::Relaxed);
                             }
                             Some("share") => {
@@ -466,7 +486,18 @@ impl Drop for OtaActiveGuard {
     }
 }
 
-async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<usize, &'static str> {
+async fn run_ota_job(
+    job: OtaJob<'_, '_>,
+    sha_opt: Option<[u8; 32]>,
+    sig_opt: Option<[u8; 32]>,
+) -> Result<usize, &'static str> {
+    let hmac_key: Option<String<32>> =
+        with_config(|c| c.active_ota_hmac_key().map(cyd_miner_rs::hstr));
+    let expected_hmac = match (hmac_key.as_deref(), sig_opt) {
+        (Some(k), Some(sig)) => Some((k.as_bytes(), sig)),
+        (Some(_), None) => return Err("firmware hmac signature required"),
+        (None, _) => None,
+    };
     if OTA_ACTIVE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -493,6 +524,7 @@ async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<u
             cl,
             boundary,
             sha_opt,
+            expected_hmac,
             enter_flash_pause,
             exit_flash_pause,
             |pct| {
@@ -505,6 +537,7 @@ async fn run_ota_job(job: OtaJob<'_, '_>, sha_opt: Option<[u8; 32]>) -> Result<u
             flash,
             url,
             sha_opt,
+            expected_hmac,
             enter_flash_pause,
             exit_flash_pause,
             |pct| {
@@ -557,7 +590,11 @@ pub async fn http_task(stack: Stack<'static>) {
                 }
             }
         },
-        || OTA_ACTIVE.load(Ordering::Acquire),
+        || {
+            OTA_ACTIVE
+                .load(Ordering::Acquire)
+                .then(|| OTA_PROGRESS_PCT.load(Ordering::Acquire).min(100) as u8)
+        },
         |action| match action {
             WebAction::UpdateConfig(patch) => PENDING_WEB_PATCH.try_send(patch).is_ok(),
             WebAction::Preview(p) => PENDING_PREVIEW.try_send(p).is_ok(),
@@ -585,6 +622,18 @@ pub async fn http_task(stack: Stack<'static>) {
                 STATS_RESET_REQ.store(true, Ordering::Release);
                 true
             }
+            WebAction::TestAlert => {
+                let host = with_config(|c| c.resolved_hostname());
+                let mut msg: String<96> = String::new();
+                let _ = write!(
+                    msg,
+                    "Test alert from {} (cyd-miner-rs v{})",
+                    host,
+                    env!("CARGO_PKG_VERSION")
+                );
+                queue_alert("Test Alert", &msg);
+                true
+            }
             WebAction::Reboot => {
                 REBOOT_REQ.store(true, Ordering::Relaxed);
                 true
@@ -594,12 +643,16 @@ pub async fn http_task(stack: Stack<'static>) {
                 true
             }
         },
-        async |sock, init_body, cl, boundary, sha_opt| {
-            alloc::boxed::Box::pin(run_ota_job(OtaJob::Upload(sock, init_body, cl, boundary), sha_opt))
-                .await
+        async |sock, init_body, cl, boundary, sha_opt, sig_opt| {
+            alloc::boxed::Box::pin(run_ota_job(
+                OtaJob::Upload(sock, init_body, cl, boundary),
+                sha_opt,
+                sig_opt,
+            ))
+            .await
         },
-        async |url, sha_opt| {
-            alloc::boxed::Box::pin(run_ota_job(OtaJob::Url(stack, url), sha_opt)).await
+        async |url, sha_opt, sig_opt| {
+            alloc::boxed::Box::pin(run_ota_job(OtaJob::Url(stack, url), sha_opt, sig_opt)).await
         },
         async || alloc::boxed::Box::pin(run_ota_rollback()).await,
     )
@@ -627,14 +680,25 @@ async fn sntp_task_inner(stack: Stack<'static>) -> ! {
         }
         stack.wait_config_up().await;
 
-        let host = NTP_SERVERS[srv_idx % NTP_SERVERS.len()];
+        let (custom_ntp, local_only) =
+            with_config(|c| (c.ntp_host.clone(), c.local_only_chain));
+        let host_s: String<48> = if !custom_ntp.is_empty() && (local_only || srv_idx.is_multiple_of(2))
+        {
+            custom_ntp
+        } else if local_only {
+            Timer::after(Duration::from_secs(30)).await;
+            continue;
+        } else {
+            cyd_miner_rs::hstr(NTP_SERVERS[srv_idx % NTP_SERVERS.len()])
+        };
+        let host = host_s.as_str();
         let addr = match embassy_time::with_timeout(
             Duration::from_secs(5),
-            stack.dns_query(host, DnsQueryType::A),
+            cyd_miner_rs::resolve_host(stack, host),
         )
         .await
         {
-            Ok(Ok(addrs)) if !addrs.is_empty() => addrs[0],
+            Ok(Some(ip)) => ip,
             _ => {
                 srv_idx = srv_idx.wrapping_add(1);
                 Timer::after(Duration::from_secs(15)).await;
@@ -800,6 +864,7 @@ fn record_primary_fail(
                     cfg.backup_pool_port,
                     reason
                 );
+                cyd_miner_rs::mqtt::queue_mqtt_event("pool_failover", &bmsg);
                 if !cfg.alert_url.is_empty() {
                     let _ = ALERT_QUEUE.try_send(alloc::boxed::Box::new((
                         cyd_miner_rs::hstr("Pool Failover"),

@@ -206,6 +206,121 @@ pub fn clear_rtc_env() {
     }
 }
 
+// --- `rtc_fast` UI view persistence across OTA & software resets ---
+
+const RTC_VIEW_MAGIC: u32 = 0x5649_5701;
+
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut RTC_VIEW_WORDS: [u32; 2] = [0; 2];
+
+/// Persist active UI view `(tab, env_page, spark_window, env_pinned)` in `rtc_fast` RAM.
+pub fn save_rtc_view(tab: u8, env_page: u8, spark_window: u8, env_pinned: bool) {
+    let packed = (tab as u32)
+        | ((env_page as u32) << 8)
+        | ((spark_window as u32) << 16)
+        | ((u32::from(env_pinned)) << 24);
+    unsafe {
+        let base = (&raw mut RTC_VIEW_WORDS).cast::<u32>();
+        core::ptr::write_volatile(base.add(1), packed);
+        core::ptr::write_volatile(base, RTC_VIEW_MAGIC ^ packed.rotate_left(13));
+    }
+}
+
+/// Restore active UI view `(tab, env_page, spark_window, env_pinned)` if valid.
+pub fn load_rtc_view() -> Option<(u8, u8, u8, bool)> {
+    unsafe {
+        let base = (&raw const RTC_VIEW_WORDS).cast::<u32>();
+        let tag = core::ptr::read_volatile(base);
+        let packed = core::ptr::read_volatile(base.add(1));
+        if tag != (RTC_VIEW_MAGIC ^ packed.rotate_left(13)) {
+            return None;
+        }
+        Some((
+            (packed & 0xFF) as u8,
+            ((packed >> 8) & 0xFF) as u8,
+            ((packed >> 16) & 0xFF) as u8,
+            ((packed >> 24) & 1) != 0,
+        ))
+    }
+}
+
+pub fn clear_rtc_view() {
+    unsafe {
+        let base = (&raw mut RTC_VIEW_WORDS).cast::<u32>();
+        core::ptr::write_volatile(base, 0);
+    }
+}
+
+/// Self-healing hardware reset of the classic ESP32 SHA peripheral (`DPORT_PERI_RST_EN` bit 1).
+/// Only call when Core 1 is paused or stalled and no other task owns the SHA engine.
+pub fn reset_sha_peripheral() {
+    unsafe {
+        let dport = &*esp_hal::peripherals::DPORT::PTR;
+        dport.peri_rst_en().modify(|_, w| w.crypto_sha_rst().set_bit());
+        for _ in 0..64 {
+            core::arch::asm!("nop");
+        }
+        dport.peri_rst_en().modify(|_, w| w.crypto_sha_rst().clear_bit());
+        for _ in 0..32 {
+            core::arch::asm!("nop");
+        }
+    }
+}
+
+/// Start a soft hardware cosine-wave chime on CYD onboard speaker DAC2 (`GPIO26`) without touching
+/// DAC1 (`GPIO25`, which is XPT2046 Touch CLK). `fstep`: ~130 Hz per step (e.g. 6 ≈ 780 Hz, 9 ≈ 1170 Hz).
+pub fn dac2_chime_start(fstep: u16) {
+    unsafe {
+        let rtcio = &*esp_hal::peripherals::RTC_IO::PTR;
+        let sens = &*esp_hal::peripherals::SENS::PTR;
+        rtcio.pad_dac(1).modify(|_, w| {
+            w.mux_sel()
+                .set_bit()
+                .fun_ie()
+                .clear_bit()
+                .rue()
+                .clear_bit()
+                .rde()
+                .clear_bit()
+                .xpd_dac()
+                .set_bit()
+                .dac_xpd_force()
+                .set_bit()
+        });
+        sens.sar_dac_ctrl1().modify(|_, w| {
+            w.dac_dig_force()
+                .clear_bit()
+                .sw_tone_en()
+                .set_bit()
+                .sw_fstep()
+                .bits(fstep)
+        });
+        sens.sar_dac_ctrl2().modify(|_, w| {
+            w.dac_cw_en2()
+                .set_bit()
+                .dac_scale2()
+                .bits(2) // 1/4 amplitude (gentle speaker chime)
+                .dac_inv2()
+                .bits(2) // unsigned offset cosine
+                .dac_dc2()
+                .bits(0)
+        });
+    }
+}
+
+/// Power down CYD speaker DAC2 (`GPIO26`) cleanly (zero quiescent current/hiss).
+pub fn dac2_chime_stop() {
+    unsafe {
+        let rtcio = &*esp_hal::peripherals::RTC_IO::PTR;
+        let sens = &*esp_hal::peripherals::SENS::PTR;
+        sens.sar_dac_ctrl2().modify(|_, w| w.dac_cw_en2().clear_bit());
+        sens.sar_dac_ctrl1().modify(|_, w| w.sw_tone_en().clear_bit());
+        rtcio.pad_dac(1).modify(|_, w| {
+            w.xpd_dac().clear_bit().dac_xpd_force().clear_bit()
+        });
+    }
+}
+
 /// Restore `rtc_fast` environmental history/extremes if magic + CRC32 match (survives OTA/sw_reset).
 pub fn load_rtc_env() -> Option<RtcEnvBackup> {
     unsafe {

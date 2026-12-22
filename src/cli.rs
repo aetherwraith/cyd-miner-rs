@@ -23,6 +23,7 @@ pub struct CliEffects {
     pub touch_cal: bool,
     pub qnh_sync: bool,
     pub env_reset: bool,
+    pub test_alert: bool,
     pub reboot: bool,
 }
 
@@ -56,20 +57,22 @@ fn print_logs() {
 
 const HELP_TEXT: &str = concat!(
     "Commands (quote args containing spaces):\n",
-    "  status | show | logs | env [qnh|reset] | save | calibrate | reboot\n",
+    "  status | show | logs | env [qnh|reset] | alert test | save | calibrate | reboot\n",
     "  set wifi <ssid> <password> | set static <ip> <gw> <mask> [dns] | set static off\n",
-    "  set mining <on|off> | set qnh <hpa|auto> | set envoffset <-20..20> | set envidleoffset <-20..20> | set envlimit <0|15..50>\n",
-    "  set unit <c|f> | set cycle <on|off> [secs]\n",
+    "  set mining <on|off> | set minewindow <HH:MM> <HH:MM> | set minewindow off\n",
+    "  set qnh <hpa|auto> | set envoffset <-20..20> | set envidleoffset <-20..20> | set envlimit <0|15..50>\n",
+    "  set unit <c|f> | set cycle <on|off> [secs] | set chime <on|off>\n",
     "  set pool <host> <port> <wallet> [worker]\n",
     "  set backup <host> <port> [user] [pw] [sdiff] | set backup off\n",
     "  set hostname <name> | set currency <gbp|usd|eur> | set coin <auto|btc|bch>\n",
     "  set brightness <1-100> | set auto <on|off> | set accent <rrggbb>\n",
     "  set flip <on|off> | set invert <on|off> | set timeout <mins>\n",
-    "  set tz <IANA|POSIX|hours> | set city <name>\n",
+    "  set tz <IANA|POSIX|hours> | set city <name> | set ntp <host|off>\n",
     "  set night <on|off> [br] [fade_m] | set nightwindow <HH:MM> <HH:MM> | set nightwindow off\n",
     "  set led <off|status|steady> [br] | set templimit <0-95> | set tempoffset <-30..30>\n",
     "  set mqtt <host> <port> [topic] | set mqtt off | set auth <pass|on|off>\n",
-    "  set chainurl <http://host[:port]|off> | set alerturl <url|off> | set otasha <on|off>"
+    "  set chainurl <http://host[:port]|off> | set localchain <on|off> | set alerturl <url|off>\n",
+    "  set otasha <on|off> | set otahmac <key|off>"
 );
 
 pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> CliEffects {
@@ -223,15 +226,26 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 cfg.longitude
             ));
             say_fmt(format_args!(
-                "MQTT: en={} {}:{} topic='{}' | ChainURL='{}' AlertURL='{}' OtaSha={} Auth={}",
+                "MQTT: en={} {}:{} topic='{}' | ChainURL='{}' LocalOnly={} NTP='{}' AlertURL='{}'",
                 cfg.mqtt_enabled,
                 cfg.mqtt_host,
                 cfg.mqtt_port,
                 cfg.mqtt_topic,
                 cfg.chain_api_url,
-                cfg.alert_url,
+                cfg.local_only_chain,
+                cfg.ntp_host,
+                cfg.alert_url
+            ));
+            say_fmt(format_args!(
+                "Sec/HW: OtaSha={} OtaHmac={} Auth={} Chime={} MineWin={}:{}..{}:{}",
                 cfg.ota_require_sha256,
-                cfg.active_auth_pass().is_some()
+                cfg.active_ota_hmac_key().is_some(),
+                cfg.active_auth_pass().is_some(),
+                cfg.dac_chime,
+                cfg.mine_start_mins / 60,
+                cfg.mine_start_mins.max(0) % 60,
+                cfg.mine_end_mins / 60,
+                cfg.mine_end_mins.max(0) % 60
             ));
             say_fmt(format_args!(
                 "Env: mining={} off={:.2}C idle={:.2}C lim={:.1}C QNH={:.2}(auto={}) unit={} cycle={}({}s)",
@@ -819,6 +833,93 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
                 None => say("ERR: usage: set otasha <on|off>"),
             },
+            Some("otahmac") => match next_arg() {
+                Some(v) if v.eq_ignore_ascii_case("off") => {
+                    cfg.ota_hmac_key.clear();
+                    fx.config_dirty = true;
+                    say("OK: OTA HMAC signature requirement disabled");
+                }
+                Some(k) => {
+                    let t = k.trim_ascii();
+                    if t.is_empty() || t.len() > cfg.ota_hmac_key.capacity() {
+                        say("ERR: otahmac key must be 1..=32 chars");
+                    } else {
+                        cfg.ota_hmac_key = crate::hstr(t);
+                        fx.config_dirty = true;
+                        say("OK: OTA HMAC-SHA256 key configured");
+                    }
+                }
+                None => say("ERR: usage: set otahmac <key|off>"),
+            },
+            Some("minewindow") => match next_arg() {
+                Some(v) if v.eq_ignore_ascii_case("off") => {
+                    cfg.mine_start_mins = -1;
+                    cfg.mine_end_mins = -1;
+                    fx.config_dirty = true;
+                    say("OK: mining schedule disabled (24/7)");
+                }
+                Some(s) => {
+                    if let (Some(st), Some(en)) = (
+                        crate::time::parse_hhmm_mins(s),
+                        next_arg().and_then(crate::time::parse_hhmm_mins),
+                    ) {
+                        if st == en {
+                            say("ERR: start and end times must differ");
+                        } else {
+                            cfg.mine_start_mins = st;
+                            cfg.mine_end_mins = en;
+                            fx.config_dirty = true;
+                            say_fmt(format_args!(
+                                "OK: mining window {:02}:{:02}..{:02}:{:02}",
+                                st / 60,
+                                st % 60,
+                                en / 60,
+                                en % 60
+                            ));
+                        }
+                    } else {
+                        say("ERR: usage: set minewindow <HH:MM> <HH:MM> | off");
+                    }
+                }
+                None => say("ERR: usage: set minewindow <HH:MM> <HH:MM> | off"),
+            },
+            Some("ntp") => match next_arg() {
+                Some(v) if v.eq_ignore_ascii_case("off") => {
+                    cfg.ntp_host.clear();
+                    fx.config_dirty = true;
+                    say("OK: ntp_host cleared (using public pool)");
+                }
+                Some(h) => {
+                    let t = h.trim_ascii();
+                    if t.is_empty()
+                        || t.len() > cfg.ntp_host.capacity()
+                        || t.bytes().any(|b| b <= 0x20 || b >= 0x7F)
+                    {
+                        say("ERR: invalid ntp host (1..=48 printable ASCII chars)");
+                    } else {
+                        cfg.ntp_host = crate::hstr(t);
+                        fx.config_dirty = true;
+                        say_fmt(format_args!("OK: ntp_host={}", cfg.ntp_host));
+                    }
+                }
+                None => say("ERR: usage: set ntp <host|off>"),
+            },
+            Some("chime") => match next_arg().and_then(parse_bool_flag) {
+                Some(en) => {
+                    cfg.dac_chime = en;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: dac_chime={}", en));
+                }
+                None => say("ERR: usage: set chime <on|off>"),
+            },
+            Some("localchain") => match next_arg().and_then(parse_bool_flag) {
+                Some(en) => {
+                    cfg.local_only_chain = en;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: local_only_chain={}", en));
+                }
+                None => say("ERR: usage: set localchain <on|off>"),
+            },
             Some("auth") => {
                 if let Some(v) = next_arg() {
                     match parse_bool_flag(v) {
@@ -854,6 +955,17 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             _ => say("ERR: unknown set target (try 'help')"),
+        },
+        "alert" => match next_arg() {
+            Some("test") => {
+                if cfg.alert_url.is_empty() {
+                    say("ERR: set alerturl first");
+                } else {
+                    fx.test_alert = true;
+                    say("OK: test webhook alert queued");
+                }
+            }
+            _ => say("ERR: usage: alert test"),
         },
         "calibrate" => {
             fx.touch_cal = true;

@@ -2,8 +2,10 @@
 //! with automatic SDA/SCL swap fallback, Bosch datasheet calibration, daily min/max extremes,
 //! 3-hour barometric pressure trend + forecast, IAQ/VOC rating, dew point, altitude, and Open-Meteo QNH sync.
 
+use core::cell::RefCell;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use critical_section::Mutex as CsMutex;
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Instant, Timer};
@@ -52,6 +54,76 @@ pub const NO_HHMM: (u8, u8) = (0xFF, 0);
 
 /// Set while an async `I2C0` transfer is in flight so `software_reset()` can wait for it to finish.
 pub static ENV_I2C_BUSY: AtomicBool = AtomicBool::new(false);
+/// True while `run_env_active_loop` owns `I2C0`; false after probe fails (mining-only boards).
+pub static ENV_TASK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static I2C_SCAN_REQ: AtomicBool = AtomicBool::new(false);
+static I2C_SCAN_DONE: AtomicU32 = AtomicU32::new(0);
+static I2C_SCAN_CACHE: CsMutex<RefCell<([u8; 16], u8)>> = CsMutex::new(RefCell::new(([0; 16], 0)));
+
+/// Return the last discovered I2C addresses (`0x08..=0x77`), up to 16 entries.
+pub fn read_i2c_scan_addrs() -> ([u8; 16], u8) {
+    critical_section::with(|cs| *I2C_SCAN_CACHE.borrow(cs).borrow())
+}
+
+fn store_i2c_scan_addrs(addrs: &[u8; 16], len: u8) {
+    critical_section::with(|cs| {
+        *I2C_SCAN_CACHE.borrow(cs).borrow_mut() = (*addrs, len);
+    });
+}
+
+async fn scan_i2c_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> ([u8; 16], u8) {
+    let mut found = [0u8; 16];
+    let mut len = 0u8;
+    let mut rx = [0u8; 1];
+    for addr in 0x08u8..=0x77u8 {
+        let _busy = I2cBusyGuard::enter();
+        if i2c.read_async(addr, &mut rx).await.is_ok()
+            && (len as usize) < found.len()
+        {
+            found[len as usize] = addr;
+            len += 1;
+        }
+    }
+    store_i2c_scan_addrs(&found, len);
+    (found, len)
+}
+
+/// Trigger an on-demand I2C scan (`0x08..=0x77`). Delegates to `env_task` when active,
+/// or performs a brief standalone scan on `GPIO22`/`GPIO27` on mining-only boards.
+pub async fn run_i2c_diag_scan() -> ([u8; 16], u8) {
+    if ENV_TASK_ACTIVE.load(Ordering::Acquire) {
+        let prev = I2C_SCAN_DONE.load(Ordering::Acquire);
+        I2C_SCAN_REQ.store(true, Ordering::Release);
+        for _ in 0..40 {
+            if I2C_SCAN_DONE.load(Ordering::Acquire) != prev {
+                break;
+            }
+            Timer::after(Duration::from_millis(100)).await;
+        }
+        read_i2c_scan_addrs()
+    } else if !ENV_I2C_BUSY.load(Ordering::Acquire) {
+        let cfg_i2c = I2cConfig::default().with_frequency(Rate::from_khz(100));
+        let mut bus = I2c::new(unsafe { I2C0::steal() }, cfg_i2c)
+            .expect("I2C0 diag scan")
+            .with_sda(unsafe { esp_hal::peripherals::GPIO22::steal() })
+            .with_scl(unsafe { esp_hal::peripherals::GPIO27::steal() })
+            .into_async();
+        let res = scan_i2c_bus(&mut bus).await;
+        if res.1 == 0 {
+            drop(bus);
+            let mut bus2 = I2c::new(unsafe { I2C0::steal() }, cfg_i2c)
+                .expect("I2C0 diag swap scan")
+                .with_sda(unsafe { esp_hal::peripherals::GPIO27::steal() })
+                .with_scl(unsafe { esp_hal::peripherals::GPIO22::steal() })
+                .into_async();
+            scan_i2c_bus(&mut bus2).await
+        } else {
+            res
+        }
+    } else {
+        read_i2c_scan_addrs()
+    }
+}
 
 struct I2cBusyGuard;
 impl I2cBusyGuard {
@@ -84,6 +156,7 @@ pub struct EnvSnapshot {
     pub voc_baseline_kohm: f32,
     pub iaq_score: u8,
     pub dew_point_c: f32,
+    pub abs_humidity_gm3: f32,
     pub pressure_delta_3h: f32,
     pub storm_alert: bool,
     pub min_temp_c: f32,
@@ -121,6 +194,7 @@ impl EnvSnapshot {
             voc_baseline_kohm: 0.0,
             iaq_score: 0,
             dew_point_c: 0.0,
+            abs_humidity_gm3: 0.0,
             pressure_delta_3h: 0.0,
             storm_alert: false,
             min_temp_c: 999.0,
@@ -236,6 +310,30 @@ pub fn calculate_dew_point(temp_c: f32, humidity_pct: f32) -> f32 {
     (B * alpha) / (A - alpha)
 }
 
+/// Absolute humidity in grams of water vapor per cubic meter (`g/m³`).
+#[inline]
+pub fn calculate_abs_humidity_gm3(temp_c: f32, humidity_pct: f32) -> f32 {
+    if !temp_c.is_finite() || !humidity_pct.is_finite() || humidity_pct <= 0.0 {
+        return 0.0;
+    }
+    let rh = humidity_pct.clamp(0.0, 100.0);
+    let es = 6.112 * exp_f32((17.67 * temp_c) / (temp_c + 243.5));
+    (es * rh * 2.1674) / (273.15 + temp_c)
+}
+
+/// Room comfort / condensation & mold risk classification.
+pub const fn comfort_desc(temp_c: f32, humidity_pct: f32, dew_point_c: f32) -> &'static str {
+    if humidity_pct >= 70.0 || (humidity_pct >= 65.0 && temp_c - dew_point_c < 3.0) {
+        "MOLD RISK"
+    } else if humidity_pct >= 60.0 {
+        "HUMID"
+    } else if humidity_pct <= 30.0 {
+        "DRY"
+    } else {
+        "COMFY"
+    }
+}
+
 pub fn air_quality_score_adaptive(gas_kohm: f32, voc_baseline_kohm: f32, humidity_pct: f32) -> u8 {
     if gas_kohm <= 0.1 {
         return 0;
@@ -321,9 +419,14 @@ pub const fn weather_forecast_desc(pressure_hpa: f32, delta_hpa: f32) -> &'stati
 }
 
 pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
+    let comfort = if e.sensor.has_humidity() {
+        comfort_desc(e.temp_c, e.humidity_pct, e.dew_point_c)
+    } else {
+        "N/A"
+    };
     let _ = write!(
         out,
-        "{{\"connected\":{},\"sensor\":\"{}\",\"addr\":{},\"sda\":{},\"scl\":{},\"temp_c\":{:.2},\"raw_temp_c\":{:.2},\"humidity\":{:.1},\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"sealevel_hpa\":{:.2},\"qnh_synced\":{},\"gas_kohm\":{:.1},\"voc_baseline_kohm\":{:.1},\"iaq\":{},\"iaq_desc\":\"{}\",\"dew_point_c\":{:.1},\"trend_3h\":{:.2},\"tendency\":\"{}\",\"forecast\":\"{}\",\"storm_alert\":{},\"extremes\":{},\"min_temp_c\":{:.1},\"max_temp_c\":{:.1},\"min_press_hpa\":{:.1},\"max_press_hpa\":{:.1},\"min_hum\":{:.1},\"max_hum\":{:.1}}}",
+        "{{\"connected\":{},\"sensor\":\"{}\",\"addr\":{},\"sda\":{},\"scl\":{},\"temp_c\":{:.2},\"raw_temp_c\":{:.2},\"humidity\":{:.1},\"abs_hum_gm3\":{:.1},\"comfort\":\"{}\",\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"sealevel_hpa\":{:.2},\"qnh_synced\":{},\"gas_kohm\":{:.1},\"voc_baseline_kohm\":{:.1},\"iaq\":{},\"iaq_desc\":\"{}\",\"dew_point_c\":{:.1},\"trend_3h\":{:.2},\"tendency\":\"{}\",\"forecast\":\"{}\",\"storm_alert\":{},\"extremes\":{},\"min_temp_c\":{:.1},\"max_temp_c\":{:.1},\"min_press_hpa\":{:.1},\"max_press_hpa\":{:.1},\"min_hum\":{:.1},\"max_hum\":{:.1}}}",
         e.connected,
         e.sensor.as_str(),
         e.i2c_addr,
@@ -332,6 +435,8 @@ pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
         e.temp_c,
         e.raw_temp_c,
         e.humidity_pct,
+        e.abs_humidity_gm3,
+        comfort,
         e.pressure_hpa,
         e.altitude_m,
         e.qnh_hpa,
@@ -910,7 +1015,7 @@ pub async fn run_env_sensor_task<C, T, P, F, Q, R>(
     take_reset_ext: R,
     on_update: F,
 ) where
-    C: Fn() -> (f32, f32, bool, f32, f32), // (env_temp_offset, qnh_hpa, auto_qnh, lat, lon)
+    C: Fn() -> (f32, f32, bool, f32, f32, bool), // (env_temp_offset, qnh_hpa, auto_qnh, lat, lon, local_only)
     T: Fn() -> Option<(i32, u8, u8)>,      // (local_day_index, hh, mm)
     P: Fn() -> bool,                       // pause I2C during OTA / reboot
     Q: Fn() -> bool,
@@ -924,6 +1029,7 @@ pub async fn run_env_sensor_task<C, T, P, F, Q, R>(
         info!("Env sensor: none detected on GPIO22/27 (mining-only mode)");
         return;
     };
+    ENV_TASK_ACTIVE.store(true, Ordering::Release);
 
     // Heap-box active loop so sensor-less miners pay ~0 B static `.bss` for EnvSnapshot/EnvHistory/QNH.
     alloc::boxed::Box::pin(run_env_active_loop(
@@ -958,7 +1064,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
     take_reset_ext: R,
     mut on_update: F,
 ) where
-    C: Fn() -> (f32, f32, bool, f32, f32),
+    C: Fn() -> (f32, f32, bool, f32, f32, bool),
     T: Fn() -> Option<(i32, u8, u8)>,
     P: Fn() -> bool,
     Q: Fn() -> bool,
@@ -980,6 +1086,9 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
         sda_pin,
         scl_pin
     );
+    let mut init_addrs = [0u8; 16];
+    init_addrs[0] = addr;
+    store_i2c_scan_addrs(&init_addrs, 1);
 
     let mut snap = EnvSnapshot {
         connected: true,
@@ -1109,23 +1218,33 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             }
         }
 
-        let (temp_off, cfg_qnh, auto_qnh, lat, lon) = get_cfg();
+        let (temp_off, cfg_qnh, auto_qnh, lat, lon, local_only) = get_cfg();
         if (!auto_qnh && prev_auto_qnh) || (cfg_qnh - prev_cfg_qnh).abs() > 0.01 {
             manual_qnh_active = false;
         }
         prev_auto_qnh = auto_qnh;
         prev_cfg_qnh = cfg_qnh;
 
-        // Optional Open-Meteo QNH sync (after first sample so telemetry appears immediately)
+        if I2C_SCAN_REQ.swap(false, Ordering::AcqRel)
+            && !is_paused()
+            && let Some((ref mut i2c, _)) = active
+        {
+            let _ = scan_i2c_bus(i2c).await;
+            I2C_SCAN_DONE.fetch_add(1, Ordering::Release);
+        }
+
+        // Optional Open-Meteo QNH sync (after first sample so telemetry appears immediately; skipped in local_only mode)
         let manual_qnh = take_qnh_req();
         let net_ready = stack.is_link_up() && stack.config_v4().is_some();
         let has_coords = lat != 0.0 || lon != 0.0;
-        let qnh_due = manual_qnh
-            || (snap.sample_count > 0
-                && auto_qnh
-                && has_coords
-                && net_ready
-                && last_qnh_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(qnh_retry_secs)));
+        let qnh_due = !local_only
+            && (manual_qnh
+                || (snap.sample_count > 0
+                    && auto_qnh
+                    && has_coords
+                    && net_ready
+                    && last_qnh_attempt
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(qnh_retry_secs))));
         if qnh_due && net_ready && !is_paused() {
             last_qnh_attempt = Some(Instant::now());
             if let Some(p_msl) = alloc::boxed::Box::pin(fetch_qnh_hpa(stack, lat, lon)).await {
@@ -1364,6 +1483,11 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             };
             snap.dew_point_c = if snap.sensor.has_humidity() {
                 calculate_dew_point(tc, hum)
+            } else {
+                0.0
+            };
+            snap.abs_humidity_gm3 = if snap.sensor.has_humidity() {
+                calculate_abs_humidity_gm3(tc, hum)
             } else {
                 0.0
             };

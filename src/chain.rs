@@ -171,8 +171,28 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
                 break;
             }
         }
+        let is_block = clean_title.contains("BLOCK") || clean_title.contains("Block");
+        let is_warn = clean_title.contains("Thermal")
+            || clean_title.contains("Stall")
+            || clean_title.contains("Disconnect")
+            || clean_title.contains("Storm")
+            || clean_title.contains("Failover");
+        let is_test = clean_title.contains("Test");
         if write!(req, "Title: {}\r\n", clean_title).is_err() {
             return false;
+        }
+        if is_block {
+            if req.push_str("Priority: urgent\r\nTags: trophy,rotating_light\r\n").is_err() {
+                return false;
+            }
+        } else if is_warn {
+            if req.push_str("Priority: high\r\nTags: warning\r\n").is_err() {
+                return false;
+            }
+        } else if is_test {
+            if req.push_str("Priority: default\r\nTags: white_check_mark\r\n").is_err() {
+                return false;
+            }
         }
     }
     if write!(
@@ -211,6 +231,7 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 async fn poll_chain_once<P: Fn() -> bool>(
     stack: Stack<'static>,
@@ -218,6 +239,7 @@ async fn poll_chain_once<P: Fn() -> bool>(
     coin_upper: &str,
     cur_upper: &str,
     chain_url: &str,
+    local_only: bool,
     stats: &mut ChainStats,
     is_paused: &P,
 ) -> Option<bool> {
@@ -294,6 +316,10 @@ async fn poll_chain_once<P: Fn() -> bool>(
                 .await;
             }
         }
+    }
+
+    if local_only {
+        return Some(round_ok);
     }
 
     let mut alloc_ok = true;
@@ -431,11 +457,12 @@ async fn poll_chain_once<P: Fn() -> bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_chain_task<F, C, U, A, W, P, G>(
+pub async fn run_chain_task<F, C, U, L, A, W, P, G>(
     stack: Stack<'static>,
     get_currency: F,
     get_coin: C,
     get_chain_url: U,
+    get_local_only: L,
     get_alert_url: A,
     mut pop_alert: W,
     is_paused: P,
@@ -445,6 +472,7 @@ where
     F: Fn() -> String<8>,
     C: Fn() -> &'static str,
     U: Fn() -> String<96>,
+    L: Fn() -> bool,
     A: Fn() -> String<160>,
     W: FnMut() -> Option<(String<32>, String<96>)>,
     P: Fn() -> bool,
@@ -502,6 +530,11 @@ where
         let cur = get_currency();
         let coin = get_coin();
         let chain_url = get_chain_url();
+        let local_only = get_local_only();
+        if local_only && chain_url.is_empty() {
+            Timer::after(Duration::from_secs(5)).await;
+            continue;
+        }
         if !cur.as_str().eq_ignore_ascii_case(last_cur.as_str()) || coin != last_coin {
             if coin != last_coin {
                 stats = ChainStats::default();
@@ -528,6 +561,7 @@ where
             coin_upper,
             cur_upper,
             chain_url.as_str(),
+            local_only,
             &mut stats,
             &is_paused,
         ))

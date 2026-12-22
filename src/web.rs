@@ -14,13 +14,104 @@ use crate::config::{
     set_str_bounded,
 };
 use crate::write_json_str;
+use core::cell::RefCell;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use critical_section::Mutex as CsMutex;
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as AsyncWrite;
 use heapless::String;
+
+#[derive(Clone, Copy)]
+struct LanPeer {
+    ip: [u8; 4],
+    host: [u8; 24],
+    host_len: u8,
+    last_seen_s: u32,
+}
+
+impl LanPeer {
+    const fn empty() -> Self {
+        Self {
+            ip: [0; 4],
+            host: [0; 24],
+            host_len: 0,
+            last_seen_s: 0,
+        }
+    }
+}
+
+static LAN_PEERS: CsMutex<RefCell<[LanPeer; 16]>> =
+    CsMutex::new(RefCell::new([LanPeer::empty(); 16]));
+
+/// Record a passively observed LAN miner peer from UDP port `33339` traffic.
+pub fn record_lan_peer(ip: [u8; 4], hostname: &str, now_s: u32) {
+    if ip == [0, 0, 0, 0] {
+        return;
+    }
+    let mut hb = [0u8; 24];
+    let h_clean = hostname.trim_ascii();
+    let hlen = h_clean.len().min(hb.len());
+    hb[..hlen].copy_from_slice(&h_clean.as_bytes()[..hlen]);
+    let ts = now_s.max(1);
+    critical_section::with(|cs| {
+        let mut arr = LAN_PEERS.borrow(cs).borrow_mut();
+        let mut target = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_ts = u32::MAX;
+        for (i, p) in arr.iter().enumerate() {
+            if p.ip == ip {
+                target = Some(i);
+                break;
+            }
+            if p.last_seen_s == 0 && target.is_none() {
+                target = Some(i);
+            }
+            if p.last_seen_s < oldest_ts {
+                oldest_ts = p.last_seen_s;
+                oldest_idx = i;
+            }
+        }
+        let idx = target.unwrap_or(oldest_idx);
+        arr[idx].ip = ip;
+        if hlen > 0 || arr[idx].host_len == 0 {
+            arr[idx].host = hb;
+            arr[idx].host_len = hlen as u8;
+        }
+        arr[idx].last_seen_s = ts;
+    });
+}
+
+/// Format active LAN peers observed in the last 600s as a JSON array.
+pub fn format_lan_peers_json(now_s: u32, out: &mut dyn Write) {
+    let snap = critical_section::with(|cs| *LAN_PEERS.borrow(cs).borrow());
+    let _ = out.write_char('[');
+    let mut first = true;
+    for p in &snap {
+        if p.last_seen_s == 0 {
+            continue;
+        }
+        let age = now_s.saturating_sub(p.last_seen_s);
+        if age > 600 {
+            continue;
+        }
+        if !first {
+            let _ = out.write_char(',');
+        }
+        first = false;
+        let host = core::str::from_utf8(&p.host[..(p.host_len as usize).min(24)]).unwrap_or("");
+        let _ = write!(
+            out,
+            "{{\"ip\":\"{}.{}.{}.{}\",\"hostname\":",
+            p.ip[0], p.ip[1], p.ip[2], p.ip[3]
+        );
+        let _ = write_json_str(out, host);
+        let _ = write!(out, ",\"age_s\":{}}}", age);
+    }
+    let _ = out.write_char(']');
+}
 
 #[derive(Clone, Default)]
 pub struct WebTelemetry {
@@ -88,6 +179,15 @@ pub struct WebTelemetry {
     pub pool_reconnects: u32,
     pub wifi_reconnects: u32,
     pub last_job_age_s: u32,
+    pub alt_slot: &'static str,
+    pub alt_version: String<32>,
+    pub alt_date: String<16>,
+    pub alt_valid: bool,
+    pub hmac_required: bool,
+    pub ldr_raw: u16,
+    pub hw_loop_tier: u8,
+    pub hw_loop_name: &'static str,
+    pub mine_window_paused: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -190,6 +290,12 @@ pub struct ConfigPatch {
     pub night_start_mins: Option<i16>,
     pub night_end_mins: Option<i16>,
     pub ota_require_sha256: Option<bool>,
+    pub mine_start_mins: Option<i16>,
+    pub mine_end_mins: Option<i16>,
+    pub ntp_host: Option<String<48>>,
+    pub ota_hmac_key: Option<String<32>>,
+    pub dac_chime: Option<bool>,
+    pub local_only_chain: Option<bool>,
 }
 
 impl ConfigPatch {
@@ -324,6 +430,30 @@ impl ConfigPatch {
                 "ota_require_sha256" | "otaRequireSha256" => {
                     p.ota_require_sha256 = Some(json_val_bool(raw)?)
                 }
+                "mine_start_mins" => p.mine_start_mins = Some(json_val_num(raw)?),
+                "mine_end_mins" => p.mine_end_mins = Some(json_val_num(raw)?),
+                "mine_start" | "mineStart" => {
+                    let s: String<8> = json_val_str(raw, true)?;
+                    p.mine_start_mins = if s.trim().is_empty() {
+                        Some(-1)
+                    } else {
+                        Some(crate::time::parse_hhmm_mins(&s).ok_or("invalid mine_start HH:MM")?)
+                    };
+                }
+                "mine_end" | "mineEnd" => {
+                    let s: String<8> = json_val_str(raw, true)?;
+                    p.mine_end_mins = if s.trim().is_empty() {
+                        Some(-1)
+                    } else {
+                        Some(crate::time::parse_hhmm_mins(&s).ok_or("invalid mine_end HH:MM")?)
+                    };
+                }
+                "ntp_host" | "ntpHost" => p.ntp_host = Some(json_val_str(raw, true)?),
+                "ota_hmac_key" | "otaHmacKey" => p.ota_hmac_key = Some(json_val_str(raw, true)?),
+                "dac_chime" | "dacChime" => p.dac_chime = Some(json_val_bool(raw)?),
+                "local_only_chain" | "localOnlyChain" => {
+                    p.local_only_chain = Some(json_val_bool(raw)?)
+                }
                 _ => {}
             }
             Ok(())
@@ -349,6 +479,7 @@ pub enum WebAction {
     SyncQnh,
     ResetEnvExtremes,
     ResetStats,
+    TestAlert,
     Reboot,
     FactoryReset,
 }
@@ -532,9 +663,10 @@ fn append_status_json(t: &WebTelemetry, out: &mut dyn Write) {
     let _ = write_json_str(out, t.coin);
     let _ = write!(
         out,
-        ",\"accent\":\"#{:06x}\",\"mining_enabled\":{},\"use_fahrenheit\":{},\"hw_stalls\":{},\"pool_reconnects\":{},\"wifi_reconnects\":{},\"last_job_age_s\":{},\"last_crash\":",
+        ",\"accent\":\"#{:06x}\",\"mining_enabled\":{},\"mine_window_paused\":{},\"use_fahrenheit\":{},\"hw_stalls\":{},\"pool_reconnects\":{},\"wifi_reconnects\":{},\"last_job_age_s\":{},\"last_crash\":",
         t.accent_rgb & 0x00FF_FFFF,
         t.mining_enabled,
+        t.mine_window_paused,
         t.use_fahrenheit,
         t.hw_stalls,
         t.pool_reconnects,
@@ -730,6 +862,22 @@ pub fn validate_config_patch(patch: &ConfigPatch, cur: &MinerConfig) -> Result<(
     }
     if ns_set && eff_ns == eff_ne {
         return Err("night_start and night_end must differ");
+    }
+    let eff_ms = patch.mine_start_mins.unwrap_or(cur.mine_start_mins);
+    let eff_me = patch.mine_end_mins.unwrap_or(cur.mine_end_mins);
+    let ms_set = (0..1440).contains(&eff_ms);
+    let me_set = (0..1440).contains(&eff_me);
+    if ms_set != me_set {
+        return Err("set both mine_start and mine_end (or clear both for 24/7)");
+    }
+    if ms_set && eff_ms == eff_me {
+        return Err("mine_start and mine_end must differ");
+    }
+    if let Some(ref h) = patch.ntp_host {
+        let t = h.trim();
+        if !t.is_empty() && t.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return Err("invalid ntp_host (must be printable ASCII hostname/IP)");
+        }
     }
     Ok(())
 }
@@ -1073,6 +1221,34 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> PatchAp
     if let Some(v) = patch.ota_require_sha256 {
         set_bool(&mut cfg.ota_require_sha256, v, &mut res.any);
     }
+    if let Some(v) = patch.mine_start_mins {
+        let c = if (0..1440).contains(&v) { v } else { -1 };
+        if cfg.mine_start_mins != c {
+            cfg.mine_start_mins = c;
+            res.any = true;
+        }
+    }
+    if let Some(v) = patch.mine_end_mins {
+        let c = if (0..1440).contains(&v) { v } else { -1 };
+        if cfg.mine_end_mins != c {
+            cfg.mine_end_mins = c;
+            res.any = true;
+        }
+    }
+    if let Some(ref v) = patch.ntp_host {
+        res.any |= set_str_bounded(&mut cfg.ntp_host, v.trim());
+    }
+    if let Some(ref v) = patch.ota_hmac_key
+        && v.as_str() != "********"
+    {
+        res.any |= set_str_bounded(&mut cfg.ota_hmac_key, v.trim());
+    }
+    if let Some(v) = patch.dac_chime {
+        set_bool(&mut cfg.dac_chime, v, &mut res.any);
+    }
+    if let Some(v) = patch.local_only_chain {
+        set_bool(&mut cfg.local_only_chain, v, &mut res.any);
+    }
 
     res
 }
@@ -1186,8 +1362,9 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
             let _ = write!(
                 out,
                 "# TYPE cyd_env_humidity_pct gauge\ncyd_env_humidity_pct {:.1}\n\
+                 # TYPE cyd_env_abs_humidity_gm3 gauge\ncyd_env_abs_humidity_gm3 {:.1}\n\
                  # TYPE cyd_env_dew_point_c gauge\ncyd_env_dew_point_c {:.1}\n",
-                t.env.humidity_pct, t.env.dew_point_c
+                t.env.humidity_pct, t.env.abs_humidity_gm3, t.env.dew_point_c
             );
         }
         if t.env.sensor.has_gas() {
@@ -1256,6 +1433,52 @@ fn build_ambient_sensor_buf<F: Fn() -> WebTelemetry>(get_tel: &F, buf: &mut [u8]
     }
     let _ = f.write_char('}');
     Some(f.len)
+}
+
+#[inline(never)]
+fn build_diag_buf<F: Fn() -> WebTelemetry>(
+    get_tel: &F,
+    i2c_addrs: &([u8; 16], u8),
+    buf: &mut [u8],
+) -> usize {
+    let tel = get_tel();
+    let mut f = SliceWriter::new(buf);
+    let _ = write!(
+        f,
+        "{{\"hw_loop_tier\":{},\"hw_loop_name\":",
+        tel.hw_loop_tier
+    );
+    let _ = write_json_str(&mut f, tel.hw_loop_name);
+    let _ = write!(
+        f,
+        ",\"hw_false_hits\":{},\"hw_stalls\":{},\"ldr_raw\":{},\"heap_free\":{},\"heap_min_free\":{},\"uptime_s\":{},\"reset_reason\":",
+        tel.hw_false_hits,
+        tel.hw_stalls,
+        tel.ldr_raw,
+        tel.heap_free,
+        tel.heap_min_free,
+        tel.uptime_secs
+    );
+    let _ = write_json_str(&mut f, tel.reset_reason);
+    let _ = f.write_str(",\"last_crash\":");
+    let _ = write_json_str(&mut f, &tel.last_crash);
+    let _ = write!(
+        f,
+        ",\"env_sensor\":\"{}\",\"env_addr\":{},\"env_sda\":{},\"env_scl\":{},\"i2c_addrs\":[",
+        tel.env.sensor.as_str(),
+        tel.env.i2c_addr,
+        tel.env.sda_pin,
+        tel.env.scl_pin
+    );
+    let n_addrs = (i2c_addrs.1 as usize).min(i2c_addrs.0.len());
+    for (i, &addr) in i2c_addrs.0.iter().take(n_addrs).enumerate() {
+        if i > 0 {
+            let _ = f.write_char(',');
+        }
+        let _ = write!(f, "\"0x{:02x}\"", addr);
+    }
+    let _ = f.write_str("]}");
+    f.len
 }
 
 #[inline(never)]
@@ -1789,7 +2012,7 @@ pub async fn run_http_server<F, C, K, M, E, S, W, B, G, H, U, R>(
     get_env_hist: E,
     get_scan: S,
     mut do_scan: W,
-    is_ota_busy: B,
+    get_ota_progress: B,
     mut on_action: G,
     mut on_ota: H,
     mut on_ota_url: U,
@@ -1803,16 +2026,23 @@ where
     E: Fn() -> crate::env::EnvHistory,
     S: Fn() -> String<512>,
     W: AsyncFnMut(),
-    B: Fn() -> bool,
+    B: Fn() -> Option<u8>,
     G: FnMut(WebAction) -> bool,
-    H: AsyncFnMut(&mut TcpSocket<'_>, &[u8], usize, Option<&str>, Option<[u8; 32]>) -> Result<usize, &'static str>,
-    U: AsyncFnMut(&str, Option<[u8; 32]>) -> Result<usize, &'static str>,
+    H: AsyncFnMut(
+        &mut TcpSocket<'_>,
+        &[u8],
+        usize,
+        Option<&str>,
+        Option<[u8; 32]>,
+        Option<[u8; 32]>,
+    ) -> Result<usize, &'static str>,
+    U: AsyncFnMut(&str, Option<[u8; 32]>, Option<[u8; 32]>) -> Result<usize, &'static str>,
     R: AsyncFnMut() -> Result<&'static str, &'static str>,
 {
     let mut rx_buf = [0u8; 1024];
     let mut tx_buf = [0u8; 1024];
-    // Single shared request/response buffer (saves ~9.2 KB .bss across 4 http_task workers).
-    let mut io_buf = [0u8; 2560];
+    // Single shared request/response buffer (fits worst-case MinerConfig JSON with safety headroom).
+    let mut io_buf = [0u8; 2688];
 
     loop {
         if !stack.is_link_up() {
@@ -1868,13 +2098,14 @@ where
                 continue;
             };
             LAST_HTTP_SECS.store(Instant::now().as_secs() as u32, Ordering::Relaxed);
-            let (method_buf, path_buf) = {
+            let (method_buf, path_buf, query_scan) = {
                 let req_str = core::str::from_utf8(&io_buf[..hdr_end]).unwrap_or("");
                 let first_line = req_str.lines().next().unwrap_or("");
                 let mut parts = first_line.split_ascii_whitespace();
                 let m = parts.next().unwrap_or("");
-                let p = parts.next().unwrap_or("/").split('?').next().unwrap_or("/");
-                (crate::hstr::<8>(m), crate::hstr::<64>(p))
+                let target = parts.next().unwrap_or("/");
+                let (p, q) = target.split_once('?').unwrap_or((target, ""));
+                (crate::hstr::<8>(m), crate::hstr::<64>(p), q.contains("scan=1"))
             };
             let method = method_buf.as_str();
             let path = path_buf.as_str();
@@ -1950,7 +2181,7 @@ where
                     sock.close();
                     continue;
                 }
-                if is_ota_busy() {
+                if get_ota_progress().is_some() {
                     write_http_response(
                         &mut sock,
                         "409 Conflict",
@@ -1961,6 +2192,10 @@ where
                     sock.close();
                     continue;
                 }
+                let (req_sha, req_hmac) = {
+                    let c = get_cfg();
+                    (c.ota_require_sha256, c.active_ota_hmac_key().is_some())
+                };
                 if let Some(hdr_sha) =
                     crate::find_http_header(&io_buf[..hdr_end], "x-firmware-sha256")
                 {
@@ -1976,11 +2211,38 @@ where
                         sock.close();
                         continue;
                     }
-                } else if get_cfg().ota_require_sha256 {
+                } else if req_sha {
                     reply_json_err(
                         &mut sock,
                         false,
                         "sha256 required by config",
+                        true,
+                        &mut io_buf,
+                    )
+                    .await;
+                    sock.close();
+                    continue;
+                }
+                if let Some(hdr_sig) =
+                    crate::find_http_header(&io_buf[..hdr_end], "x-firmware-sig")
+                {
+                    if parse_sha256_hex(hdr_sig).is_none() {
+                        reply_json_err(
+                            &mut sock,
+                            false,
+                            "invalid x-firmware-sig header",
+                            true,
+                            &mut io_buf,
+                        )
+                        .await;
+                        sock.close();
+                        continue;
+                    }
+                } else if req_hmac {
+                    reply_json_err(
+                        &mut sock,
+                        false,
+                        "firmware hmac signature required",
                         true,
                         &mut io_buf,
                     )
@@ -2309,16 +2571,28 @@ where
                 ("GET", "/api/system/update") => {
                     let n = {
                         let tel = get_tel();
+                        let ota_pct = get_ota_progress();
                         let mut f = SliceWriter::new(&mut io_buf);
                         let _ = write!(
                             f,
                             concat!(
-                                "{{\"boardModel\":\"ESP32-2432S028R\",\"hasDualOta\":{},\"authEnabled\":{},\"version\":\"",
+                                "{{\"boardModel\":\"ESP32-2432S028R\",\"hasDualOta\":{},\"authEnabled\":{},\"hmacRequired\":{},\"otaActive\":{},\"otaProgressPct\":{},\"version\":\"",
                                 env!("CARGO_PKG_VERSION"),
-                                "-rs\",\"slot\":\"{}\"}}"
+                                "-rs\",\"slot\":\"{}\",\"altSlot\":\"{}\",\"altValid\":{},\"altVersion\":"
                             ),
-                            tel.has_dual_ota, tel.auth_enabled, tel.ota_slot
+                            tel.has_dual_ota,
+                            tel.auth_enabled,
+                            tel.hmac_required,
+                            ota_pct.is_some(),
+                            ota_pct.unwrap_or(0),
+                            tel.ota_slot,
+                            tel.alt_slot,
+                            tel.alt_valid
                         );
+                        let _ = write_json_str(&mut f, &tel.alt_version);
+                        let _ = f.write_str(",\"altDate\":");
+                        let _ = write_json_str(&mut f, &tel.alt_date);
+                        let _ = f.write_char('}');
                         f.len
                     };
                     write_http_response_maybe_head(
@@ -2329,6 +2603,63 @@ where
                         is_head,
                     )
                     .await;
+                }
+                ("GET", "/api/diag") => {
+                    let addrs = if query_scan && !is_head {
+                        crate::env::run_i2c_diag_scan().await
+                    } else {
+                        crate::env::read_i2c_scan_addrs()
+                    };
+                    let n = build_diag_buf(&get_tel, &addrs, &mut io_buf);
+                    write_http_response_maybe_head(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        &io_buf[..n],
+                        is_head,
+                    )
+                    .await;
+                }
+                ("POST", "/api/diag/i2c_scan") => {
+                    let addrs = crate::env::run_i2c_diag_scan().await;
+                    let n = build_diag_buf(&get_tel, &addrs, &mut io_buf);
+                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                }
+                ("GET", "/api/peers") => {
+                    let n = {
+                        let mut f = SliceWriter::new(&mut io_buf);
+                        format_lan_peers_json(Instant::now().as_secs() as u32, &mut f);
+                        f.len
+                    };
+                    write_http_response_maybe_head(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        &io_buf[..n],
+                        is_head,
+                    )
+                    .await;
+                }
+                ("POST", "/api/alert/test") => {
+                    if get_cfg().alert_url.is_empty() {
+                        reply_json_err(
+                            &mut sock,
+                            false,
+                            "alert_url not configured",
+                            true,
+                            &mut io_buf,
+                        )
+                        .await;
+                    } else {
+                        let _ = on_action(WebAction::TestAlert);
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            b"{\"ok\":true}",
+                        )
+                        .await;
+                    }
                 }
                 ("POST", "/update") => {
                     let mut b_buf: String<128> = String::new();
@@ -2352,14 +2683,23 @@ where
                         let sha_opt =
                             crate::find_http_header(&io_buf[..hdr_end], "x-firmware-sha256")
                                 .and_then(parse_sha256_hex);
-                        let res =
-                            on_ota(&mut sock, &io_buf[hdr_end..total], cl_hdr, b_opt, sha_opt)
-                                .await;
+                        let sig_opt =
+                            crate::find_http_header(&io_buf[..hdr_end], "x-firmware-sig")
+                                .and_then(parse_sha256_hex);
+                        let res = on_ota(
+                            &mut sock,
+                            &io_buf[hdr_end..total],
+                            cl_hdr,
+                            b_opt,
+                            sha_opt,
+                            sig_opt,
+                        )
+                        .await;
                         finish_ota_reply(&mut sock, res, &mut io_buf, &mut on_action).await;
                     }
                 }
                 ("POST", "/api/ota_url") => {
-                    if is_ota_busy() {
+                    if get_ota_progress().is_some() {
                         write_http_response(
                             &mut sock,
                             "409 Conflict",
@@ -2371,26 +2711,38 @@ where
                         continue;
                     }
                     // Heap-allocate unescaped URL on demand so `String<768>` never sits in 4× http_task `.bss`.
-                    let parse_res: Result<(alloc::string::String, Option<[u8; 32]>), (bool, &'static str)> =
-                        extract_body_or_err(&io_buf, body_start, total, cl_opt).and_then(|body| {
-                            let u_raw = crate::json_str(body, &["url"])
-                                .ok_or((false, "invalid json: missing url"))?;
-                            let mut url_bytes = [0u8; 768];
-                            let u_len = crate::unescape_json_bytes(u_raw, &mut url_bytes, true)
-                                .map_err(|_| (false, "ota url invalid or too long"))?;
-                            let url_str = core::str::from_utf8(&url_bytes[..u_len])
-                                .map_err(|_| (false, "invalid utf-8 url"))?;
-                            let sha_opt = match crate::json_str(body, &["sha256"]) {
-                                Some(sh) if !sh.trim_ascii().is_empty() => {
-                                    Some(parse_sha256_hex(sh).ok_or((false, "invalid sha256 hex"))?)
-                                }
-                                _ => None,
-                            };
-                            Ok((alloc::string::String::from(url_str), sha_opt))
-                        });
+                    let parse_res: Result<
+                        (alloc::string::String, Option<[u8; 32]>, Option<[u8; 32]>),
+                        (bool, &'static str),
+                    > = extract_body_or_err(&io_buf, body_start, total, cl_opt).and_then(|body| {
+                        let u_raw = crate::json_str(body, &["url"])
+                            .ok_or((false, "invalid json: missing url"))?;
+                        let mut url_bytes = [0u8; 768];
+                        let u_len = crate::unescape_json_bytes(u_raw, &mut url_bytes, true)
+                            .map_err(|_| (false, "ota url invalid or too long"))?;
+                        let url_str = core::str::from_utf8(&url_bytes[..u_len])
+                            .map_err(|_| (false, "invalid utf-8 url"))?;
+                        let sha_opt = match crate::json_str(body, &["sha256"]) {
+                            Some(sh) if !sh.trim_ascii().is_empty() => {
+                                Some(parse_sha256_hex(sh).ok_or((false, "invalid sha256 hex"))?)
+                            }
+                            _ => None,
+                        };
+                        let sig_opt = match crate::json_str(body, &["sig", "hmac"]) {
+                            Some(sg) if !sg.trim_ascii().is_empty() => {
+                                Some(parse_sha256_hex(sg).ok_or((false, "invalid sig hex"))?)
+                            }
+                            _ => None,
+                        };
+                        Ok((alloc::string::String::from(url_str), sha_opt, sig_opt))
+                    });
                     match parse_res {
-                        Ok((url_s, sha_opt)) => {
-                            if sha_opt.is_none() && get_cfg().ota_require_sha256 {
+                        Ok((url_s, sha_opt, sig_opt)) => {
+                            let (req_sha, req_hmac) = {
+                                let c = get_cfg();
+                                (c.ota_require_sha256, c.active_ota_hmac_key().is_some())
+                            };
+                            if sha_opt.is_none() && req_sha {
                                 reply_json_err(
                                     &mut sock,
                                     false,
@@ -2399,8 +2751,17 @@ where
                                     &mut io_buf,
                                 )
                                 .await;
+                            } else if sig_opt.is_none() && req_hmac {
+                                reply_json_err(
+                                    &mut sock,
+                                    false,
+                                    "firmware hmac signature required",
+                                    true,
+                                    &mut io_buf,
+                                )
+                                .await;
                             } else {
-                                let res = on_ota_url(url_s.as_str(), sha_opt).await;
+                                let res = on_ota_url(url_s.as_str(), sha_opt, sig_opt).await;
                                 drop(url_s);
                                 finish_ota_reply(&mut sock, res, &mut io_buf, &mut on_action).await;
                             }
@@ -2411,7 +2772,7 @@ where
                     }
                 }
                 ("POST", "/api/ota/rollback") => {
-                    if is_ota_busy() {
+                    if get_ota_progress().is_some() {
                         write_http_response(
                             &mut sock,
                             "409 Conflict",
@@ -2729,7 +3090,7 @@ where
                 }
                 ("OPTIONS", _) => {
                     let resp: &[u8] = if cors_allow_origin {
-                        b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, X-Firmware-Sha256\r\nAccess-Control-Max-Age: 600\r\nConnection: close\r\n\r\n"
+                        b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, X-Firmware-Sha256, X-Firmware-Sig\r\nAccess-Control-Max-Age: 600\r\nConnection: close\r\n\r\n"
                     } else {
                         b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     };

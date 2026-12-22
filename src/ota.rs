@@ -5,7 +5,7 @@ use crate::https::{
     BufferedStream, ChunkedReader, ParsedHttpUrl, alloc_tls_bufs, open_tcp_with_timeout, open_tls,
     parse_http_url, read_http_head, send_all, try_alloc_vec, write_get_request_range,
 };
-use crate::sha256_miner::Sha256State;
+use crate::sha256_miner::{HmacSha256, Sha256State, ct_eq_32};
 use alloc::vec::Vec;
 use core::fmt::Write;
 use embassy_net::Stack;
@@ -78,6 +78,81 @@ impl AsyncWrite for OtaStream<'_, '_> {
     }
 }
 
+/// Metadata extracted from the inactive OTA slot's `esp_app_desc_t` header.
+#[derive(Clone, Default)]
+pub struct AltSlotMeta {
+    pub slot: &'static str,
+    pub version: String<32>,
+    pub build_date: String<16>,
+    pub valid: bool,
+}
+
+/// Extract `(version, build_date)` from the first >=144 bytes of an ESP32 app image (`esp_app_desc_t`).
+pub fn parse_app_desc(first_sector: &[u8]) -> Option<(String<32>, String<16>)> {
+    if first_sector.len() < 144 || validate_esp32_image_header(first_sector).is_err() {
+        return None;
+    }
+    fn read_cstr(slice: &[u8]) -> &str {
+        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        core::str::from_utf8(&slice[..nul]).unwrap_or("").trim_ascii()
+    }
+    let ver = read_cstr(&first_sector[48..80]);
+    let date = read_cstr(&first_sector[128..144]);
+    Some((crate::hstr(ver), crate::hstr(date)))
+}
+
+/// Read the inactive OTA partition's `esp_app_desc_t` version and build date (called on boot before Core 1 starts).
+pub fn read_alt_slot_meta(flash: &mut Flash<'_, Blocking>) -> AltSlotMeta {
+    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+    let next_slot = {
+        let Ok(mut ota) = OtaUpdater::new(flash, &mut pt_buf) else {
+            return AltSlotMeta::default();
+        };
+        let Ok((_region, next_slot)) = ota.next_partition() else {
+            return AltSlotMeta::default();
+        };
+        next_slot
+    };
+    let slot_name = match next_slot {
+        AppPartitionSubType::Ota0 => "ota_0",
+        AppPartitionSubType::Ota1 => "ota_1",
+        _ => "ota",
+    };
+    let Ok(pt) = read_partition_table(flash, &mut pt_buf) else {
+        return AltSlotMeta {
+            slot: slot_name,
+            ..Default::default()
+        };
+    };
+    let Some(entry) = pt.find_partition(PartitionType::App(next_slot)).ok().flatten() else {
+        return AltSlotMeta {
+            slot: slot_name,
+            ..Default::default()
+        };
+    };
+    let mut hdr_words = [0u32; 64]; // 256 bytes
+    if flash.read(entry.offset(), &mut hdr_words).is_err() {
+        return AltSlotMeta {
+            slot: slot_name,
+            ..Default::default()
+        };
+    }
+    let hdr_bytes = unsafe { core::slice::from_raw_parts(hdr_words.as_ptr().cast::<u8>(), 256) };
+    if let Some((version, build_date)) = parse_app_desc(hdr_bytes) {
+        AltSlotMeta {
+            slot: slot_name,
+            version,
+            build_date,
+            valid: true,
+        }
+    } else {
+        AltSlotMeta {
+            slot: slot_name,
+            ..Default::default()
+        }
+    }
+}
+
 /// Check partition table on boot; returns `(has_dual_ota, slot_name)`.
 /// If the booted slot is `PendingVerify`, marks it `Valid` so it won't roll back.
 pub fn validate_ota_on_boot(flash: &mut Flash<'_, Blocking>) -> (bool, &'static str) {
@@ -109,6 +184,7 @@ pub async fn stream_ota_upload<E, X, P>(
     content_length: usize,
     boundary: Option<&str>,
     expected_sha256: Option<[u8; 32]>,
+    expected_hmac: Option<(&[u8], [u8; 32])>,
     mut enter_flash: E,
     mut exit_flash: X,
     mut on_progress: P,
@@ -126,6 +202,7 @@ where
         Some(content_length),
         boundary,
         expected_sha256,
+        expected_hmac,
         None,
         &mut enter_flash,
         &mut exit_flash,
@@ -154,11 +231,13 @@ async fn send_ota_get(
 /// handling `Content-Length`, chunked, and close-delimited transfers, and resuming interrupted transfers via
 /// `Range: bytes=<offset>-` / `206 Partial Content` at committed 4 KB sector boundaries).
 /// Callers must hold `crate::TLS_GATE` before entering flash/OTA.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_ota_from_url<E, X, P>(
     stack: Stack<'static>,
     flash: &mut Flash<'_, Blocking>,
     url: &str,
     expected_sha256: Option<[u8; 32]>,
+    expected_hmac: Option<(&[u8], [u8; 32])>,
     mut enter_flash: E,
     mut exit_flash: X,
     mut on_progress: P,
@@ -229,6 +308,7 @@ where
                     &mut loc_buf,
                     flash,
                     expected_sha256,
+                    expected_hmac,
                     &mut resume_ckpt,
                     &mut enter_flash,
                     &mut exit_flash,
@@ -243,6 +323,7 @@ where
                     &mut loc_buf,
                     flash,
                     expected_sha256,
+                    expected_hmac,
                     &mut resume_ckpt,
                     &mut enter_flash,
                     &mut exit_flash,
@@ -359,6 +440,7 @@ async fn read_hdrs_and_stream<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
     loc_buf: &mut String<768>,
     flash: &mut Flash<'_, Blocking>,
     expected_sha256: Option<[u8; 32]>,
+    expected_hmac: Option<(&[u8], [u8; 32])>,
     resume_ckpt: &mut Option<OtaCheckpoint>,
     enter_flash: &mut E,
     exit_flash: &mut X,
@@ -401,6 +483,7 @@ async fn read_hdrs_and_stream<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
             &mut bs,
             flash,
             expected_sha256,
+            expected_hmac,
             enter_flash,
             exit_flash,
             on_progress,
@@ -415,6 +498,7 @@ async fn read_hdrs_and_stream<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
             content_len_opt,
             None,
             expected_sha256,
+            expected_hmac,
             Some(resume_ckpt),
             enter_flash,
             exit_flash,
@@ -674,6 +758,7 @@ struct OtaCheckpoint {
     total_len: usize,
     flash_off: u32,
     sha: Option<Sha256State>,
+    hmac: Option<HmacSha256>,
     appended_sha: Sha256State,
     tail32: [u8; 32],
     tail_len: usize,
@@ -689,6 +774,7 @@ struct OtaWriter {
     flash_off: u32,
     last_pct: u8,
     sha: Option<Sha256State>,
+    hmac: Option<HmacSha256>,
     appended_sha: Sha256State,
     tail32: [u8; 32],
     tail_len: usize,
@@ -703,6 +789,7 @@ impl OtaWriter {
         part_cap: usize,
         est_total: usize,
         expected_sha256: Option<[u8; 32]>,
+        hmac_key: Option<&[u8]>,
     ) -> Result<Self, &'static str> {
         let sector_words =
             try_alloc_vec(SECTOR_WORDS, 0xFFFF_FFFFu32).ok_or("low heap for sector buffer")?;
@@ -715,6 +802,7 @@ impl OtaWriter {
             flash_off: 0,
             last_pct: 0,
             sha: expected_sha256.map(|_| Sha256State::new()),
+            hmac: hmac_key.map(HmacSha256::new),
             appended_sha: Sha256State::new(),
             tail32: [0u8; 32],
             tail_len: 0,
@@ -737,6 +825,7 @@ impl OtaWriter {
             flash_off: ck.flash_off,
             last_pct: pct,
             sha: ck.sha,
+            hmac: ck.hmac,
             appended_sha: ck.appended_sha,
             tail32: ck.tail32,
             tail_len: ck.tail_len,
@@ -764,6 +853,9 @@ impl OtaWriter {
         }
         if let Some(ref mut s) = self.sha {
             s.update(slice);
+        }
+        if let Some(ref mut h) = self.hmac {
+            h.update(slice);
         }
         feed_appended_sha(&mut self.appended_sha, &mut self.tail32, &mut self.tail_len, slice);
         self.sector_fill += n;
@@ -831,6 +923,7 @@ impl OtaWriter {
             total_len: self.est_total,
             flash_off: self.flash_off,
             sha: self.sha,
+            hmac: self.hmac,
             appended_sha: self.appended_sha,
             tail32: self.tail32,
             tail_len: self.tail_len,
@@ -851,6 +944,7 @@ impl OtaWriter {
         mut self,
         flash: &mut Flash<'_, Blocking>,
         expected_sha256: Option<[u8; 32]>,
+        expected_hmac: Option<[u8; 32]>,
         enter_flash: &mut E,
         exit_flash: &mut X,
         on_progress: &mut P,
@@ -884,16 +978,23 @@ impl OtaWriter {
         let total_written = self.flash_off as usize;
         let part_off = self.part_off;
         let sha = self.sha.take();
+        let hmac = self.hmac.take();
         let appended_sha = self.appended_sha;
         let hash_appended = self.hash_appended;
         let tail32 = self.tail32;
         let tail_len = self.tail_len;
         drop(self.sector_words);
         if let (Some(exp), Some(s)) = (expected_sha256, sha)
-            && s.finalize() != exp
+            && !ct_eq_32(&s.finalize(), &exp)
         {
             invalidate_ota_slot_header(flash, part_off, enter_flash, exit_flash).await;
             return Err("firmware sha256 mismatch");
+        }
+        if let (Some(exp), Some(h)) = (expected_hmac, hmac)
+            && !ct_eq_32(&h.finalize(), &exp)
+        {
+            invalidate_ota_slot_header(flash, part_off, enter_flash, exit_flash).await;
+            return Err("firmware hmac signature mismatch");
         }
         if hash_appended && tail_len == 32 && appended_sha.finalize() != tail32 {
             invalidate_ota_slot_header(flash, part_off, enter_flash, exit_flash).await;
@@ -906,10 +1007,12 @@ impl OtaWriter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_ota_chunked<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
     bs: &mut BufferedStream<'_, OtaStream<'_, '_>>,
     flash: &mut Flash<'_, Blocking>,
     expected_sha256: Option<[u8; 32]>,
+    expected_hmac: Option<(&[u8], [u8; 32])>,
     enter_flash: &mut E,
     exit_flash: &mut X,
     on_progress: &mut P,
@@ -919,7 +1022,13 @@ async fn stream_ota_chunked<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
         resolve_ota_target(flash, enter_flash, exit_flash).await?;
     info!("OTA write starting -> slot {:?}", next_slot);
 
-    let mut w = OtaWriter::new(part_off, part_cap, part_cap, expected_sha256)?;
+    let mut w = OtaWriter::new(
+        part_off,
+        part_cap,
+        part_cap,
+        expected_sha256,
+        expected_hmac.map(|(k, _)| k),
+    )?;
     let mut cr = ChunkedReader::new(bs);
     let stream_res: Result<(), &'static str> = async {
         loop {
@@ -946,8 +1055,15 @@ async fn stream_ota_chunked<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
         }
         return Err(e);
     }
-    w.finish(flash, expected_sha256, enter_flash, exit_flash, on_progress)
-        .await
+    w.finish(
+        flash,
+        expected_sha256,
+        expected_hmac.map(|(_, sig)| sig),
+        enter_flash,
+        exit_flash,
+        on_progress,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -958,6 +1074,7 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
     content_length: Option<usize>,
     boundary: Option<&str>,
     expected_sha256: Option<[u8; 32]>,
+    expected_hmac: Option<(&[u8], [u8; 32])>,
     mut checkpoint_slot: Option<&mut Option<OtaCheckpoint>>,
     enter_flash: &mut E,
     exit_flash: &mut X,
@@ -996,7 +1113,16 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
         }
         info!("OTA write starting -> slot {:?}", next_slot);
         let est_total = content_length.unwrap_or(part_cap);
-        (part_cap, OtaWriter::new(part_off, part_cap, est_total, expected_sha256)?)
+        (
+            part_cap,
+            OtaWriter::new(
+                part_off,
+                part_cap,
+                est_total,
+                expected_sha256,
+                expected_hmac.map(|(k, _)| k),
+            )?,
+        )
     };
 
     let mut saved_ckpt = false;
@@ -1196,8 +1322,15 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
         return Err(e);
     }
 
-    w.finish(flash, expected_sha256, enter_flash, exit_flash, on_progress)
-        .await
+    w.finish(
+        flash,
+        expected_sha256,
+        expected_hmac.map(|(_, sig)| sig),
+        enter_flash,
+        exit_flash,
+        on_progress,
+    )
+    .await
 }
 
 pub fn validate_esp32_image_header(first_sector: &[u8]) -> Result<(), &'static str> {

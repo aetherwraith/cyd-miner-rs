@@ -113,6 +113,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <span id="up" class="meta">0s</span>
     <button type="button" id="sndBtn" class="sec sm" onclick="toggleSnd()" title="Share/block Web Audio chime">Sound: OFF</button>
     <button type="button" id="tokBtn" class="sec sm" style="display:none" onclick="setTok()">Auth</button>
+    <button type="button" class="nav-btn" onclick="openDiag()">Diag</button>
     <button type="button" class="nav-btn" onclick="openLogs()">Logs</button>
     <button type="button" class="nav-btn" onclick="toggleFleet()">Fleet</button>
     <a class="nav-btn" href="/metrics" target="_blank">Metrics</a>
@@ -184,6 +185,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_sgw">Gateway IPv4</label><input id="f_sgw" maxlength="16" placeholder="e.g. 192.168.1.1"></div>
     <div><label for="f_smk">Subnet Mask / Prefix</label><input id="f_smk" maxlength="16" placeholder="255.255.255.0"></div>
     <div><label for="f_sdn">DNS IPv4</label><input id="f_sdn" maxlength="16" placeholder="1.1.1.1"></div>
+    <div><label for="f_ntp">Custom NTP Server (optional)</label><input id="f_ntp" maxlength="48" placeholder="e.g. 192.168.1.1 or ntp.lan"></div>
 
     <div class="sec-h"><span>MQTT (Home Assistant)</span></div>
     <div class="chk"><input id="f_mqe" type="checkbox"><label for="f_mqe" style="margin:0">MQTT Enabled</label></div>
@@ -228,6 +230,8 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
 
     <div class="sec-h"><span>Environmental Sensor &amp; Mining Control</span></div>
     <div class="chk"><input id="f_min" type="checkbox" checked><label for="f_min" style="margin:0">Mining Enabled (disable for sensor-only / thermal test)</label></div>
+    <div><label for="f_ms">Mining Window Start (HH:MM, blank=24/7)</label><input id="f_ms" maxlength="5" placeholder="e.g. 23:00"></div>
+    <div><label for="f_me">Mining Window End (HH:MM, blank=24/7)</label><input id="f_me" maxlength="5" placeholder="e.g. 07:00"></div>
     <div><label for="f_eto">Env Temp Offset (&deg;C)</label><input id="f_eto" type="number" step="any" min="-20" max="20" value="0"></div>
     <div><label for="f_eio">Env Idle Offset (&deg;C, 0=same)</label><input id="f_eio" type="number" step="any" min="-20" max="20" value="0"></div>
     <div><label for="f_etl">Ambient Temp Limit (&deg;C, 0=off)</label><input id="f_etl" type="number" step="any" min="0" max="50" value="0"></div>
@@ -236,13 +240,16 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div class="chk"><input id="f_fah" type="checkbox"><label for="f_fah" style="margin:0">Display Env Temp in &deg;F</label></div>
     <div class="chk"><input id="f_cyc" type="checkbox"><label for="f_cyc" style="margin:0">Auto-Cycle Views (Dash + Env Pages)</label></div>
     <div><label for="f_cys">Cycle Interval (secs, 3-300)</label><input id="f_cys" type="number" min="3" max="300" value="10"></div>
+    <div class="chk"><input id="f_chm" type="checkbox"><label for="f_chm" style="margin:0">Onboard Speaker Chime (GPIO26, block/storm)</label></div>
 
     <div class="sec-h"><span>Security, Webhooks &amp; Self-Hosting (Optional)</span></div>
     <div class="chk"><input id="f_auth" type="checkbox"><label for="f_auth" style="margin:0">Require Password for Saves / OTA / Reboot</label></div>
     <div><label for="f_apw">Admin Password / Token</label><input id="f_apw" type="password" maxlength="32" placeholder="leave blank to keep"></div>
     <div class="chk"><input id="f_osha" type="checkbox"><label for="f_osha" style="margin:0">Require SHA-256 Digest on OTA</label></div>
+    <div><div style="display:flex;justify-content:space-between;align-items:center"><label for="f_ohk">OTA HMAC-SHA256 Key</label><label for="f_ohk_clr" style="margin:0;color:var(--mut)"><input id="f_ohk_clr" type="checkbox" style="width:auto;vertical-align:middle"> clear</label></div><input id="f_ohk" type="password" maxlength="32" placeholder="leave blank to keep"></div>
     <div><label for="f_cau">Local Chain API (HTTP mempool.space)</label><input id="f_cau" maxlength="96" placeholder="http://192.168.1.10:3006"></div>
-    <div><label for="f_alu">Alert Webhook (ntfy.sh / Discord)</label><input id="f_alu" maxlength="160" placeholder="https://ntfy.sh/my-miners"></div>
+    <div class="chk"><input id="f_loc" type="checkbox"><label for="f_loc" style="margin:0">Air-Gapped LAN Only (skip public HTTPS/NTP)</label></div>
+    <div><div style="display:flex;justify-content:space-between;align-items:center"><label for="f_alu">Alert Webhook (ntfy.sh / Discord)</label><button type="button" class="sec sm" onclick="testAlert()" style="padding:2px 8px;font-size:10px">Test Alert</button></div><input id="f_alu" maxlength="160" placeholder="https://ntfy.sh/my-miners"></div>
 
     <div class="row">
       <button type="submit">Save &amp; Apply</button>
@@ -260,19 +267,38 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
   </form>
 </div>
 <div id="fleet_box" class="card" style="display:none;margin-top:16px">
-  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
     <b style="font-size:12px;color:var(--cyan);letter-spacing:.5px">LAN FLEET MONITOR</b>
     <input id="fl_sub" style="width:116px" placeholder="192.168.4.">
     <button type="button" class="sm" onclick="scanFleet()">Scan /24</button>
     <button type="button" class="sec sm" onclick="refreshFleet()">Refresh</button>
+    <label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-size:11px;color:var(--txt);cursor:pointer"><input id="fl_auto" type="checkbox" style="width:auto" onchange="toggleFleetAuto()">Auto 10s</label>
     <button type="button" class="sec sm" onclick="fleetCmd('/api/identify')">Identify All</button>
-    <button type="button" class="sec sm" onclick="fleetSyncCfg()">Sync Config</button>
+    <button type="button" class="sec sm" onclick="fleetBackupAll()">Backup All JSON</button>
     <button type="button" class="sec sm" onclick="exportFleetCsv()">Export CSV</button>
     <button type="button" class="sec sm" onclick="startFleetOta()">Rolling OTA (.bin)</button>
+    <label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-size:11px;color:var(--mut);cursor:pointer"><input id="fl_can" type="checkbox" checked style="width:auto">Canary 1st</label>
     <input id="fl_bin" type="file" accept=".bin" style="display:none" onchange="fleetRollingOta(this)">
     <span id="fl_sum" style="font-size:12px;color:var(--mut);margin-inline-start:auto"></span>
   </div>
+  <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:6px 8px;margin-bottom:8px;border:1px solid var(--bd);border-radius:8px;background:rgba(6,9,16,.5);font-size:11px;color:var(--mut)">
+    <span>Sync categories:</span>
+    <label style="display:inline-flex;align-items:center;gap:4px;margin:0;color:var(--txt)"><input id="sc_pool" type="checkbox" checked style="width:auto">Pool</label>
+    <label style="display:inline-flex;align-items:center;gap:4px;margin:0;color:var(--txt)"><input id="sc_loc" type="checkbox" checked style="width:auto">Location</label>
+    <label style="display:inline-flex;align-items:center;gap:4px;margin:0;color:var(--txt)"><input id="sc_disp" type="checkbox" checked style="width:auto">Display</label>
+    <label style="display:inline-flex;align-items:center;gap:4px;margin:0;color:var(--txt)"><input id="sc_sec" type="checkbox" checked style="width:auto">Security/LAN</label>
+    <button type="button" class="sec sm" onclick="fleetSyncCfg()">Sync Selected</button>
+  </div>
   <div id="fl_list" style="font-family:ui-monospace,monospace;font-size:12px;overflow-x:auto"></div>
+</div>
+<div id="diag_box" class="card" style="display:none;margin-top:16px">
+  <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+    <b style="font-size:12px;color:var(--cyan)">HARDWARE DIAGNOSTICS</b>
+    <button type="button" class="sec sm" onclick="openDiag(false)">Refresh</button>
+    <button type="button" class="sec sm" onclick="openDiag(true)">I2C Bus Scan</button>
+    <button type="button" class="sec sm" onclick="$('diag_box').style.display='none'">Close</button>
+  </div>
+  <pre id="diag_pre" style="font-size:11px;color:var(--txt);white-space:pre-wrap;word-break:break-word"></pre>
 </div>
 <div id="hist_box" class="card" style="display:none;margin-top:16px">
   <div style="font-size:11px;color:var(--mut);letter-spacing:.8px;margin-bottom:6px">NOTABLE SHARES &amp; 1H TREND</div>
@@ -287,7 +313,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
   <pre id="log_pre" style="max-height:240px;overflow:auto;font-size:11px;color:var(--mut);white-space:pre-wrap;word-break:break-word"></pre>
 </div>
 <script>
-const $=id=>document.getElementById(id),hist=[];let lastUp=0,curMining=true,curRawTemp=null,curUseF=false,envHistAt=0,curIp='',curHost='';
+const $=id=>document.getElementById(id),hist=[];let lastUp=0,curMining=true,curRawTemp=null,curUseF=false,envHistAt=0,curIp='',curHost='',curVer='',curCoin='';
 function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
 function lsDel(k){try{localStorage.removeItem(k);}catch(e){}}
@@ -334,9 +360,9 @@ function applyTel(d){
   if(d.btc_price>0){
     $('btc').textContent=cn+' '+sym+d.btc_price.toLocaleString()+(d.block_height?' \u2022 #'+d.block_height:'')+fee;
   }else{$('btc').textContent=cn+' --'+(d.block_height?' \u2022 #'+d.block_height:'')+fee;}
-  $('wk').textContent=d.hostname;if(d.hostname)curHost=d.hostname;if(d.ip&&d.ip!=='--')curIp=d.ip;
+  $('wk').textContent=d.hostname;if(d.hostname)curHost=d.hostname;if(d.ip&&d.ip!=='--')curIp=d.ip;if(d.version)curVer=d.version;if(d.coin)curCoin=d.coin;
   const pill=$('st');pill.className='pill'+(d.safe_mode?' bk':d.mining_enabled===false?' bk':d.pool_connected?(d.using_backup?' bk':''):' off');
-  $('st_t').textContent=d.safe_mode?'SAFE-MODE':d.mining_enabled===false?(d.env&&d.env.connected?'ENV ONLY':'PAUSED'):d.pool_connected?(d.using_backup?'BACKUP'+(d.failover_retry_s?' '+d.failover_retry_s+'s':''):'POOL'):'OFFLINE';
+  $('st_t').textContent=d.safe_mode?'SAFE-MODE':d.mining_enabled===false?(d.mine_window_paused?'SCHED PAUSED':d.env&&d.env.connected?'ENV ONLY':'PAUSED'):d.pool_connected?(d.using_backup?'BACKUP'+(d.failover_retry_s?' '+d.failover_retry_s+'s':''):'POOL'):'OFFLINE';
   $('safe_ban').style.display=d.safe_mode?'':'none';
   if($('rr'))$('rr').textContent=d.reset_reason||'unknown';
   $('tokBtn').style.display=d.auth_enabled?'':'none';
@@ -368,8 +394,9 @@ function applyTel(d){
     $('e_tmp').textContent=ft(e.temp_c);
     const hasHum=e.sensor!=='BMP280',hasGas=e.sensor==='BME688'||e.sensor==='BME680';
     $('e_ext').textContent=(e.extremes?'L:'+ft(e.min_temp_c)+' H:'+ft(e.max_temp_c):'')+(hasHum?(e.extremes?' \u2022 ':'')+'Dew '+ft(e.dew_point_c):'');
-    $('e_hum').textContent=hasHum?e.humidity.toFixed(1)+'%':'--';
-    $('e_iaq').textContent=hasGas?'IAQ '+e.iaq+' ('+e.iaq_desc+') \u2022 '+e.gas_kohm.toFixed(1)+'k\u03a9'+(e.voc_baseline_kohm?' / base '+e.voc_baseline_kohm.toFixed(0)+'k':''):(hasHum?'Humidity & Dew Point (no VOC/IAQ)':'Temp/Baro only');
+    $('e_hum').textContent=hasHum?(e.humidity.toFixed(1)+'%'+(e.comfort&&e.comfort!=='N/A'?' \u2022 '+e.comfort:'')):'--';
+    const absH=hasHum&&typeof e.abs_hum_gm3==='number'?' \u2022 '+e.abs_hum_gm3.toFixed(1)+'g/m\u00b3':'';
+    $('e_iaq').textContent=hasGas?'IAQ '+e.iaq+' ('+e.iaq_desc+') \u2022 '+e.gas_kohm.toFixed(1)+'k\u03a9'+absH+(e.voc_baseline_kohm?' / base '+e.voc_baseline_kohm.toFixed(0)+'k':''):(hasHum?'Dew '+ft(e.dew_point_c)+absH:'Temp/Baro only');
     $('e_prs').textContent=e.pressure_hpa.toFixed(1)+' hPa';
     $('e_trd').textContent=(e.trend_3h>=0?'+':'')+e.trend_3h.toFixed(1)+' hPa/3h \u2022 '+e.forecast;
     $('e_alt').textContent=e.altitude_m.toFixed(0)+' m';
@@ -469,9 +496,9 @@ function onSyncToggle(){
 }
 function numOr(v,d){const n=parseFloat(v);return Number.isFinite(n)?n:d;}
 let hasAuth=false,lastBody=null,isImported=false;
-const SFIELDS=[['f_hn','hostname'],['f_ssid','ssid'],['f_bw','backup_wallet'],['f_bk','backup_worker'],['f_mqh','mqtt_host'],['f_mqt','mqtt_topic'],['f_mqu','mqtt_user'],['f_sip','static_ip'],['f_sgw','static_gw'],['f_smk','static_mask'],['f_sdn','static_dns'],['f_cau','chain_api_url'],['f_alu','alert_url']];
+const SFIELDS=[['f_hn','hostname'],['f_ssid','ssid'],['f_bw','backup_wallet'],['f_bk','backup_worker'],['f_mqh','mqtt_host'],['f_mqt','mqtt_topic'],['f_mqu','mqtt_user'],['f_sip','static_ip'],['f_sgw','static_gw'],['f_smk','static_mask'],['f_sdn','static_dns'],['f_ntp','ntp_host'],['f_cau','chain_api_url'],['f_alu','alert_url']];
 const NFIELDS=[['f_sd','pool_suggest_diff',0,0,4294967295],['f_bsd','backup_suggest_diff',0,0,4294967295],['f_tz','tz_offset_mins',0,-720,840],['f_to','screen_timeout_mins',0,0,255],['f_br','brightness',25,1,100],['f_lb','led_brightness',40,1,100],['f_tl','temp_limit',85,0,95],['f_toff','temp_offset',0,-30,30],['f_nbr','night_brightness',8,0,100],['f_nf','night_fade_mins',30,0,120],['f_cys','env_cycle_secs',10,3,300]];
-const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_nd','night_dim',false],['f_auth','auth_enabled',false],['f_osha','ota_require_sha256',false],['f_min','mining_enabled',true],['f_aqn','auto_qnh',true],['f_fah','use_fahrenheit',false],['f_cyc','env_auto_cycle',false]];
+const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_nd','night_dim',false],['f_auth','auth_enabled',false],['f_osha','ota_require_sha256',false],['f_min','mining_enabled',true],['f_aqn','auto_qnh',true],['f_fah','use_fahrenheit',false],['f_cyc','env_auto_cycle',false],['f_chm','dac_chime',false],['f_loc','local_only_chain',false]];
 function parseHHMM(s){const m=/^(\d{1,2}):(\d{2})$/.exec((s||'').trim());if(!m)return -1;const h=+m[1],mn=+m[2];return h<24&&mn<60?h*60+mn:-1;}
 function fmtHHMM(v){return v>=0&&v<1440?String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0'):'';}
 function buildBody(){
@@ -488,7 +515,8 @@ function buildBody(){
     env_idle_offset:Math.min(20,Math.max(-20,numOr($('f_eio').value,0))),
     env_temp_limit:(()=>{const v=numOr($('f_etl').value,0);return v<15?0:Math.min(50,v);})(),
     qnh_hpa:Math.min(1100,Math.max(850,numOr($('f_qnh').value,1013.25))),
-    night_start_mins:parseHHMM($('f_ns').value),night_end_mins:parseHHMM($('f_ne').value)
+    night_start_mins:parseHHMM($('f_ns').value),night_end_mins:parseHHMM($('f_ne').value),
+    mine_start_mins:parseHHMM($('f_ms').value),mine_end_mins:parseHHMM($('f_me').value)
   };
   SFIELDS.forEach(([id,k])=>b[k]=id==='f_ssid'?$('f_ssid').value:$(id).value.trim());
   NFIELDS.forEach(([id,k,def,lo,hi])=>{let v=Math.trunc(numOr($(id).value,def));if(lo!=null)v=Math.max(lo,v);if(hi!=null)v=Math.min(hi,v);b[k]=v;});
@@ -499,8 +527,8 @@ function fillForm(c,imported=false){
   SFIELDS.forEach(([id,k])=>$(id).value=c[k]||'');
   NFIELDS.forEach(([id,k,def])=>$(id).value=c[k]??def);
   BFIELDS.forEach(([id,k,def])=>$(id).checked=def?c[k]!==false:!!c[k]);
-  ['f_wpw','f_pw','f_bpw','f_mqpw','f_apw'].forEach(id=>$(id).value='');
-  $('f_wpw_clr').checked=false;$('f_mqpw_clr').checked=false;
+  ['f_wpw','f_pw','f_bpw','f_mqpw','f_apw','f_ohk'].forEach(id=>$(id).value='');
+  $('f_wpw_clr').checked=false;$('f_mqpw_clr').checked=false;$('f_ohk_clr').checked=false;
   $('f_ph').value=c.pool_host||c.stratumURL||'';$('f_pp').value=c.pool_port||c.stratumPort||21496;
   if(c.stratumUser&&!c.wallet){const i=c.stratumUser.lastIndexOf('.');$('f_wl').value=i>=0?c.stratumUser.slice(0,i):c.stratumUser;$('f_wk').value=i>=0?c.stratumUser.slice(i+1):'';}else{$('f_wl').value=c.wallet||'';$('f_wk').value=c.worker||'';}
   $('f_bh').value=c.backup_pool_host||c.fallbackStratumURL||'';$('f_bp').value=c.backup_pool_port||c.fallbackStratumPort||3333;
@@ -519,6 +547,7 @@ function fillForm(c,imported=false){
   $('f_cls').checked=(ac===lcHex);
   $('f_lat').value=c.latitude??51.5074;$('f_lon').value=c.longitude??-0.1278;
   $('f_ns').value=fmtHHMM(c.night_start_mins??-1);$('f_ne').value=fmtHHMM(c.night_end_mins??-1);
+  $('f_ms').value=fmtHHMM(c.mine_start_mins??-1);$('f_me').value=fmtHHMM(c.mine_end_mins??-1);
   $('f_eto').value=c.env_temp_offset??0;$('f_eio').value=c.env_idle_offset??0;$('f_etl').value=c.env_temp_limit??0;$('f_qnh').value=c.qnh_hpa??1013.25;
   isImported=imported;
   if(!imported){hasAuth=!!c.auth_enabled;lastBody=buildBody();}
@@ -670,13 +699,17 @@ $('cfg').onsubmit=async e=>{
   if(($('f_ns').value.trim()&&full.night_start_mins<0)||($('f_ne').value.trim()&&full.night_end_mins<0)){
     $('msg').textContent='Invalid Night Start/End (use HH:MM, 00:00-23:59)';return;
   }
+  if(($('f_ms').value.trim()&&full.mine_start_mins<0)||($('f_me').value.trim()&&full.mine_end_mins<0)){
+    $('msg').textContent='Invalid Mining Start/End (use HH:MM, 00:00-23:59)';return;
+  }
   for(const k in full){
     if(isImported||!lastBody||full[k]!==lastBody[k])body[k]=full[k];
   }
-  [['f_wpw','wifi_pw'],['f_pw','pool_pw'],['f_bpw','backup_pool_pw'],['f_mqpw','mqtt_pass']].forEach(([id,k])=>{if($(id).value)body[k]=$(id).value;});
+  [['f_wpw','wifi_pw'],['f_pw','pool_pw'],['f_bpw','backup_pool_pw'],['f_mqpw','mqtt_pass'],['f_ohk','ota_hmac_key']].forEach(([id,k])=>{if($(id).value)body[k]=$(id).value;});
   if(newPw)body.auth_pass=newPw;
   if($('f_wpw_clr').checked)body.wifi_pw='';
   if($('f_mqpw_clr').checked)body.mqtt_pass='';
+  if($('f_ohk_clr').checked)body.ota_hmac_key='';
   if(!Object.keys(body).length){$('msg').textContent='No changes';setTimeout(()=>$('msg').textContent='',1500);return;}
   try{
     const r=await apiPost('/api/config',{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -687,8 +720,8 @@ $('cfg').onsubmit=async e=>{
       if(!authOn)lsDel('cyd_tok');
       $('tokBtn').style.display=hasAuth?'':'none';
       $('tokBtn').textContent=lsGet('cyd_tok')?'Auth ✓':'Auth';
-      $('f_wpw_clr').checked=false;$('f_mqpw_clr').checked=false;
-      ['f_wpw','f_pw','f_bpw','f_mqpw','f_apw'].forEach(id=>$(id).value='');
+      $('f_wpw_clr').checked=false;$('f_mqpw_clr').checked=false;$('f_ohk_clr').checked=false;
+      ['f_wpw','f_pw','f_bpw','f_mqpw','f_apw','f_ohk'].forEach(id=>$(id).value='');
       $('msg').textContent='Saved!';
     }else{let err='';try{err=(await r.json()).error||'';}catch(ex){}$('msg').textContent='Error ('+r.status+(err?': '+err:'')+')';}
   }catch(err){$('msg').textContent='Save failed';}
@@ -707,6 +740,31 @@ $('imp').onchange=async e=>{
   try{const c=JSON.parse(await f.text());fillForm(c,true);$('msg').textContent='Loaded JSON — click Save';}catch(err){$('msg').textContent='Invalid JSON';}
   e.target.value='';
 };
+async function openDiag(doScan){
+  const b=$('diag_box');b.style.display='';
+  $('diag_pre').textContent=doScan?'Scanning I2C bus (0x08..0x77)...':'Loading diagnostics...';
+  try{
+    const r=doScan?await apiPost('/api/diag/i2c_scan'):await fetch('/api/diag');
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const d=await r.json();
+    $('diag_pre').textContent=
+      'HW SHA Loop : tier '+d.hw_loop_tier+' ('+d.hw_loop_name+') | false_hits='+d.hw_false_hits+' | stalls='+d.hw_stalls+'\n'+
+      'ADC LDR Raw : '+d.ldr_raw+' / 4095\n'+
+      'Heap Free   : '+Math.round((d.heap_free||0)/1024)+' KB (min '+Math.round((d.heap_min_free||0)/1024)+' KB)\n'+
+      'Reset / Up  : '+d.reset_reason+' | up '+(fmtDur(d.uptime_s)||'0s')+(d.last_crash?' | prev_crash='+d.last_crash:'')+'\n'+
+      'Env Sensor  : '+d.env_sensor+(d.env_addr?' (0x'+Number(d.env_addr).toString(16)+' SDA='+d.env_sda+' SCL='+d.env_scl+')':'')+'\n'+
+      'I2C Bus     : '+((d.i2c_addrs&&d.i2c_addrs.length)?d.i2c_addrs.join(', '):'(none)');
+  }catch(e){$('diag_pre').textContent='Diag failed: '+(e.message||'net');}
+  b.scrollIntoView({behavior:'smooth'});
+}
+async function testAlert(){
+  try{
+    const r=await apiPost('/api/alert/test');
+    const d=await r.json().catch(()=>({}));
+    $('msg').textContent=r.ok?'Test alert queued!':('Alert test: '+(d.error||r.status));
+  }catch(e){$('msg').textContent='Alert test failed';}
+  setTimeout(()=>$('msg').textContent='',3000);
+}
 async function openLogs(){
   const b=$('log_box');b.style.display='';
   try{const r=await apiReq('/api/logs');$('log_pre').textContent=r.ok?await r.text():'Auth required ('+r.status+')';}catch(e){$('log_pre').textContent='Log fetch failed';}
@@ -745,21 +803,85 @@ function parseAppDesc(buf){
   const str=(off,len)=>{let e=off;while(e<off+len&&buf[e]!==0)e++;return td.decode(buf.subarray(off,e)).trim();};
   return {version:str(48,32),project:str(80,32)};
 }
+let flAutoTimer=null;
+function toggleFleetAuto(){
+  if(flAutoTimer){clearInterval(flAutoTimer);flAutoTimer=null;}
+  if($('fl_auto')&&$('fl_auto').checked&&!$('fleet_box').style.display){
+    flAutoTimer=setInterval(()=>refreshFleet(true),10000);
+  }
+}
+async function mergePeers(){
+  try{
+    const r=await fetch('/api/peers');if(!r.ok)return;
+    const peers=await r.json();if(!Array.isArray(peers)||!peers.length)return;
+    let added=0;
+    peers.forEach(p=>{
+      if(!p||!p.ip)return;
+      if(!fleet.some(d=>(d._ip||d.ip)===p.ip)){
+        fleet.push({_ip:p.ip,ip:p.ip,hostname:p.hostname||p.ip,version:'...',_offline:false});
+        added++;
+      }
+    });
+    if(added){fleet.sort((a,b)=>(a.hostname||'').localeCompare(b.hostname||''));saveFleet();}
+  }catch(e){}
+}
+async function fleetToggleMine(d){
+  const ip=d._ip||d.ip;if(!ip)return;
+  const next=d.mining_enabled===false;
+  const tok=lsGet('cyd_tok'),h={'Content-Type':'application/json'};if(tok)h['Authorization']='Bearer '+tok;
+  try{
+    const r=await fetch('http://'+ip+'/api/config',{method:'POST',headers:h,body:JSON.stringify({mining_enabled:next})});
+    if(r.ok){d.mining_enabled=next;saveFleet();renderFleet(true);$('fl_sum').textContent=(d.hostname||ip)+': '+(next?'mining':'paused');}
+    else $('fl_sum').textContent=ip+': HTTP '+r.status;
+  }catch(e){$('fl_sum').textContent=ip+': err';}
+}
+async function fleetBackupAll(){
+  if(!fleet.length){$('fl_sum').textContent='Scan fleet first';return;}
+  const tok=lsGet('cyd_tok'),h=tok?{'Authorization':'Bearer '+tok}:{};
+  const out={exported_at:new Date().toISOString(),source:curHost||location.hostname,nodes:{}};
+  let ok=0;
+  for(const d of fleet){
+    const ip=d._ip||d.ip;if(!ip||d._offline)continue;
+    $('fl_sum').textContent='Backing up '+(d.hostname||ip)+'...';
+    const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),3000);
+    try{
+      const r=await fetch('http://'+ip+'/api/config',{headers:h,signal:ac.signal});
+      if(r.ok){out.nodes[d.hostname||ip]={ip,config:await r.json()};ok++;}
+    }catch(e){}finally{clearTimeout(tm);}
+  }
+  const u=URL.createObjectURL(new Blob([JSON.stringify(out,null,2)],{type:'application/json'}));
+  const a=document.createElement('a');a.href=u;a.download='cyd-fleet-backup.json';a.click();
+  setTimeout(()=>URL.revokeObjectURL(u),1000);
+  $('fl_sum').textContent='Backed up '+ok+'/'+fleet.length+' node configs';
+}
 function renderFleet(keepSum){
   const fl=$('fl_list');fl.textContent='';
   const tot=fleet.reduce((s,d)=>s+(d._offline?0:(d.rate_khs||0)),0);
   if(!keepSum)$('fl_sum').textContent=fleet.length?fleet.length+' node(s) \u2022 '+(tot>=1000?(tot/1000).toFixed(2)+' MH/s':tot.toFixed(1)+' KH/s'):'';
   if(!fleet.length){fl.textContent='No cached nodes \u2014 click Scan /24';return;}
+  const myVer=normVer(curVer);
   fleet.forEach(d=>{
     const row=document.createElement('div');row.style.cssText='display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid var(--bd)'+(d._offline?';opacity:.55':'');
     const ip=d._ip||d.ip||'';
     const a=document.createElement('a');a.href='http://'+ip+'/';a.target='_blank';a.rel='noopener';a.style.color='var(--cyan)';a.textContent=ip;
     const info=document.createElement('span');info.style.flex='1';
     info.textContent=(d.hostname||'?')+' | '+String(d.version||'')+(d._offline?' [offline]':' | '+(Number(d.rate_khs)||0).toFixed(1)+'kH/s | best '+(Number(d.best_diff)||0).toFixed(1)+' | '+(d.temp_c?Number(d.temp_c).toFixed(0)+'C':'--'));
+    if(!d._offline){
+      const diffs=[];
+      if(myVer&&d.version&&normVer(d.version)!==myVer)diffs.push('ver');
+      if(curCoin&&d.coin&&d.coin!==curCoin)diffs.push(d.coin.toUpperCase());
+      if(diffs.length){
+        const b=document.createElement('span');b.className='slot-b';b.style.color='var(--warn)';b.textContent='diff:'+diffs.join(',');
+        row.append(a,info,b);
+      }else{row.append(a,info);}
+    }else{row.append(a,info);}
+    const bMin=document.createElement('button');bMin.type='button';bMin.className='sec sm';
+    const isM=d.mining_enabled!==false;bMin.textContent=isM?'Pause':'Mine';if(!isM)bMin.style.color='var(--warn)';
+    bMin.onclick=()=>fleetToggleMine(d);
     const bId=document.createElement('button');bId.type='button';bId.className='sec sm';bId.textContent='ID';bId.onclick=()=>fleetNodeCmd(ip,'/api/identify');
     const bRb=document.createElement('button');bRb.type='button';bRb.className='sec sm';bRb.textContent='Reboot';bRb.onclick=()=>{if(confirm('Reboot '+ip+'?'))fleetNodeCmd(ip,'/api/reboot');};
     const aOta=document.createElement('a');aOta.className='nav-btn';aOta.href='http://'+ip+'/update';aOta.target='_blank';aOta.textContent='OTA';
-    row.append(a,info,bId,bRb,aOta);
+    row.append(bMin,bId,bRb,aOta);
     fl.append(row);
   });
 }
@@ -777,7 +899,15 @@ async function refreshFleet(silent,force){
   }));
   saveFleet();renderFleet(!!silent);
 }
-function toggleFleet(){const b=$('fleet_box');b.style.display=b.style.display?'':'none';if(!b.style.display){renderFleet();b.scrollIntoView({behavior:'smooth'});if(fleet.length)refreshFleet();}}
+async function toggleFleet(){
+  const b=$('fleet_box');b.style.display=b.style.display?'':'none';
+  if(!b.style.display){
+    renderFleet();b.scrollIntoView({behavior:'smooth'});
+    await mergePeers();
+    if(fleet.length)refreshFleet();
+    toggleFleetAuto();
+  }else if(flAutoTimer){clearInterval(flAutoTimer);flAutoTimer=null;}
+}
 async function scanFleet(){
   if(otaRunning){$('fl_sum').textContent='Rolling OTA in progress';return;}
   const pre=$('fl_sub').value.trim();if(!pre)return;
@@ -819,9 +949,15 @@ async function fleetSyncCfg(){
   if(otaRunning){$('fl_sum').textContent='Rolling OTA in progress';return;}
   if(!lastBody&&!isImported){$('fl_sum').textContent='Config not loaded \u2014 reload page first';return;}
   if(!fleet.length){$('fl_sum').textContent='Scan fleet first';return;}
-  if(!confirm('Sync shared pool, location, night & display settings to '+fleet.length+' fleet nodes? (Preserves each node hostname, worker, static IP & colour)'))return;
+  const cats=[];const keys=[];
+  if($('sc_pool').checked){cats.push('Pool');keys.push('pool_host','pool_port','wallet','pool_suggest_diff','pool_extranonce_sub','backup_pool_host','backup_pool_port','backup_wallet','backup_suggest_diff','backup_extranonce_sub','currency','coin','mine_start_mins','mine_end_mins');}
+  if($('sc_loc').checked){cats.push('Location');keys.push('timezone','tz_offset_mins','latitude','longitude','ntp_host');}
+  if($('sc_disp').checked){cats.push('Display');keys.push('night_dim','night_brightness','night_fade_mins','night_start_mins','night_end_mins','invert_colors','auto_brightness','temp_limit','dac_chime');}
+  if($('sc_sec').checked){cats.push('Security/LAN');keys.push('chain_api_url','local_only_chain','alert_url','ota_require_sha256');}
+  if(!keys.length){$('fl_sum').textContent='Select at least one sync category';return;}
+  if(!confirm('Sync ['+cats.join(', ')+'] settings to '+fleet.length+' fleet nodes? (Preserves each node hostname, worker, static IP & colour)'))return;
   const full=buildBody(),shared={};
-  ['pool_host','pool_port','wallet','pool_suggest_diff','pool_extranonce_sub','backup_pool_host','backup_pool_port','backup_wallet','backup_suggest_diff','backup_extranonce_sub','currency','coin','timezone','tz_offset_mins','latitude','longitude','night_dim','night_brightness','night_fade_mins','night_start_mins','night_end_mins','invert_colors','auto_brightness','temp_limit','chain_api_url','alert_url','ota_require_sha256'].forEach(k=>shared[k]=full[k]);
+  keys.forEach(k=>shared[k]=full[k]);
   const tok=lsGet('cyd_tok'),h={'Content-Type':'application/json'};if(tok)h['Authorization']='Bearer '+tok;
   let ok=0,errs=[];
   for(const d of fleet){
@@ -881,21 +1017,31 @@ async function fleetRollingOta(inp){
       return (ip&&(ip===lh||ip===curIp))||(hn&&(lh===hn||lh===hn+'.local'||(ch&&hn===ch)));
     };
     const ordered=[...targets.filter(d=>!isSelf(d)),...targets.filter(isSelf)];
-    let ok=0,failed=[],aborted=false;
+    const useCanary=$('fl_can')&&$('fl_can').checked&&ordered.length>1;
+    let ok=0,failed=[],aborted=false,hmacSig='';
     for(let i=0;i<ordered.length;i++){
       const node=ordered[i],ip=node._ip||node.ip,name=node.hostname||ip,prevSlot=node.ota_slot||'',prevVer=normVer(node.version);
-      $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] Flashing '+name+' ('+ip+')...';
+      $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] '+(useCanary&&i===0?'Canary flashing ':'Flashing ')+name+' ('+ip+')...';
       let flashed=false,lastErr='';
       for(let attempt=0;attempt<2&&!flashed;attempt++){
         const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),90000);
         try{
-          const h={'X-Firmware-Sha256':sha,'Content-Type':'application/octet-stream'};if(tok)h['Authorization']='Bearer '+tok;
+          const h={'X-Firmware-Sha256':sha,'Content-Type':'application/octet-stream'};
+          if(tok)h['Authorization']='Bearer '+tok;
+          if(hmacSig)h['X-Firmware-Sig']=hmacSig;
           const r=await fetch('http://'+ip+'/update',{method:'POST',headers:h,body:buf,signal:ac.signal});
-          if(r.ok){flashed=true;}else{lastErr='HTTP '+r.status;if(r.status===400||r.status===401||r.status===403)break;}
+          if(r.ok){flashed=true;}else{
+            const txt=await r.text().catch(()=>'');
+            if(r.status===400&&txt.includes('hmac')&&!hmacSig){
+              const s=prompt('Node '+name+' requires X-Firmware-Sig HMAC-SHA256 (64 hex):');
+              if(s){hmacSig=s.trim();continue;}
+            }
+            lastErr='HTTP '+r.status;if(r.status===400||r.status===401||r.status===403)break;
+          }
         }catch(e){lastErr=e.message||'net';}finally{clearTimeout(tm);}
         if(!flashed&&attempt===0)await new Promise(rs=>setTimeout(rs,2000));
       }
-      if(!flashed){failed.push(name+'('+lastErr+')');continue;}
+      if(!flashed){failed.push(name+'('+lastErr+')');if(useCanary&&i===0){aborted=true;break;}continue;}
       $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] Waiting for '+name+' reboot...';
       await new Promise(rs=>setTimeout(rs,5500));
       let up=false,rolledBack=false;
@@ -921,17 +1067,24 @@ async function fleetRollingOta(inp){
         }catch(e){}finally{clearTimeout(tm);}
         await new Promise(rs=>setTimeout(rs,2000));
       }
-      if(up){ok++;}
+      if(up){
+        ok++;
+        if(useCanary&&i===0){
+          if(!confirm('Canary '+name+' succeeded on '+(node.version||('v'+binVer))+' ('+(node.ota_slot||'?')+'). Continue flashing remaining '+(ordered.length-1)+' node(s)?')){
+            aborted=true;break;
+          }
+        }
+      }
       else if(rolledBack){
         failed.push(name+'(ROLLBACK)');
         aborted=true;
         break;
-      }else{failed.push(name+'(no-return)');}
+      }else{failed.push(name+'(no-return)');if(useCanary&&i===0){aborted=true;break;}}
     }
     saveFleet();
     renderFleet();
     const skipTxt=skipped.length?', '+skipped.length+' skipped (v'+binVer+')':'';
-    const abortTxt=aborted?' [ABORTED ON ROLLBACK]':'';
+    const abortTxt=aborted?' [STOPPED]':'';
     $('fl_sum').textContent='Rolling OTA: '+ok+'/'+ordered.length+' updated'+skipTxt+(failed.length?' | failed: '+failed.join(', '):'!')+abortTxt;
   }finally{otaRunning=false;}
 }
@@ -967,7 +1120,7 @@ async function calTouch(){try{const r=await apiPost('/api/touch/calibrate');$('m
 async function ident(){try{const r=await apiPost('/api/identify');$('msg').textContent=r.ok?'Identifying 10s...':'Failed';}catch(e){$('msg').textContent='Error';}setTimeout(()=>$('msg').textContent='',2500);}
 async function rebootDev(){try{const r=await apiPost('/api/reboot');$('msg').textContent=r.ok?'Rebooting...':'Failed';}catch(e){$('msg').textContent='Error';}}
 async function resetDev(){if(!confirm('Factory reset WiFi & stats?'))return;try{const r=await apiPost('/api/reset');$('msg').textContent=r.ok?'Resetting...':'Failed';}catch(e){$('msg').textContent='Error';}}
-window.addEventListener('pagehide',()=>{if(es){es.close();es=null;}});
+window.addEventListener('pagehide',()=>{if(es){es.close();es=null;}if(flAutoTimer){clearInterval(flAutoTimer);flAutoTimer=null;}});
 syncSndBtn();loadCfg();loadCities();loadHist();if(location.hostname==='192.168.4.1')loadScan(false);startLive();
 </script>
 </body>
