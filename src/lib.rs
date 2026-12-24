@@ -16,6 +16,7 @@ pub mod migrate;
 pub mod mqtt;
 pub mod net_util;
 pub mod ota;
+pub mod sdlog;
 pub mod sha256_miner;
 pub mod stratum;
 pub mod time;

@@ -27,6 +27,9 @@ pub enum SensorKind {
     Bme680,
     Bme280,
     Bmp280,
+    Sht4x,
+    Scd4x,
+    Bh1750,
 }
 
 impl SensorKind {
@@ -37,15 +40,64 @@ impl SensorKind {
             Self::Bme680 => "BME680",
             Self::Bme280 => "BME280",
             Self::Bmp280 => "BMP280",
+            Self::Sht4x => "SHT4x",
+            Self::Scd4x => "SCD4x",
+            Self::Bh1750 => "BH1750",
         }
     }
 
+    pub const fn has_temp(self) -> bool {
+        !matches!(self, Self::None | Self::Bh1750)
+    }
+
+    pub const fn has_pressure(self) -> bool {
+        matches!(self, Self::Bme688 | Self::Bme680 | Self::Bme280 | Self::Bmp280)
+    }
+
     pub const fn has_humidity(self) -> bool {
-        matches!(self, Self::Bme688 | Self::Bme680 | Self::Bme280)
+        matches!(
+            self,
+            Self::Bme688 | Self::Bme680 | Self::Bme280 | Self::Sht4x | Self::Scd4x
+        )
     }
 
     pub const fn has_gas(self) -> bool {
         matches!(self, Self::Bme688 | Self::Bme680)
+    }
+
+    pub const fn has_co2(self) -> bool {
+        matches!(self, Self::Scd4x)
+    }
+}
+
+/// Sensirion CRC-8 (`poly = 0x31`, `init = 0xFF`), shared by `SHT4x` and `SCD4x`.
+pub fn sensirion_crc8(bytes: &[u8]) -> u8 {
+    let mut crc = 0xFFu8;
+    for &b in bytes {
+        crc ^= b;
+        for _ in 0..8 {
+            crc = if (crc & 0x80) != 0 {
+                (crc << 1) ^ 0x31
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// Indoor CO2 level rating (`ppm`).
+pub const fn co2_rating_desc(co2_ppm: u16) -> &'static str {
+    if co2_ppm == 0 {
+        "WARMING"
+    } else if co2_ppm < 800 {
+        "FRESH"
+    } else if co2_ppm < 1200 {
+        "GOOD"
+    } else if co2_ppm < 1600 {
+        "STUFFY"
+    } else {
+        "VENTILATE"
     }
 }
 
@@ -54,11 +106,21 @@ pub const NO_HHMM: (u8, u8) = (0xFF, 0);
 
 /// Set while an async `I2C0` transfer is in flight so `software_reset()` can wait for it to finish.
 pub static ENV_I2C_BUSY: AtomicBool = AtomicBool::new(false);
+/// True once boot-time I2C sensor detection has finished (guards standalone diag scans).
+pub static ENV_PROBE_DONE: AtomicBool = AtomicBool::new(false);
 /// True while `run_env_active_loop` owns `I2C0`; false after probe fails (mining-only boards).
 pub static ENV_TASK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static I2C_DIAG_BUSY: AtomicBool = AtomicBool::new(false);
 static I2C_SCAN_REQ: AtomicBool = AtomicBool::new(false);
 static I2C_SCAN_DONE: AtomicU32 = AtomicU32::new(0);
 static I2C_SCAN_CACHE: CsMutex<RefCell<([u8; 16], u8)>> = CsMutex::new(RefCell::new(([0; 16], 0)));
+
+struct DiagScanGuard;
+impl Drop for DiagScanGuard {
+    fn drop(&mut self) {
+        I2C_DIAG_BUSY.store(false, Ordering::Release);
+    }
+}
 
 /// Return the last discovered I2C addresses (`0x08..=0x77`), up to 16 entries.
 pub fn read_i2c_scan_addrs() -> ([u8; 16], u8) {
@@ -77,8 +139,10 @@ async fn scan_i2c_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> ([u8; 16], u8) 
     let mut rx = [0u8; 1];
     for addr in 0x08u8..=0x77u8 {
         let _busy = I2cBusyGuard::enter();
-        if i2c.read_async(addr, &mut rx).await.is_ok()
-            && (len as usize) < found.len()
+        if matches!(
+            embassy_time::with_timeout(Duration::from_millis(25), i2c.read_async(addr, &mut rx)).await,
+            Ok(Ok(()))
+        ) && (len as usize) < found.len()
         {
             found[len as usize] = addr;
             len += 1;
@@ -89,8 +153,18 @@ async fn scan_i2c_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> ([u8; 16], u8) 
 }
 
 /// Trigger an on-demand I2C scan (`0x08..=0x77`). Delegates to `env_task` when active,
-/// or performs a brief standalone scan on `GPIO22`/`GPIO27` on mining-only boards.
+/// or performs a brief CAS-guarded standalone scan on `GPIO22`/`GPIO27` on mining-only boards.
 pub async fn run_i2c_diag_scan() -> ([u8; 16], u8) {
+    if !ENV_PROBE_DONE.load(Ordering::Acquire) {
+        return read_i2c_scan_addrs();
+    }
+    if I2C_DIAG_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return read_i2c_scan_addrs();
+    }
+    let _diag_guard = DiagScanGuard;
     if ENV_TASK_ACTIVE.load(Ordering::Acquire) {
         let prev = I2C_SCAN_DONE.load(Ordering::Acquire);
         I2C_SCAN_REQ.store(true, Ordering::Release);
@@ -100,6 +174,7 @@ pub async fn run_i2c_diag_scan() -> ([u8; 16], u8) {
             }
             Timer::after(Duration::from_millis(100)).await;
         }
+        I2C_SCAN_REQ.store(false, Ordering::Release);
         read_i2c_scan_addrs()
     } else if !ENV_I2C_BUSY.load(Ordering::Acquire) {
         let cfg_i2c = I2cConfig::default().with_frequency(Rate::from_khz(100));
@@ -155,6 +230,9 @@ pub struct EnvSnapshot {
     pub gas_kohm: f32,
     pub voc_baseline_kohm: f32,
     pub iaq_score: u8,
+    pub co2_ppm: u16,
+    pub has_lux: bool,
+    pub lux: f32,
     pub dew_point_c: f32,
     pub abs_humidity_gm3: f32,
     pub pressure_delta_3h: f32,
@@ -193,6 +271,9 @@ impl EnvSnapshot {
             gas_kohm: 0.0,
             voc_baseline_kohm: 0.0,
             iaq_score: 0,
+            co2_ppm: 0,
+            has_lux: false,
+            lux: 0.0,
             dew_point_c: 0.0,
             abs_humidity_gm3: 0.0,
             pressure_delta_3h: 0.0,
@@ -424,9 +505,14 @@ pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
     } else {
         "N/A"
     };
+    let co2_desc = if e.sensor.has_co2() {
+        co2_rating_desc(e.co2_ppm)
+    } else {
+        "N/A"
+    };
     let _ = write!(
         out,
-        "{{\"connected\":{},\"sensor\":\"{}\",\"addr\":{},\"sda\":{},\"scl\":{},\"temp_c\":{:.2},\"raw_temp_c\":{:.2},\"humidity\":{:.1},\"abs_hum_gm3\":{:.1},\"comfort\":\"{}\",\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"sealevel_hpa\":{:.2},\"qnh_synced\":{},\"gas_kohm\":{:.1},\"voc_baseline_kohm\":{:.1},\"iaq\":{},\"iaq_desc\":\"{}\",\"dew_point_c\":{:.1},\"trend_3h\":{:.2},\"tendency\":\"{}\",\"forecast\":\"{}\",\"storm_alert\":{},\"extremes\":{},\"min_temp_c\":{:.1},\"max_temp_c\":{:.1},\"min_press_hpa\":{:.1},\"max_press_hpa\":{:.1},\"min_hum\":{:.1},\"max_hum\":{:.1}}}",
+        "{{\"connected\":{},\"sensor\":\"{}\",\"addr\":{},\"sda\":{},\"scl\":{},\"temp_c\":{:.2},\"raw_temp_c\":{:.2},\"humidity\":{:.1},\"abs_hum_gm3\":{:.1},\"comfort\":\"{}\",\"co2_ppm\":{},\"co2_desc\":\"{}\",\"has_lux\":{},\"lux\":{:.1},\"pressure_hpa\":{:.2},\"altitude_m\":{:.1},\"qnh_hpa\":{:.2},\"sealevel_hpa\":{:.2},\"qnh_synced\":{},\"gas_kohm\":{:.1},\"voc_baseline_kohm\":{:.1},\"iaq\":{},\"iaq_desc\":\"{}\",\"dew_point_c\":{:.1},\"trend_3h\":{:.2},\"tendency\":\"{}\",\"forecast\":\"{}\",\"storm_alert\":{},\"extremes\":{},\"min_temp_c\":{:.1},\"max_temp_c\":{:.1},\"min_press_hpa\":{:.1},\"max_press_hpa\":{:.1},\"min_hum\":{:.1},\"max_hum\":{:.1}}}",
         e.connected,
         e.sensor.as_str(),
         e.i2c_addr,
@@ -437,6 +523,10 @@ pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
         e.humidity_pct,
         e.abs_humidity_gm3,
         comfort,
+        e.co2_ppm,
+        co2_desc,
+        e.has_lux,
+        e.lux,
         e.pressure_hpa,
         e.altitude_m,
         e.qnh_hpa,
@@ -770,9 +860,50 @@ enum ActiveSensor {
         calib: Bmp280Calib,
         hum: Option<Bme280HumCalib>,
     },
+    Scd4x {
+        addr: u8,
+        last_co2: u16,
+        last_temp: f32,
+        last_hum: f32,
+        has_sample: bool,
+    },
+    Sht4x {
+        addr: u8,
+    },
+    Bh1750Only {
+        addr: u8,
+    },
 }
 
-async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSensor> {
+impl ActiveSensor {
+    fn kind_and_addr(&self) -> (SensorKind, u8) {
+        match self {
+            Self::Bme68x { addr, kind, .. } => (*kind, *addr),
+            Self::Bmx280 { addr, hum, .. } => (
+                if hum.is_some() { SensorKind::Bme280 } else { SensorKind::Bmp280 },
+                *addr,
+            ),
+            Self::Scd4x { addr, .. } => (SensorKind::Scd4x, *addr),
+            Self::Sht4x { addr } => (SensorKind::Sht4x, *addr),
+            Self::Bh1750Only { addr } => (SensorKind::Bh1750, *addr),
+        }
+    }
+}
+
+async fn probe_bh1750(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<u8> {
+    for addr in [0x23u8, 0x5Cu8] {
+        // Power On (0x01) + Continuous H-Res Mode (0x10, 1 lx resolution, 120 ms integration)
+        if i2c.write_async(addr, &[0x01]).await.is_ok()
+            && i2c.write_async(addr, &[0x10]).await.is_ok()
+        {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<(ActiveSensor, Option<u8>)> {
+    let lux_addr = probe_bh1750(i2c).await;
     for addr in [0x76u8, 0x77u8] {
         let mut id = [0u8; 1];
         if i2c.write_read_async(addr, &[0xD0], &mut id).await.is_err() {
@@ -811,12 +942,10 @@ async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSenso
                 {
                     continue;
                 }
-                return Some(ActiveSensor::Bme68x { addr, kind, calib });
+                return Some((ActiveSensor::Bme68x { addr, kind, calib }, lux_addr));
             }
             0x60 | 0x58 => {
                 let is_bme = id[0] == 0x60;
-                // Soft-reset both BME280 and BMP280 so config (0xF5) writes always take effect (Sleep mode)
-                // and NVM calibration is freshly loaded.
                 let _ = i2c.write_async(addr, &[0xE0, 0xB6]).await;
                 Timer::after(Duration::from_millis(10)).await;
                 let mut raw = [0u8; 24];
@@ -832,7 +961,6 @@ async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSenso
                     {
                         continue;
                     }
-                    // ctrl_hum (0xF2) MUST be written before ctrl_meas (0xF4) per BME280 datasheet §5.4.3.
                     if i2c.write_async(addr, &[0xF2, 0x02]).await.is_err() {
                         continue;
                     }
@@ -840,17 +968,52 @@ async fn probe_bus(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<ActiveSenso
                 } else {
                     None
                 };
-                // Sleep mode with IIR filter=16x; each 2s loop iteration triggers a single Forced conversion
-                // (cuts sensor self-heating ~4x vs 2 Hz continuous Normal mode and avoids unready 0x80000 reads).
                 if i2c.write_async(addr, &[0xF5, 0x04 << 2]).await.is_err()
                     || i2c.write_async(addr, &[0xF4, (0x02 << 5) | (0x05 << 2)]).await.is_err()
                 {
                     continue;
                 }
-                return Some(ActiveSensor::Bmx280 { addr, calib, hum });
+                return Some((ActiveSensor::Bmx280 { addr, calib, hum }, lux_addr));
             }
             _ => {}
         }
+    }
+    // Probe Sensirion SCD40 / SCD41 (CO2 + T + RH) at 0x62 (zero delay if 0x62 NACKs)
+    if i2c.write_async(0x62, &[0xE4, 0xB8]).await.is_ok() {
+        Timer::after(Duration::from_millis(2)).await;
+        let mut rdy = [0u8; 3];
+        if i2c.read_async(0x62, &mut rdy).await.is_ok()
+            && sensirion_crc8(&rdy[0..2]) == rdy[2]
+        {
+            // Ensure periodic measurement is running (harmless if already active)
+            let _ = i2c.write_async(0x62, &[0x21, 0xB1]).await;
+            return Some((
+                ActiveSensor::Scd4x {
+                    addr: 0x62,
+                    last_co2: 0,
+                    last_temp: 20.0,
+                    last_hum: 50.0,
+                    has_sample: false,
+                },
+                lux_addr,
+            ));
+        }
+    }
+    // Probe Sensirion SHT40 / SHT41 / SHT45 (T + RH) at 0x44 / 0x45
+    for addr in [0x44u8, 0x45u8] {
+        if i2c.write_async(addr, &[0x89]).await.is_ok() {
+            Timer::after(Duration::from_millis(2)).await;
+            let mut ser = [0u8; 6];
+            if i2c.read_async(addr, &mut ser).await.is_ok()
+                && sensirion_crc8(&ser[0..2]) == ser[2]
+                && sensirion_crc8(&ser[3..5]) == ser[5]
+            {
+                return Some((ActiveSensor::Sht4x { addr }, lux_addr));
+            }
+        }
+    }
+    if let Some(la) = lux_addr {
+        return Some((ActiveSensor::Bh1750Only { addr: la }, Some(la)));
     }
     None
 }
@@ -940,7 +1103,7 @@ fn recover_i2c_bus(sda_pin: AnyPin<'static>, scl_pin: AnyPin<'static>) {
 async fn detect_i2c_sensor(
     cfg_i2c: I2cConfig,
     attempts: u8,
-) -> Option<(I2c<'static, esp_hal::Async>, ActiveSensor, u8, u8)> {
+) -> Option<(I2c<'static, esp_hal::Async>, ActiveSensor, Option<u8>, u8, u8)> {
     for attempt in 0..attempts {
         if attempt > 0 {
             Timer::after(Duration::from_millis(120)).await;
@@ -958,8 +1121,8 @@ async fn detect_i2c_sensor(
                 .with_sda(unsafe { esp_hal::peripherals::GPIO22::steal() })
                 .with_scl(unsafe { esp_hal::peripherals::GPIO27::steal() })
                 .into_async();
-            if let Some(s) = probe_bus(&mut bus).await {
-                return Some((bus, s, 22u8, 27u8));
+            if let Some((s, lux_a)) = probe_bus(&mut bus).await {
+                return Some((bus, s, lux_a, 22u8, 27u8));
             }
         }
 
@@ -976,8 +1139,8 @@ async fn detect_i2c_sensor(
                 .with_sda(unsafe { esp_hal::peripherals::GPIO27::steal() })
                 .with_scl(unsafe { esp_hal::peripherals::GPIO22::steal() })
                 .into_async();
-            if let Some(s) = probe_bus(&mut bus2).await {
-                return Some((bus2, s, 27u8, 22u8));
+            if let Some((s, lux_a)) = probe_bus(&mut bus2).await {
+                return Some((bus2, s, lux_a, 27u8, 22u8));
             }
         }
     }
@@ -1025,17 +1188,22 @@ pub async fn run_env_sensor_task<C, T, P, F, Q, R>(
     let cfg_i2c = I2cConfig::default().with_frequency(Rate::from_khz(100));
     let _ = (i2c0, pin_a, pin_b);
 
-    let Some((i2c, sensor, sda_pin, scl_pin)) = detect_i2c_sensor(cfg_i2c, 3).await else {
+    let Some((i2c, sensor, lux_addr, sda_pin, scl_pin)) =
+        alloc::boxed::Box::pin(detect_i2c_sensor(cfg_i2c, 3)).await
+    else {
+        ENV_PROBE_DONE.store(true, Ordering::Release);
         info!("Env sensor: none detected on GPIO22/27 (mining-only mode)");
         return;
     };
     ENV_TASK_ACTIVE.store(true, Ordering::Release);
+    ENV_PROBE_DONE.store(true, Ordering::Release);
 
     // Heap-box active loop so sensor-less miners pay ~0 B static `.bss` for EnvSnapshot/EnvHistory/QNH.
     alloc::boxed::Box::pin(run_env_active_loop(
         cfg_i2c,
         i2c,
         sensor,
+        lux_addr,
         sda_pin,
         scl_pin,
         stack,
@@ -1054,6 +1222,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
     cfg_i2c: I2cConfig,
     i2c_init: I2c<'static, esp_hal::Async>,
     sensor_init: ActiveSensor,
+    mut lux_addr: Option<u8>,
     sda_pin: u8,
     scl_pin: u8,
     stack: Stack<'static>,
@@ -1072,23 +1241,25 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
     F: FnMut(EnvSnapshot, EnvHistory),
 {
     let mut active: Option<(I2c<'static, esp_hal::Async>, ActiveSensor)> = Some((i2c_init, sensor_init));
-    let (kind, addr) = match &active.as_ref().unwrap().1 {
-        ActiveSensor::Bme68x { addr, kind, .. } => (*kind, *addr),
-        ActiveSensor::Bmx280 { addr, hum, .. } => (
-            if hum.is_some() { SensorKind::Bme280 } else { SensorKind::Bmp280 },
-            *addr,
-        ),
-    };
+    let (kind, addr) = active.as_ref().unwrap().1.kind_and_addr();
     info!(
-        "Env sensor detected: {} at 0x{:02X} (SDA=GPIO{}, SCL=GPIO{})",
+        "Env sensor detected: {} at 0x{:02X} (SDA=GPIO{}, SCL=GPIO{}, lux={:?})",
         kind.as_str(),
         addr,
         sda_pin,
-        scl_pin
+        scl_pin,
+        lux_addr
     );
     let mut init_addrs = [0u8; 16];
     init_addrs[0] = addr;
-    store_i2c_scan_addrs(&init_addrs, 1);
+    let mut init_n = 1u8;
+    if let Some(la) = lux_addr
+        && la != addr
+    {
+        init_addrs[1] = la;
+        init_n = 2;
+    }
+    store_i2c_scan_addrs(&init_addrs, init_n);
 
     let mut snap = EnvSnapshot {
         connected: true,
@@ -1189,30 +1360,43 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
 
         // Runtime disconnect / re-probe path (if sensor was lost mid-run)
         if active.is_none() {
-            if let Some((new_i2c, new_sensor, new_sda, new_scl)) = detect_i2c_sensor(cfg_i2c, 1).await {
-                let (nk, na) = match &new_sensor {
-                    ActiveSensor::Bme68x { addr, kind, .. } => (*kind, *addr),
-                    ActiveSensor::Bmx280 { addr, hum, .. } => (
-                        if hum.is_some() { SensorKind::Bme280 } else { SensorKind::Bmp280 },
-                        *addr,
-                    ),
-                };
+            if let Some((new_i2c, new_sensor, new_lux, new_sda, new_scl)) =
+                detect_i2c_sensor(cfg_i2c, 1).await
+            {
+                let (nk, na) = new_sensor.kind_and_addr();
                 info!(
-                    "Env sensor reconnected: {} at 0x{:02X} (SDA=GPIO{}, SCL=GPIO{})",
+                    "Env sensor reconnected: {} at 0x{:02X} (SDA=GPIO{}, SCL=GPIO{}, lux={:?})",
                     nk.as_str(),
                     na,
                     new_sda,
-                    new_scl
+                    new_scl,
+                    new_lux
                 );
+                let mut found = [0u8; 16];
+                found[0] = na;
+                let mut fn_len = 1u8;
+                if let Some(la) = new_lux
+                    && la != na
+                {
+                    found[1] = la;
+                    fn_len = 2;
+                }
+                store_i2c_scan_addrs(&found, fn_len);
+                lux_addr = new_lux;
                 snap.connected = true;
                 snap.sensor = nk;
                 snap.i2c_addr = na;
                 snap.sda_pin = new_sda;
                 snap.scl_pin = new_scl;
+                snap.has_lux = new_lux.is_some();
                 last_heater_amb_c = 25.0;
                 consec_err = 0;
                 active = Some((new_i2c, new_sensor));
             } else {
+                if I2C_SCAN_REQ.swap(false, Ordering::AcqRel) {
+                    store_i2c_scan_addrs(&[0; 16], 0);
+                    I2C_SCAN_DONE.fetch_add(1, Ordering::Release);
+                }
                 Timer::after(Duration::from_secs(15)).await;
                 continue;
             }
@@ -1281,18 +1465,29 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             continue;
         }
 
-        // Non-blocking sensor sample (2 s cadence)
-        let reading: Option<(f32, f32, f32, f32)> = if let Some((i2c, sensor)) = active.as_mut() {
+        // Non-blocking sensor sample (2 s cadence): (raw_t, pres, hum, gas_kohm, co2_ppm)
+        let mut lux_sample: Option<f32> = None;
+        let reading: Option<(f32, f32, f32, f32, u16)> = if let Some((i2c, sensor)) = active.as_mut() {
+            if let Some(la) = lux_addr
+                && !matches!(sensor, ActiveSensor::Bh1750Only { .. })
+            {
+                let mut lbuf = [0u8; 2];
+                let ok = {
+                    let _busy = I2cBusyGuard::enter();
+                    i2c.read_async(la, &mut lbuf).await.is_ok()
+                };
+                if ok {
+                    lux_sample = Some((u16::from_be_bytes(lbuf) as f32) / 1.2);
+                }
+            }
             match sensor {
                 ActiveSensor::Bme68x { addr, kind, calib } => {
-                    // Trigger forced measurement: osrs_t=8x (4<<5), osrs_p=4x (3<<2), mode=forced (1)
                     let ctrl_meas = (4u8 << 5) | (3u8 << 2) | 0x01;
                     let trig_ok = {
                         let _busy = I2cBusyGuard::enter();
                         i2c.write_async(*addr, &[0x74, ctrl_meas]).await.is_ok()
                     };
                     if trig_ok {
-                        // Wait 190ms then poll 0x1D up to 5×15ms to cover ±15% internal RC clock tolerance.
                         Timer::after(Duration::from_millis(190)).await;
                         let mut buf = [0u8; 17];
                         let mut ready = false;
@@ -1319,7 +1514,6 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                             let raw_t = calib.calc_temp(adc_t);
                             let pres = calib.calc_pressure_hpa(adc_p);
                             let hum = calib.calc_humidity(adc_h);
-                            // Keep MOX 320C heater accurate as ambient/chassis temperature shifts.
                             if raw_t.is_finite()
                                 && (-40.0..=85.0).contains(&raw_t)
                                 && (raw_t - last_heater_amb_c).abs() >= 2.0
@@ -1348,7 +1542,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                                     snap.gas_kohm
                                 }
                             };
-                            Some((raw_t, pres, hum, gas_kohm))
+                            Some((raw_t, pres, hum, gas_kohm, 0))
                         } else {
                             None
                         }
@@ -1357,7 +1551,6 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                     }
                 }
                 ActiveSensor::Bmx280 { addr, calib, hum } => {
-                    // Trigger single Forced conversion: osrs_t=2x, osrs_p=16x, mode=forced (0x01)
                     let trig_ok = {
                         let _busy = I2cBusyGuard::enter();
                         i2c.write_async(*addr, &[0xF4, (0x02 << 5) | (0x05 << 2) | 0x01])
@@ -1365,7 +1558,6 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                             .is_ok()
                     };
                     if trig_ok {
-                        // Max conversion time for osrs_t=2x, osrs_p=16x, osrs_h=2x is ~48 ms; wait 50 ms then poll status (0xF3).
                         Timer::after(Duration::from_millis(50)).await;
                         let mut ready = false;
                         for poll in 0..6u8 {
@@ -1400,7 +1592,6 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                                 } else {
                                     0
                                 };
-                                // Reject Bosch reset/unready sentinels (0x80000 for T/P, 0x8000 for H).
                                 if adc_t == 0x80000
                                     || adc_p == 0x80000
                                     || (hum.is_some() && adc_h == 0x8000)
@@ -1414,7 +1605,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                                     } else {
                                         0.0
                                     };
-                                    Some((raw_t, pres, rh, 0.0))
+                                    Some((raw_t, pres, rh, 0.0, 0))
                                 }
                             } else {
                                 None
@@ -1426,20 +1617,129 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                         None
                     }
                 }
+                ActiveSensor::Scd4x {
+                    addr,
+                    last_co2,
+                    last_temp,
+                    last_hum,
+                    has_sample,
+                } => {
+                    let rdy_ok = {
+                        let _busy = I2cBusyGuard::enter();
+                        i2c.write_async(*addr, &[0xE4, 0xB8]).await.is_ok()
+                    };
+                    if rdy_ok {
+                        Timer::after(Duration::from_millis(2)).await;
+                        let mut rb = [0u8; 3];
+                        let got_rdy = {
+                            let _busy = I2cBusyGuard::enter();
+                            i2c.read_async(*addr, &mut rb).await.is_ok()
+                        };
+                        if got_rdy && sensirion_crc8(&rb[0..2]) == rb[2] {
+                            let ready = (u16::from_be_bytes([rb[0], rb[1]]) & 0x07FF) != 0;
+                            if ready {
+                                let w_ok = {
+                                    let _busy = I2cBusyGuard::enter();
+                                    i2c.write_async(*addr, &[0xEC, 0x05]).await.is_ok()
+                                };
+                                if w_ok {
+                                    Timer::after(Duration::from_millis(2)).await;
+                                    let mut mb = [0u8; 9];
+                                    let rd_ok = {
+                                        let _busy = I2cBusyGuard::enter();
+                                        i2c.read_async(*addr, &mut mb).await.is_ok()
+                                    };
+                                    if rd_ok
+                                        && sensirion_crc8(&mb[0..2]) == mb[2]
+                                        && sensirion_crc8(&mb[3..5]) == mb[5]
+                                        && sensirion_crc8(&mb[6..8]) == mb[8]
+                                    {
+                                        *last_co2 = u16::from_be_bytes([mb[0], mb[1]]);
+                                        let rt = u16::from_be_bytes([mb[3], mb[4]]) as f32;
+                                        let rh = u16::from_be_bytes([mb[6], mb[7]]) as f32;
+                                        *last_temp = -45.0 + 175.0 * rt / 65535.0;
+                                        *last_hum = (100.0 * rh / 65535.0).clamp(0.0, 100.0);
+                                        *has_sample = true;
+                                    }
+                                }
+                            }
+                            if *has_sample {
+                                Some((*last_temp, 0.0, *last_hum, 0.0, *last_co2))
+                            } else {
+                                // Still warming up (first 5s measurement) — not a bus error!
+                                consec_err = 0;
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                ActiveSensor::Sht4x { addr } => {
+                    let w_ok = {
+                        let _busy = I2cBusyGuard::enter();
+                        i2c.write_async(*addr, &[0xFD]).await.is_ok()
+                    };
+                    if w_ok {
+                        Timer::after(Duration::from_millis(12)).await;
+                        let mut sb = [0u8; 6];
+                        let rd_ok = {
+                            let _busy = I2cBusyGuard::enter();
+                            i2c.read_async(*addr, &mut sb).await.is_ok()
+                        };
+                        if rd_ok
+                            && sensirion_crc8(&sb[0..2]) == sb[2]
+                            && sensirion_crc8(&sb[3..5]) == sb[5]
+                        {
+                            let rt = u16::from_be_bytes([sb[0], sb[1]]) as f32;
+                            let rh = u16::from_be_bytes([sb[3], sb[4]]) as f32;
+                            let tc = -45.0 + 175.0 * rt / 65535.0;
+                            let h = (-6.0 + 125.0 * rh / 65535.0).clamp(0.0, 100.0);
+                            Some((tc, 0.0, h, 0.0, 0))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                ActiveSensor::Bh1750Only { addr } => {
+                    let mut lb = [0u8; 2];
+                    let ok = {
+                        let _busy = I2cBusyGuard::enter();
+                        i2c.read_async(*addr, &mut lb).await.is_ok()
+                    };
+                    if ok {
+                        lux_sample = Some((u16::from_be_bytes(lb) as f32) / 1.2);
+                        Some((0.0, 0.0, 0.0, 0.0, 0))
+                    } else {
+                        None
+                    }
+                }
             }
         } else {
             None
         };
 
-        if let Some((raw_t, pres, hum, gas_kohm)) = reading
-            && raw_t.is_finite()
-            && pres.is_finite()
-            && hum.is_finite()
-            && (-45.0..=105.0).contains(&raw_t)
-            && (300.0..=1200.0).contains(&pres)
+        let reading_valid = if let Some((raw_t, pres, hum, _, _)) = reading {
+            let t_ok = !snap.sensor.has_temp() || (raw_t.is_finite() && (-45.0..=105.0).contains(&raw_t));
+            let p_ok = !snap.sensor.has_pressure() || (pres.is_finite() && (300.0..=1200.0).contains(&pres));
+            let h_ok = !snap.sensor.has_humidity() || hum.is_finite();
+            t_ok && p_ok && h_ok
+        } else {
+            false
+        };
+        if reading_valid
+            && let Some((raw_t, pres, hum, gas_kohm, co2_ppm)) = reading
         {
             consec_err = 0;
-            let tc = raw_t + temp_off;
+            let tc = if snap.sensor.has_temp() {
+                raw_t + temp_off
+            } else {
+                0.0
+            };
             let hhmm = if let Some((day, hh, mm)) = get_local_day_hhmm() {
                 if last_local_day.is_some_and(|prev| prev != day) {
                     reset_snap_extremes(&mut snap);
@@ -1456,8 +1756,17 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             snap.pressure_hpa = pres;
             snap.qnh_hpa = qnh;
             snap.qnh_synced = use_live;
-            snap.altitude_m = calculate_altitude_m(pres, qnh);
+            snap.altitude_m = if snap.sensor.has_pressure() {
+                calculate_altitude_m(pres, qnh)
+            } else {
+                0.0
+            };
             snap.humidity_pct = hum;
+            snap.co2_ppm = co2_ppm;
+            if let Some(lx) = lux_sample {
+                snap.has_lux = true;
+                snap.lux = lx;
+            }
             let gas_kohm = if gas_kohm.is_finite() && gas_kohm >= 0.0 {
                 gas_kohm.min(99_999.9)
             } else {
@@ -1468,10 +1777,8 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 if voc_baseline < 5.0 {
                     voc_baseline = gas_kohm.max(25.0);
                 } else if gas_kohm > voc_baseline {
-                    // Clean-air peaks lift personal baseline smoothly (~2 min time constant).
                     voc_baseline = (voc_baseline * 0.98 + gas_kohm * 0.02).min(2000.0);
                 } else {
-                    // Very slow downward decay (~24h) so stale air stands out clearly.
                     voc_baseline = (voc_baseline * 0.99995).max(15.0);
                 }
             }
@@ -1494,25 +1801,29 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             snap.sample_count = snap.sample_count.wrapping_add(1);
 
             let mut rtc_dirty = false;
-            if !snap.extremes_valid || tc < snap.min_temp_c {
-                snap.min_temp_c = tc;
-                snap.min_temp_hhmm = hhmm;
-                rtc_dirty = true;
+            if snap.sensor.has_temp() {
+                if !snap.extremes_valid || tc < snap.min_temp_c {
+                    snap.min_temp_c = tc;
+                    snap.min_temp_hhmm = hhmm;
+                    rtc_dirty = true;
+                }
+                if !snap.extremes_valid || tc > snap.max_temp_c {
+                    snap.max_temp_c = tc;
+                    snap.max_temp_hhmm = hhmm;
+                    rtc_dirty = true;
+                }
             }
-            if !snap.extremes_valid || tc > snap.max_temp_c {
-                snap.max_temp_c = tc;
-                snap.max_temp_hhmm = hhmm;
-                rtc_dirty = true;
-            }
-            if !snap.extremes_valid || pres < snap.min_press_hpa {
-                snap.min_press_hpa = pres;
-                snap.min_press_hhmm = hhmm;
-                rtc_dirty = true;
-            }
-            if !snap.extremes_valid || pres > snap.max_press_hpa {
-                snap.max_press_hpa = pres;
-                snap.max_press_hhmm = hhmm;
-                rtc_dirty = true;
+            if snap.sensor.has_pressure() {
+                if !snap.extremes_valid || pres < snap.min_press_hpa {
+                    snap.min_press_hpa = pres;
+                    snap.min_press_hhmm = hhmm;
+                    rtc_dirty = true;
+                }
+                if !snap.extremes_valid || pres > snap.max_press_hpa {
+                    snap.max_press_hpa = pres;
+                    snap.max_press_hhmm = hhmm;
+                    rtc_dirty = true;
+                }
             }
             if snap.sensor.has_humidity() {
                 if !snap.extremes_valid || hum < snap.min_hum_pct {
@@ -1526,53 +1837,64 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                     rtc_dirty = true;
                 }
             }
-            snap.extremes_valid = true;
+            if snap.sensor.has_temp() || snap.sensor.has_pressure() || snap.sensor.has_humidity() {
+                snap.extremes_valid = true;
+            }
 
             // Record 5-minute pressure trend samples (36 × 5m = 3h window)
             let p10 = (pres * 10.0 + 0.5).clamp(0.0, 65535.0) as u16;
             let t10 = (tc * 10.0 + if tc >= 0.0 { 0.5 } else { -0.5 }).clamp(-500.0, 1200.0) as i16;
-            if hist.press_count == 0 {
-                hist.press_5m.fill(p10);
-                hist.press_count = 1;
-                hist.press_idx = 1;
-                last_press_sample = Instant::now();
-                rtc_dirty = true;
-            } else if last_press_sample.elapsed() >= Duration::from_secs(300) {
-                last_press_sample = Instant::now();
-                let idx = (hist.press_idx as usize) % 36;
-                hist.press_5m[idx] = p10;
-                hist.press_idx = ((idx + 1) % 36) as u8;
-                if hist.press_count < 36 {
-                    hist.press_count += 1;
+            if snap.sensor.has_pressure() {
+                if hist.press_count == 0 {
+                    hist.press_5m.fill(p10);
+                    hist.press_count = 1;
+                    hist.press_idx = 1;
+                    last_press_sample = Instant::now();
+                    rtc_dirty = true;
+                } else if last_press_sample.elapsed() >= Duration::from_secs(300) {
+                    last_press_sample = Instant::now();
+                    let idx = (hist.press_idx as usize) % 36;
+                    hist.press_5m[idx] = p10;
+                    hist.press_idx = ((idx + 1) % 36) as u8;
+                    if hist.press_count < 36 {
+                        hist.press_count += 1;
+                    }
+                    rtc_dirty = true;
                 }
-                rtc_dirty = true;
             }
             // Record 30-minute sparkline samples (48 × 30m = 24h window)
-            if hist.spark_count == 0 {
-                hist.temp_24h[0] = t10;
-                hist.press_24h[0] = p10;
-                hist.spark_count = 1;
-                hist.spark_idx = 1;
-                last_spark_sample = Instant::now();
-                rtc_dirty = true;
-            } else if last_spark_sample.elapsed() >= Duration::from_secs(1800) {
-                last_spark_sample = Instant::now();
-                let idx = (hist.spark_idx as usize) % 48;
-                hist.temp_24h[idx] = t10;
-                hist.press_24h[idx] = p10;
-                hist.spark_idx = ((idx + 1) % 48) as u8;
-                if hist.spark_count < 48 {
-                    hist.spark_count += 1;
+            if snap.sensor.has_temp() || snap.sensor.has_pressure() {
+                if hist.spark_count == 0 {
+                    hist.temp_24h[0] = t10;
+                    hist.press_24h[0] = p10;
+                    hist.spark_count = 1;
+                    hist.spark_idx = 1;
+                    last_spark_sample = Instant::now();
+                    rtc_dirty = true;
+                } else if last_spark_sample.elapsed() >= Duration::from_secs(1800) {
+                    last_spark_sample = Instant::now();
+                    let idx = (hist.spark_idx as usize) % 48;
+                    hist.temp_24h[idx] = t10;
+                    hist.press_24h[idx] = p10;
+                    hist.spark_idx = ((idx + 1) % 48) as u8;
+                    if hist.spark_count < 48 {
+                        hist.spark_count += 1;
+                    }
+                    rtc_dirty = true;
                 }
-                rtc_dirty = true;
             }
-            let oldest_p = if hist.press_count < 36 {
-                hist.press_5m[0] as f32 / 10.0
+            if snap.sensor.has_pressure() {
+                let oldest_p = if hist.press_count < 36 {
+                    hist.press_5m[0] as f32 / 10.0
+                } else {
+                    hist.press_5m[(hist.press_idx as usize) % 36] as f32 / 10.0
+                };
+                snap.pressure_delta_3h = pres - oldest_p;
+                snap.storm_alert = hist.press_count >= 2 && snap.pressure_delta_3h <= -3.0;
             } else {
-                hist.press_5m[(hist.press_idx as usize) % 36] as f32 / 10.0
-            };
-            snap.pressure_delta_3h = pres - oldest_p;
-            snap.storm_alert = hist.press_count >= 2 && snap.pressure_delta_3h <= -3.0;
+                snap.pressure_delta_3h = 0.0;
+                snap.storm_alert = false;
+            }
             if rtc_dirty || last_rtc_save.elapsed() >= Duration::from_secs(60) {
                 last_rtc_save = Instant::now();
                 save_rtc(&snap, &hist, last_local_day, voc_baseline);

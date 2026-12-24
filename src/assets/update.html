@@ -110,6 +110,8 @@ document.getElementById('f').onsubmit=e=>{
     return H.map(v=>(v>>>0).toString(16).padStart(8,'0')).join('');
   };
   const sendUpload=allowRetry=>{
+    const sig=document.getElementById('sig').value.trim();
+    if(needSig&&!sig){btn.disabled=false;st.textContent='HMAC-SHA256 signature required before upload';return;}
     btn.disabled=true;
     st.textContent='Uploading '+file.size+' bytes...';
     const fd=new FormData();fd.append('update',file,file.name);
@@ -118,7 +120,6 @@ document.getElementById('f').onsubmit=e=>{
     const tok=lsGet('cyd_tok');
     if(tok)xhr.setRequestHeader('Authorization','Bearer '+tok);
     if(sha)xhr.setRequestHeader('X-Firmware-Sha256',sha);
-    const sig=document.getElementById('sig').value.trim();
     if(sig)xhr.setRequestHeader('X-Firmware-Sig',sig);
     xhr.upload.onprogress=ev=>{if(ev.lengthComputable){const p=Math.round((ev.loaded/ev.total)*100);pg.style.width=p+'%';st.textContent='Flashing... '+p+'%';}};
     xhr.onload=()=>{

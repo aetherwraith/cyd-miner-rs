@@ -3,12 +3,11 @@ include = ["esp-config.toml"]
 
 [target.xtensa-esp32-none-elf]
 runner = "espflash flash --monitor --chip esp32"
-
-[build]
 rustflags = [
   "-C", "link-arg=-nostartfiles",
 ]
 
+[build]
 target = "xtensa-esp32-none-elf"
 
 [unstable]

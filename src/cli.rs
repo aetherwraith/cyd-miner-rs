@@ -39,19 +39,29 @@ fn say_fmt(args: core::fmt::Arguments<'_>) {
 
 #[inline(never)]
 fn print_logs() {
-    let mut buf = [0u8; 2048];
-    let n = {
-        let mut sw = crate::SliceWriter::new(&mut buf);
-        crate::logs::read_logs(&mut sw);
-        sw.len
-    };
-    if n == 0 {
-        say("(no buffered logs)");
-    } else if let Ok(s) = core::str::from_utf8(&buf[..n]) {
-        esp_println::print!("{}", s);
-        if !s.ends_with('\n') {
-            say("");
+    struct UartWriter {
+        wrote: bool,
+        last_nl: bool,
+    }
+    impl core::fmt::Write for UartWriter {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            if !s.is_empty() {
+                self.wrote = true;
+                self.last_nl = s.ends_with('\n');
+                esp_println::print!("{}", s);
+            }
+            Ok(())
         }
+    }
+    let mut w = UartWriter {
+        wrote: false,
+        last_nl: false,
+    };
+    crate::logs::read_logs(&mut w);
+    if !w.wrote {
+        say("(no buffered logs)");
+    } else if !w.last_nl {
+        say("");
     }
 }
 
@@ -120,9 +130,24 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                             e.pressure_delta_3h,
                             cfg.mining_enabled
                         ));
+                    } else if e.sensor.has_co2() {
+                        say_fmt(format_args!(
+                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C Hum={:.1}% CO2={}ppm({}) Dew={:.1}C Lux={:.1} Mining={}",
+                            e.sensor.as_str(),
+                            e.i2c_addr,
+                            e.sda_pin,
+                            e.scl_pin,
+                            e.temp_c,
+                            e.humidity_pct,
+                            e.co2_ppm,
+                            crate::env::co2_rating_desc(e.co2_ppm),
+                            e.dew_point_c,
+                            e.lux,
+                            cfg.mining_enabled
+                        ));
                     } else if e.sensor.has_humidity() {
                         say_fmt(format_args!(
-                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Dew={:.1}C Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) 3h={:+.2}hPa Mining={}",
+                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Dew={:.1}C Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) Lux={:.1} Mining={}",
                             e.sensor.as_str(),
                             e.i2c_addr,
                             e.sda_pin,
@@ -135,7 +160,17 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                             e.altitude_m,
                             e.qnh_hpa,
                             e.qnh_synced,
-                            e.pressure_delta_3h,
+                            e.lux,
+                            cfg.mining_enabled
+                        ));
+                    } else if e.has_lux && !e.sensor.has_temp() {
+                        say_fmt(format_args!(
+                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Lux={:.1}lx Mining={}",
+                            e.sensor.as_str(),
+                            e.i2c_addr,
+                            e.sda_pin,
+                            e.scl_pin,
+                            e.lux,
                             cfg.mining_enabled
                         ));
                     } else {
@@ -236,16 +271,31 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 cfg.ntp_host,
                 cfg.alert_url
             ));
+            let mut mw_s: heapless::String<16> = heapless::String::new();
+            if (0..1440).contains(&cfg.mine_start_mins)
+                && (0..1440).contains(&cfg.mine_end_mins)
+                && cfg.mine_start_mins != cfg.mine_end_mins
+            {
+                let _ = core::fmt::write(
+                    &mut mw_s,
+                    format_args!(
+                        "{:02}:{:02}..{:02}:{:02}",
+                        cfg.mine_start_mins / 60,
+                        cfg.mine_start_mins % 60,
+                        cfg.mine_end_mins / 60,
+                        cfg.mine_end_mins % 60
+                    ),
+                );
+            } else {
+                let _ = mw_s.push_str("24/7");
+            }
             say_fmt(format_args!(
-                "Sec/HW: OtaSha={} OtaHmac={} Auth={} Chime={} MineWin={}:{}..{}:{}",
+                "Sec/HW: OtaSha={} OtaHmac={} Auth={} Chime={} MineWin={}",
                 cfg.ota_require_sha256,
                 cfg.active_ota_hmac_key().is_some(),
                 cfg.active_auth_pass().is_some(),
                 cfg.dac_chime,
-                cfg.mine_start_mins / 60,
-                cfg.mine_start_mins.max(0) % 60,
-                cfg.mine_end_mins / 60,
-                cfg.mine_end_mins.max(0) % 60
+                mw_s
             ));
             say_fmt(format_args!(
                 "Env: mining={} off={:.2}C idle={:.2}C lim={:.1}C QNH={:.2}(auto={}) unit={} cycle={}({}s)",

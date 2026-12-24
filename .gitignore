@@ -1,6 +1,7 @@
 # will have compiled files and executables
 debug/
 target/
+host_tests/target/
 
 # Editor configuration
 .vscode/

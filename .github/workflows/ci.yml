@@ -1,0 +1,106 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  host-tests:
+    name: Host Rust & Web UI Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Web UI JS unit tests
+        run: node --test tests/web_ui.test.mjs
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache host_tests cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host_tests
+
+      - name: Run Rust host unit tests
+        working-directory: host_tests
+        run: |
+          HOST="$(rustc -vV | awk '/^host:/{print $2}')"
+          cargo test --target "$HOST"
+
+  build-firmware:
+    name: Build ESP32 Firmware
+    runs-on: ubuntu-latest
+    needs: host-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install espup & espflash
+        uses: taiki-e/install-action@v2
+        with:
+          tool: espup,espflash
+
+      - name: Install Xtensa ESP32 toolchain
+        run: |
+          espup install --targets esp32 --export-file "$HOME/export-esp.sh"
+
+      - name: Cache ESP32 cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build release firmware & verify ELF invariants
+        shell: bash
+        run: |
+          source "$HOME/export-esp.sh"
+          cargo +esp build --release
+          ELF="target/xtensa-esp32-none-elf/release/cyd-miner-rs"
+          DEC2FLT="$(xtensa-esp32-elf-nm "$ELF" | grep -c 'dec2flt' || true)"
+          echo "dec2flt symbols: $DEC2FLT"
+          test "$DEC2FLT" -eq 0
+          xtensa-esp32-elf-size "$ELF"
+
+      - name: Generate OTA image & SHA-256
+        shell: bash
+        run: |
+          ELF="target/xtensa-esp32-none-elf/release/cyd-miner-rs"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            OUT="cyd-miner-rs-${TAG}.bin"
+          else
+            OUT="cyd-miner-rs.bin"
+          fi
+          espflash save-image --chip esp32 --flash-size 4mb "$ELF" "$OUT"
+          sha256sum "$OUT" > "${OUT}.sha256"
+          cat "${OUT}.sha256"
+          echo "OTA_BIN=$OUT" >> "$GITHUB_ENV"
+          echo "OTA_SHA=$(awk '{print $1}' "${OUT}.sha256")" >> "$GITHUB_ENV"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyd-miner-rs-esp32
+          path: |
+            ${{ env.OTA_BIN }}
+            ${{ env.OTA_BIN }}.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "${OTA_BIN}" "${OTA_BIN}.sha256" \
+            --title "cyd-miner-rs ${GITHUB_REF_NAME}" \
+            --notes "ESP32-2432S028R OTA firmware image (\`espflash save-image --chip esp32 --flash-size 4mb\`).
+
+          **SHA-256:** \`${OTA_SHA}\`"

@@ -152,6 +152,7 @@ pub struct UiSnapshot {
     pub clock_dt: Option<(i32, u8, u8, u8, u8, u8, u8)>,
     pub use_fahrenheit: bool,
     pub mining_enabled: bool,
+    pub mine_window_paused: bool,
     pub spark_window: u8,
     pub show_qr: bool,
 }
@@ -227,6 +228,7 @@ impl Default for UiSnapshot {
             clock_dt: None,
             use_fahrenheit: false,
             mining_enabled: true,
+            mine_window_paused: false,
             spark_window: 0,
             show_qr: false,
         }
@@ -967,6 +969,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || q_f32(p.hw_khs, 10.0) != q_f32(snap.hw_khs, 10.0)
                     || q_f32(p.sw_khs, 10.0) != q_f32(snap.sw_khs, 10.0)
                     || p.mining_enabled != snap.mining_enabled
+                    || p.mine_window_paused != snap.mine_window_paused
                     || p.accent != snap.accent
             });
             if bench_dirty {
@@ -1346,8 +1349,28 @@ fn draw_env<D: DrawTarget<Color = Rgb565>>(
             fill_rect(disp, 224, 127, 82, 2, BLUE)?;
 
             Text::new("HUMIDITY", Point::new(14, 141), lbl_style).draw(disp)?;
-            Text::new("PRESSURE", Point::new(119, 141), lbl_style).draw(disp)?;
-            Text::new("ALTITUDE", Point::new(224, 141), lbl_style).draw(disp)?;
+            Text::new(
+                if snap.env.sensor.has_co2() {
+                    "CO2 PPM"
+                } else if snap.env.sensor.has_pressure() {
+                    "PRESSURE"
+                } else {
+                    "DEW POINT"
+                },
+                Point::new(119, 141),
+                lbl_style,
+            )
+            .draw(disp)?;
+            Text::new(
+                if snap.env.has_lux && !snap.env.sensor.has_pressure() {
+                    "AMBIENT LUX"
+                } else {
+                    "ALTITUDE"
+                },
+                Point::new(224, 141),
+                lbl_style,
+            )
+            .draw(disp)?;
         }
         EnvPage::Temperature => {
             draw_card(disp, 6, 34, 308, 162)?;
@@ -1518,7 +1541,11 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
 
     let hero_right_dirty = prev.is_none_or(|p| {
         p.env.iaq_score != e.iaq_score
+            || p.env.co2_ppm != e.co2_ppm
+            || p.env.has_lux != e.has_lux
+            || q_f32(p.env.lux, 1.0) != q_f32(e.lux, 1.0)
             || q_f32(p.env.gas_kohm, 10.0) != q_f32(e.gas_kohm, 10.0)
+            || q_f32(p.env.temp_c, 10.0) != q_f32(e.temp_c, 10.0)
             || q_f32(p.env.humidity_pct, 1.0) != q_f32(e.humidity_pct, 1.0)
             || q_f32(p.env.abs_humidity_gm3, 10.0) != q_f32(e.abs_humidity_gm3, 10.0)
             || q_f32(disp_temp(p.env.dew_point_c), 10.0) != q_f32(disp_temp(e.dew_point_c), 10.0)
@@ -1528,7 +1555,33 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     });
     if hero_right_dirty {
         fill_rect(disp, 144, 54, 164, 60, CARD_BG)?;
-        if e.sensor.has_gas() {
+        if e.sensor.has_co2() {
+            let co2_col = if e.co2_ppm == 0 {
+                TEXT_MUTED
+            } else if e.co2_ppm < 1000 {
+                EMERALD
+            } else if e.co2_ppm < 1500 {
+                GOLD
+            } else {
+                AMBER
+            };
+            let mut cs: String<22> = String::new();
+            let _ = write!(cs, "{} ppm", e.co2_ppm);
+            Text::with_alignment(
+                cs.as_str(),
+                Point::new(306, 72),
+                MonoTextStyle::new(&FONT_7X13_BOLD, co2_col),
+                Alignment::Right,
+            )
+            .draw(disp)?;
+            Text::with_alignment(
+                crate::env::co2_rating_desc(e.co2_ppm),
+                Point::new(306, 90),
+                MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+                Alignment::Right,
+            )
+            .draw(disp)?;
+        } else if e.sensor.has_gas() {
             let iaq_col = if e.iaq_score >= 70 {
                 EMERALD
             } else if e.iaq_score >= 45 {
@@ -1597,18 +1650,30 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
             .draw(disp)?;
         }
 
-        let (fc, fc_col) = if e.storm_alert {
-            ("STORM DROP!", AMBER)
-        } else {
-            (crate::env::weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h), BLUE)
-        };
-        Text::with_alignment(
-            fc,
-            Point::new(306, 108),
-            MonoTextStyle::new(&FONT_6X10, fc_col),
-            Alignment::Right,
-        )
-        .draw(disp)?;
+        if e.sensor.has_pressure() {
+            let (fc, fc_col) = if e.storm_alert {
+                ("STORM DROP!", AMBER)
+            } else {
+                (crate::env::weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h), BLUE)
+            };
+            Text::with_alignment(
+                fc,
+                Point::new(306, 108),
+                MonoTextStyle::new(&FONT_6X10, fc_col),
+                Alignment::Right,
+            )
+            .draw(disp)?;
+        } else if e.has_lux {
+            let mut ls: String<18> = String::new();
+            let _ = write!(ls, "{:.0} lx", e.lux);
+            Text::with_alignment(
+                ls.as_str(),
+                Point::new(306, 108),
+                MonoTextStyle::new(&FONT_6X10, GOLD),
+                Alignment::Right,
+            )
+            .draw(disp)?;
+        }
     }
 
     let hum_dirty = prev.is_none_or(|p| {
@@ -1652,13 +1717,25 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     let press_dirty = prev.is_none_or(|p| {
         q_f32(p.env.pressure_hpa, 10.0) != q_f32(e.pressure_hpa, 10.0)
             || q_f32(p.env.pressure_delta_3h, 10.0) != q_f32(e.pressure_delta_3h, 10.0)
+            || p.env.co2_ppm != e.co2_ppm
+            || q_f32(disp_temp(p.env.dew_point_c), 10.0) != q_f32(disp_temp(e.dew_point_c), 10.0)
     });
     if press_dirty {
         fill_rect(disp, 115, 146, 90, 44, CARD_BG)?;
         let mut c2: String<14> = String::new();
         let mut c2s: String<16> = String::new();
-        let _ = write!(c2, "{:.1}", e.pressure_hpa);
-        let _ = write!(c2s, "hPa {:+.1} 3h", e.pressure_delta_3h);
+        if e.sensor.has_co2() {
+            let _ = write!(c2, "{}", e.co2_ppm);
+            let _ = write!(c2s, "ppm {}", crate::env::co2_rating_desc(e.co2_ppm));
+        } else if e.sensor.has_pressure() {
+            let _ = write!(c2, "{:.1}", e.pressure_hpa);
+            let _ = write!(c2s, "hPa {:+.1} 3h", e.pressure_delta_3h);
+        } else if e.sensor.has_humidity() {
+            let _ = write!(c2, "{:.1}{}", disp_temp(e.dew_point_c), unit);
+            let _ = c2s.push_str("dew point");
+        } else {
+            let _ = c2.push_str("--");
+        }
         Text::new(
             c2.as_str(),
             Point::new(119, 168),
@@ -1666,7 +1743,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
         )
         .draw(disp)?;
         Text::new(
-            c2s.as_str(),
+            crate::prefix_chars(c2s.as_str(), 14),
             Point::new(119, 186),
             MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
         )
@@ -1676,11 +1753,26 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     let alt_dirty = prev.is_none_or(|p| {
         q_f32(p.env.altitude_m, 1.0) != q_f32(e.altitude_m, 1.0)
             || q_f32(p.env.pressure_delta_3h, 10.0) != q_f32(e.pressure_delta_3h, 10.0)
+            || p.env.has_lux != e.has_lux
+            || q_f32(p.env.lux, 1.0) != q_f32(e.lux, 1.0)
     });
     if alt_dirty {
         fill_rect(disp, 220, 146, 90, 44, CARD_BG)?;
         let mut c3: String<14> = String::new();
-        let _ = write!(c3, "{:.0} m", e.altitude_m);
+        let mut c3s: String<16> = String::new();
+        if e.has_lux && !e.sensor.has_pressure() {
+            let _ = write!(c3, "{:.0} lx", e.lux);
+            let _ = c3s.push_str("BH1750");
+        } else if e.sensor.has_pressure() {
+            let _ = write!(c3, "{:.0} m", e.altitude_m);
+            let _ = c3s.push_str(crate::prefix_chars(
+                crate::env::pressure_tendency_desc(e.pressure_delta_3h),
+                14,
+            ));
+        } else {
+            let _ = c3.push_str("--");
+            let _ = c3s.push_str(e.sensor.as_str());
+        }
         Text::new(
             c3.as_str(),
             Point::new(224, 168),
@@ -1688,7 +1780,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
         )
         .draw(disp)?;
         Text::new(
-            crate::prefix_chars(crate::env::pressure_tendency_desc(e.pressure_delta_3h), 14),
+            c3s.as_str(),
             Point::new(224, 186),
             MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
         )
@@ -2371,7 +2463,9 @@ fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnaps
     Text::new(line.as_str(), Point::new(132, 134), MonoTextStyle::new(&FONT_7X13_BOLD, EMERALD)).draw(disp)?;
 
     // Interactive Mining Pause / Resume pill (tap x=216..306, y=152..184)
-    let (pill_bg, pill_fg, pill_txt) = if snap.mining_enabled {
+    let (pill_bg, pill_fg, pill_txt) = if snap.mine_window_paused {
+        (GOLD, BG, "SCHED")
+    } else if snap.mining_enabled {
         (EMERALD, BG, "MINING")
     } else {
         (AMBER, BG, "PAUSED")

@@ -6,6 +6,23 @@ use heapless::{String, Vec};
 
 pub const MAX_MERKLE_BRANCHES: usize = 24;
 
+/// Parse an optional Stratum URI scheme prefix (`stratum+ssl://`, `stratum+tls://`, `tls://`,
+/// `ssl://`, `stratum+tcp://`, `tcp://`), returning `(clean_host, use_tls)`.
+pub fn parse_stratum_host(raw: &str) -> (&str, bool) {
+    let s = raw.trim_ascii();
+    for pfx in ["stratum+ssl://", "stratum+tls://", "tls://", "ssl://"] {
+        if let Some(rest) = crate::strip_prefix_ascii_case(s, pfx) {
+            return (rest.trim_end_matches('/'), true);
+        }
+    }
+    for pfx in ["stratum+tcp://", "tcp://"] {
+        if let Some(rest) = crate::strip_prefix_ascii_case(s, pfx) {
+            return (rest.trim_end_matches('/'), false);
+        }
+    }
+    (s.trim_end_matches('/'), false)
+}
+
 #[derive(Clone)]
 pub struct StratumJob {
     pub job_id: String<64>,

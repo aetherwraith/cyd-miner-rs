@@ -8,11 +8,12 @@ use cyd_miner_rs::hw::set_force_ap;
 use cyd_miner_rs::mdns::{MdnsMeta, run_mdns_responder};
 use cyd_miner_rs::mqtt::run_mqtt_client;
 use cyd_miner_rs::ota::{rollback_ota_slot, stream_ota_from_url, stream_ota_upload};
+use cyd_miner_rs::sdlog::run_sd_logger_task;
 use cyd_miner_rs::sha256_miner::abort_hw_mining;
 use cyd_miner_rs::stratum::{
     PreparedWork, StratumEvent, StratumJob, StratumLineDecoder, SubscribeInfo, build_header,
     compact_nbits_to_diff, format_authorize, format_configure, format_extranonce_subscribe,
-    format_pong, format_submit, format_subscribe, format_suggest_difficulty,
+    format_pong, format_submit, format_subscribe, format_suggest_difficulty, parse_stratum_host,
 };
 use cyd_miner_rs::time::local_offset_secs;
 use cyd_miner_rs::web::{NotableShare, WebAction, last_http_activity_secs, run_http_server};
@@ -21,8 +22,9 @@ use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{Runner, Stack};
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::Write as AsyncWrite;
+use embedded_tls::{Aes128GcmSha256, TlsConnection};
 use esp_hal::gpio::AnyPin;
-use esp_hal::peripherals::I2C0;
+use esp_hal::peripherals::{GPIO5, GPIO18, GPIO19, GPIO23, I2C0, SPI3};
 use esp_hal::rng::Rng;
 use esp_radio::wifi::ap::AccessPointConfig;
 use esp_radio::wifi::scan::ScanConfig;
@@ -248,6 +250,38 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
 }
 
 #[embassy_executor::task]
+pub async fn sd_task(
+    spi3: SPI3<'static>,
+    cs: GPIO5<'static>,
+    sck: GPIO18<'static>,
+    miso: GPIO19<'static>,
+    mosi: GPIO23<'static>,
+) {
+    run_sd_logger_task(
+        spi3,
+        cs,
+        sck,
+        miso,
+        mosi,
+        read_telemetry,
+        || {
+            let boot_epoch = BOOT_EPOCH_SECS.load(Ordering::Relaxed);
+            if boot_epoch > 0 {
+                boot_epoch.saturating_add(Instant::now().as_secs() as u32)
+            } else {
+                0
+            }
+        },
+        || {
+            OTA_ACTIVE.load(Ordering::Acquire)
+                || REBOOT_REQ.load(Ordering::Acquire)
+                || FACTORY_RESET_REQ.load(Ordering::Acquire)
+        },
+    )
+    .await
+}
+
+#[embassy_executor::task]
 pub async fn env_task(
     i2c0: I2C0<'static>,
     pin_a: AnyPin<'static>,
@@ -437,23 +471,26 @@ async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
                     if local_ip != Some(ep.endpoint.addr)
                         && let Ok(s) = core::str::from_utf8(&pkt[..n])
                     {
-                        let sender = cyd_miner_rs::json_str(s, &["host"]).unwrap_or("");
-                        let embassy_net::IpAddress::Ipv4(v4) = ep.endpoint.addr;
-                        cyd_miner_rs::web::record_lan_peer(
-                            v4.octets(),
-                            sender,
-                            Instant::now().as_secs() as u32,
-                        );
-                        match cyd_miner_rs::json_str(s, &["event"]) {
-                            Some("block") => {
-                                let name = if sender.is_empty() { "peer" } else { sender };
-                                info!("Fleet block celebration received from {}", name);
-                                BLOCK_FOUND_FLASH.store(true, Ordering::Relaxed);
+                        let ev = cyd_miner_rs::json_str(s, &["event"]);
+                        if matches!(ev, Some("hb" | "share" | "block")) {
+                            let sender = cyd_miner_rs::json_str(s, &["host"]).unwrap_or("");
+                            let embassy_net::IpAddress::Ipv4(v4) = ep.endpoint.addr;
+                            cyd_miner_rs::web::record_lan_peer(
+                                v4.octets(),
+                                sender,
+                                Instant::now().as_secs() as u32,
+                            );
+                            match ev {
+                                Some("block") => {
+                                    let name = if sender.is_empty() { "peer" } else { sender };
+                                    info!("Fleet block celebration received from {}", name);
+                                    BLOCK_FOUND_FLASH.store(true, Ordering::Relaxed);
+                                }
+                                Some("share") => {
+                                    SHARE_FLASH.store(true, Ordering::Relaxed);
+                                }
+                                _ => {}
                             }
-                            Some("share") => {
-                                SHARE_FLASH.store(true, Ordering::Relaxed);
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -484,6 +521,10 @@ impl Drop for OtaActiveGuard {
     fn drop(&mut self) {
         OTA_ACTIVE.store(false, Ordering::Release);
     }
+}
+
+fn on_ota_progress(pct: u8) {
+    OTA_PROGRESS_PCT.store(pct as u32, Ordering::Release);
 }
 
 async fn run_ota_job(
@@ -527,9 +568,7 @@ async fn run_ota_job(
             expected_hmac,
             enter_flash_pause,
             exit_flash_pause,
-            |pct| {
-                OTA_PROGRESS_PCT.store(pct as u32, Ordering::Release);
-            },
+            on_ota_progress,
         ))
         .await,
         OtaJob::Url(stack, url) => alloc::boxed::Box::pin(stream_ota_from_url(
@@ -540,14 +579,18 @@ async fn run_ota_job(
             expected_hmac,
             enter_flash_pause,
             exit_flash_pause,
-            |pct| {
-                OTA_PROGRESS_PCT.store(pct as u32, Ordering::Release);
-            },
+            on_ota_progress,
         ))
         .await,
     };
     if res.is_err() {
         OTA_PROGRESS_PCT.store(255, Ordering::Release);
+        critical_section::with(|cs| {
+            let mut m = ALT_OTA_META.borrow(cs).borrow_mut();
+            m.valid = false;
+            m.version.clear();
+            m.build_date.clear();
+        });
     }
     res
 }
@@ -631,8 +674,12 @@ pub async fn http_task(stack: Stack<'static>) {
                     host,
                     env!("CARGO_PKG_VERSION")
                 );
-                queue_alert("Test Alert", &msg);
-                true
+                ALERT_QUEUE
+                    .try_send(alloc::boxed::Box::new((
+                        cyd_miner_rs::hstr("Test Alert"),
+                        msg,
+                    )))
+                    .is_ok()
             }
             WebAction::Reboot => {
                 REBOOT_REQ.store(true, Ordering::Relaxed);
@@ -746,7 +793,9 @@ async fn sntp_task_inner(stack: Stack<'static>) -> ! {
                 }
             }
         };
-        if !synced {
+        if synced {
+            srv_idx = 0;
+        } else {
             srv_idx = srv_idx.wrapping_add(1);
         }
         Timer::after(Duration::from_secs(if synced { 6 * 3600 } else { 15 })).await;
@@ -806,9 +855,10 @@ fn publish_stratum_job(
 /// Non-disruptive 3s TCP probe to test primary pool reachability without dropping an active backup session.
 #[inline(never)]
 async fn probe_primary_reachable(stack: Stack<'static>, host: String<64>, port: u16) -> bool {
+    let (dial_host, _) = parse_stratum_host(host.as_str());
     let Ok(Some(ip)) = embassy_time::with_timeout(
         Duration::from_secs(3),
-        cyd_miner_rs::resolve_host(stack, host.as_str()),
+        cyd_miner_rs::resolve_host(stack, dial_host),
     )
     .await
     else {
@@ -850,28 +900,28 @@ fn record_primary_fail(
             critical_section::with(|cs| {
                 *FAILOVER_REASON.borrow(cs).borrow_mut() = cyd_miner_rs::hstr(reason);
             });
-            with_config(|cfg| {
-                warn!(
-                    "Switching to backup pool {}:{} ({})",
-                    cfg.backup_pool_host, cfg.backup_pool_port, reason
-                );
-                let mut bmsg: String<96> = String::new();
-                let _ = write!(
-                    bmsg,
-                    "{} switched to backup {}:{} ({})",
+            let (host_name, b_host, b_port, has_alert) = with_config(|cfg| {
+                (
                     cfg.resolved_hostname(),
-                    cfg.backup_pool_host,
+                    cfg.backup_pool_host.clone(),
                     cfg.backup_pool_port,
-                    reason
-                );
-                cyd_miner_rs::mqtt::queue_mqtt_event("pool_failover", &bmsg);
-                if !cfg.alert_url.is_empty() {
-                    let _ = ALERT_QUEUE.try_send(alloc::boxed::Box::new((
-                        cyd_miner_rs::hstr("Pool Failover"),
-                        bmsg,
-                    )));
-                }
+                    !cfg.alert_url.is_empty(),
+                )
             });
+            warn!("Switching to backup pool {}:{} ({})", b_host, b_port, reason);
+            let mut bmsg: String<96> = String::new();
+            let _ = write!(
+                bmsg,
+                "{} switched to backup {}:{} ({})",
+                host_name, b_host, b_port, reason
+            );
+            cyd_miner_rs::mqtt::queue_mqtt_event("pool_failover", &bmsg);
+            if has_alert {
+                let _ = ALERT_QUEUE.try_send(alloc::boxed::Box::new((
+                    cyd_miner_rs::hstr("Pool Failover"),
+                    bmsg,
+                )));
+            }
         }
     }
 }
@@ -897,6 +947,30 @@ async fn wait_pool_backoff(secs: u64, honor_reconnect_wait: bool) {
             break;
         }
         Timer::after(Duration::from_millis(500)).await;
+    }
+}
+
+enum StratumStream<'a> {
+    Tcp(TcpSocket<'a>),
+    Tls(TlsConnection<'a, TcpSocket<'a>, Aes128GcmSha256>),
+}
+
+impl StratumStream<'_> {
+    async fn write_all(&mut self, buf: &[u8]) -> Result<(), ()> {
+        match self {
+            Self::Tcp(s) => s.write_all(buf).await.map_err(|_| ()),
+            Self::Tls(t) => {
+                t.write_all(buf).await.map_err(|_| ())?;
+                t.flush().await.map_err(|_| ())
+            }
+        }
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        match self {
+            Self::Tcp(s) => s.read(buf).await.map_err(|_| ()),
+            Self::Tls(t) => t.read(buf).await.map_err(|_| ()),
+        }
     }
 }
 
@@ -978,13 +1052,14 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
         }
         USING_BACKUP.store(use_backup && has_backup, Ordering::Relaxed);
 
+        let (dial_host, use_tls) = parse_stratum_host(p.host.as_str());
         let Ok(Some(remote_ip)) = embassy_time::with_timeout(
             Duration::from_secs(5),
-            cyd_miner_rs::resolve_host(stack, p.host.as_str()),
+            cyd_miner_rs::resolve_host(stack, dial_host),
         )
         .await
         else {
-            warn!("DNS lookup failed/timeout for {}", p.host);
+            warn!("DNS lookup failed/timeout for {}", dial_host);
             record_primary_fail(
                 has_backup,
                 &mut use_backup,
@@ -997,20 +1072,20 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
             continue;
         };
 
-        let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        socket.set_timeout(Some(Duration::from_secs(10)));
-        socket.set_keep_alive(Some(Duration::from_secs(30)));
+        let mut raw_sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        raw_sock.set_timeout(Some(Duration::from_secs(10)));
+        raw_sock.set_keep_alive(Some(Duration::from_secs(30)));
         match embassy_time::with_timeout(
             Duration::from_secs(8),
-            socket.connect((remote_ip, p.port)),
+            raw_sock.connect((remote_ip, p.port)),
         )
         .await
         {
             Ok(Ok(())) => {
-                socket.set_timeout(Some(Duration::from_secs(190)));
+                raw_sock.set_timeout(Some(Duration::from_secs(190)));
             }
             _ => {
-                warn!("Stratum TCP connect failed/timeout ({}:{})", p.host, p.port);
+                warn!("Stratum TCP connect failed/timeout ({}:{})", dial_host, p.port);
                 record_primary_fail(
                     has_backup,
                     &mut use_backup,
@@ -1024,7 +1099,49 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
             }
         }
 
-        info!("Stratum TCP connected to {}:{}", p.host, p.port);
+        let mut tls_bufs = if use_tls {
+            match cyd_miner_rs::https::alloc_tls_bufs() {
+                Some(b) => Some(b),
+                None => {
+                    warn!("Stratum TLS: low heap for TLS buffers");
+                    wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false).await;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut socket = if let Some((ref mut tls_rx, ref mut tls_tx)) = tls_bufs {
+            let tls_res = {
+                let _tls_act = cyd_miner_rs::TlsActiveGuard::enter();
+                cyd_miner_rs::https::open_tls(raw_sock, dial_host, tls_rx, tls_tx, 8).await
+            };
+            match tls_res {
+                Ok(t) => StratumStream::Tls(t),
+                Err(e) => {
+                    warn!("Stratum TLS handshake failed ({}:{}): {}", dial_host, p.port, e);
+                    record_primary_fail(
+                        has_backup,
+                        &mut use_backup,
+                        &mut primary_fails,
+                        &mut backup_started_at,
+                        "tls",
+                        false,
+                    );
+                    wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false).await;
+                    continue;
+                }
+            }
+        } else {
+            StratumStream::Tcp(raw_sock)
+        };
+
+        info!(
+            "Stratum {} connected to {}:{}",
+            if use_tls { "TLS" } else { "TCP" },
+            dial_host,
+            p.port
+        );
         if ever_connected_pool {
             POOL_RECONNECTS.fetch_add(1, Ordering::Relaxed);
         } else {

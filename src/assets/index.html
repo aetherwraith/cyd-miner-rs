@@ -156,7 +156,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
 <div class="card cfg-card">
   <form id="cfg">
     <div class="sec-h"><span>Primary Pool</span><div style="display:flex;gap:6px;align-items:center"><select id="f_pre" onchange="applyPreset()" style="width:auto;padding:4px 8px;font-size:11px"><option value="">Presets...</option><option value="public-pool.io|21496|btc">Public Pool (BTC)</option><option value="solo.ckpool.org|3333|btc">Solo CKPool (BTC)</option><option value="solo.stratum.braiins.com|3333|btc">Braiins Solo (BTC)</option><option value="bch.nexuspool.io|3351|bch">NexusPool (BCH)</option><option value="bch.solo.ckpool.org|3333|bch">Solo CKPool (BCH)</option><option value="sha256.eu.mining-dutch.nl|9999|bch">Mining-Dutch (BCH)</option></select><button type="button" class="sec sm" onclick="testPool('f_ph','f_pp','f_wl','f_wk','f_pw','pt1')">Test <span id="pt1"></span></button></div></div>
-    <div><label for="f_ph">Stratum Host</label><input id="f_ph" maxlength="64"></div>
+    <div><label for="f_ph">Stratum Host (optional stratum+ssl://)</label><input id="f_ph" maxlength="64" placeholder="pool.host or stratum+ssl://pool.host"></div>
     <div><label for="f_pp">Port</label><input id="f_pp" type="number" min="1" max="65535"></div>
     <div><label for="f_wl">Wallet / User <span id="wl_chk" style="float:right;font-weight:700"></span></label><input id="f_wl" maxlength="96" oninput="checkWallet()"></div>
     <div><label for="f_wk">Worker</label><input id="f_wk" maxlength="24"></div>
@@ -313,7 +313,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
   <pre id="log_pre" style="max-height:240px;overflow:auto;font-size:11px;color:var(--mut);white-space:pre-wrap;word-break:break-word"></pre>
 </div>
 <script>
-const $=id=>document.getElementById(id),hist=[];let lastUp=0,curMining=true,curRawTemp=null,curUseF=false,envHistAt=0,curIp='',curHost='',curVer='',curCoin='';
+const $=id=>document.getElementById(id),hist=[];let lastUp=0,curMining=true,curSchedPaused=false,curRawTemp=null,curUseF=false,envHistAt=0,curIp='',curHost='',curVer='',curCoin='';
 function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
 function lsDel(k){try{localStorage.removeItem(k);}catch(e){}}
@@ -369,7 +369,7 @@ function applyTel(d){
   $('tokBtn').textContent=lsGet('cyd_tok')?'Auth ✓':'Auth';
   $('ota').textContent='slot: '+(d.ota_slot||'factory')+(d.wifi_rssi<0?' \u2022 '+d.wifi_rssi+'dBm':'')+(d.night_dimming?' \u2022 NIGHT':'');
   $('tmp').textContent=(d.temp_c?d.temp_c.toFixed(0)+'C':'--C')+(d.thermal_throttle?' HOT!':'')+(d.heap_min_free?' \u2022 '+Math.round(d.heap_min_free/1024)+'K min':'')+(d.last_crash?' \u2022 prev:'+d.last_crash:'');
-  curMining=d.mining_enabled!==false;curUseF=!!d.use_fahrenheit;
+  curMining=d.mining_enabled!==false;curSchedPaused=!!d.mine_window_paused;curUseF=!!d.use_fahrenheit;
   lastUp=d.uptime_s||0;$('up').textContent=fmtDur(lastUp)||'0s';
   $('scrBtn').textContent=d.screen_on?'Screen: ON':'Screen: OFF';
   $('hr').textContent=d.rate_khs>=1000?(d.rate_khs/1000).toFixed(2)+' MH/s':d.rate_khs.toFixed(1)+' KH/s';
@@ -391,16 +391,16 @@ function applyTel(d){
     eb.style.display='';
     $('env_mod').textContent=e.sensor+' (0x'+Number(e.addr||0).toString(16)+' GPIO'+e.sda+'/'+e.scl+')';
     $('e_storm').style.display=e.storm_alert?'':'none';
-    $('e_tmp').textContent=ft(e.temp_c);
-    const hasHum=e.sensor!=='BMP280',hasGas=e.sensor==='BME688'||e.sensor==='BME680';
-    $('e_ext').textContent=(e.extremes?'L:'+ft(e.min_temp_c)+' H:'+ft(e.max_temp_c):'')+(hasHum?(e.extremes?' \u2022 ':'')+'Dew '+ft(e.dew_point_c):'');
+    $('e_tmp').textContent=e.sensor==='BH1750'?(e.lux.toFixed(0)+' lx'):ft(e.temp_c);
+    const hasHum=e.sensor!=='BMP280'&&e.sensor!=='BH1750',hasGas=e.sensor==='BME688'||e.sensor==='BME680',hasCo2=e.sensor==='SCD4x',hasPrs=e.pressure_hpa>300;
+    $('e_ext').textContent=(e.extremes&&e.sensor!=='BH1750'?'L:'+ft(e.min_temp_c)+' H:'+ft(e.max_temp_c):'')+(hasHum?(e.extremes?' \u2022 ':'')+'Dew '+ft(e.dew_point_c):'')+(e.has_lux&&e.sensor!=='BH1750'?' \u2022 '+e.lux.toFixed(0)+'lx':'');
     $('e_hum').textContent=hasHum?(e.humidity.toFixed(1)+'%'+(e.comfort&&e.comfort!=='N/A'?' \u2022 '+e.comfort:'')):'--';
     const absH=hasHum&&typeof e.abs_hum_gm3==='number'?' \u2022 '+e.abs_hum_gm3.toFixed(1)+'g/m\u00b3':'';
-    $('e_iaq').textContent=hasGas?'IAQ '+e.iaq+' ('+e.iaq_desc+') \u2022 '+e.gas_kohm.toFixed(1)+'k\u03a9'+absH+(e.voc_baseline_kohm?' / base '+e.voc_baseline_kohm.toFixed(0)+'k':''):(hasHum?'Dew '+ft(e.dew_point_c)+absH:'Temp/Baro only');
-    $('e_prs').textContent=e.pressure_hpa.toFixed(1)+' hPa';
-    $('e_trd').textContent=(e.trend_3h>=0?'+':'')+e.trend_3h.toFixed(1)+' hPa/3h \u2022 '+e.forecast;
-    $('e_alt').textContent=e.altitude_m.toFixed(0)+' m';
-    $('e_qnh').textContent='QNH '+e.qnh_hpa.toFixed(1)+' hPa'+(e.qnh_synced?' (Open-Meteo)':' (manual)')+' \u2022 '+e.tendency;
+    $('e_iaq').textContent=hasCo2?('CO\u2082 '+e.co2_ppm+' ppm ('+e.co2_desc+')'+absH):hasGas?'IAQ '+e.iaq+' ('+e.iaq_desc+') \u2022 '+e.gas_kohm.toFixed(1)+'k\u03a9'+absH+(e.voc_baseline_kohm?' / base '+e.voc_baseline_kohm.toFixed(0)+'k':''):(hasHum?'Dew '+ft(e.dew_point_c)+absH:'Temp/Baro only');
+    $('e_prs').textContent=hasCo2?(e.co2_ppm+' ppm'):hasPrs?(e.pressure_hpa.toFixed(1)+' hPa'):'--';
+    $('e_trd').textContent=hasCo2?('CO\u2082 '+e.co2_desc):hasPrs?((e.trend_3h>=0?'+':'')+e.trend_3h.toFixed(1)+' hPa/3h \u2022 '+e.forecast):'No barometer';
+    $('e_alt').textContent=e.has_lux&&!hasPrs?(e.lux.toFixed(0)+' lx'):hasPrs?(e.altitude_m.toFixed(0)+' m'):'--';
+    $('e_qnh').textContent=e.has_lux&&!hasPrs?'BH1750 Ambient Light':hasPrs?('QNH '+e.qnh_hpa.toFixed(1)+' hPa'+(e.qnh_synced?' (Open-Meteo)':' (manual)')+' \u2022 '+e.tendency):e.sensor;
     if(!envHistAt||Date.now()-envHistAt>300000)loadEnvHist();
   }else{eb.style.display='none';curRawTemp=null;}
 }
@@ -753,6 +753,7 @@ async function openDiag(doScan){
       'Heap Free   : '+Math.round((d.heap_free||0)/1024)+' KB (min '+Math.round((d.heap_min_free||0)/1024)+' KB)\n'+
       'Reset / Up  : '+d.reset_reason+' | up '+(fmtDur(d.uptime_s)||'0s')+(d.last_crash?' | prev_crash='+d.last_crash:'')+'\n'+
       'Env Sensor  : '+d.env_sensor+(d.env_addr?' (0x'+Number(d.env_addr).toString(16)+' SDA='+d.env_sda+' SCL='+d.env_scl+')':'')+'\n'+
+      'microSD Log : '+(d.sd_present?('CYDLOG.CSV ('+(d.sd_rows||0)+' rows)'):'no FAT32 card')+'\n'+
       'I2C Bus     : '+((d.i2c_addrs&&d.i2c_addrs.length)?d.i2c_addrs.join(', '):'(none)');
   }catch(e){$('diag_pre').textContent='Diag failed: '+(e.message||'net');}
   b.scrollIntoView({behavior:'smooth'});
@@ -807,7 +808,7 @@ let flAutoTimer=null;
 function toggleFleetAuto(){
   if(flAutoTimer){clearInterval(flAutoTimer);flAutoTimer=null;}
   if($('fl_auto')&&$('fl_auto').checked&&!$('fleet_box').style.display){
-    flAutoTimer=setInterval(()=>refreshFleet(true),10000);
+    flAutoTimer=setInterval(()=>refreshFleet(true,false,true),10000);
   }
 }
 async function mergePeers(){
@@ -846,7 +847,7 @@ async function fleetBackupAll(){
     const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),3000);
     try{
       const r=await fetch('http://'+ip+'/api/config',{headers:h,signal:ac.signal});
-      if(r.ok){out.nodes[d.hostname||ip]={ip,config:await r.json()};ok++;}
+      if(r.ok){out.nodes[ip]={hostname:d.hostname||ip,config:await r.json()};ok++;}
     }catch(e){}finally{clearTimeout(tm);}
   }
   const u=URL.createObjectURL(new Blob([JSON.stringify(out,null,2)],{type:'application/json'}));
@@ -885,7 +886,7 @@ function renderFleet(keepSum){
     fl.append(row);
   });
 }
-async function refreshFleet(silent,force){
+async function refreshFleet(silent,force,updateSum){
   if(!fleet.length||(otaRunning&&!force))return;
   if(!silent)$('fl_sum').textContent='Refreshing '+fleet.length+' node(s)...';
   await Promise.all(fleet.map(async d=>{
@@ -897,7 +898,7 @@ async function refreshFleet(silent,force){
     }catch(e){}finally{clearTimeout(tm);}
     d._offline=true;
   }));
-  saveFleet();renderFleet(!!silent);
+  saveFleet();renderFleet(!!silent&&!updateSum);
 }
 async function toggleFleet(){
   const b=$('fleet_box');b.style.display=b.style.display?'':'none';
@@ -1022,7 +1023,7 @@ async function fleetRollingOta(inp){
     for(let i=0;i<ordered.length;i++){
       const node=ordered[i],ip=node._ip||node.ip,name=node.hostname||ip,prevSlot=node.ota_slot||'',prevVer=normVer(node.version);
       $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] '+(useCanary&&i===0?'Canary flashing ':'Flashing ')+name+' ('+ip+')...';
-      let flashed=false,lastErr='';
+      let flashed=false,lastErr='',hmacPrompted=false;
       for(let attempt=0;attempt<2&&!flashed;attempt++){
         const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),90000);
         try{
@@ -1032,9 +1033,10 @@ async function fleetRollingOta(inp){
           const r=await fetch('http://'+ip+'/update',{method:'POST',headers:h,body:buf,signal:ac.signal});
           if(r.ok){flashed=true;}else{
             const txt=await r.text().catch(()=>'');
-            if(r.status===400&&txt.includes('hmac')&&!hmacSig){
+            if(r.status===400&&txt.includes('hmac')&&!hmacPrompted){
+              hmacPrompted=true;
               const s=prompt('Node '+name+' requires X-Firmware-Sig HMAC-SHA256 (64 hex):');
-              if(s){hmacSig=s.trim();continue;}
+              if(s){hmacSig=s.trim();attempt--;continue;}
             }
             lastErr='HTTP '+r.status;if(r.status===400||r.status===401||r.status===403)break;
           }
@@ -1089,6 +1091,7 @@ async function fleetRollingOta(inp){
   }finally{otaRunning=false;}
 }
 async function toggleMining(){
+  if(curSchedPaused){$('msg').textContent='Paused by mining schedule (edit window to resume)';setTimeout(()=>$('msg').textContent='',2800);return;}
   const next=!curMining;
   try{
     const r=await apiPost('/api/config',{headers:{'Content-Type':'application/json'},body:JSON.stringify({mining_enabled:next})});

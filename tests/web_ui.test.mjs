@@ -162,3 +162,17 @@ test("v1.1.0 UI controls & endpoints wired cleanly in index.html and update.html
     assert.ok(updateHtml.includes(needle), `update.html missing ${needle}`);
   }
 });
+
+test("v1.2.0 UI controls & sensor/TLS/SD wiring in index.html", () => {
+  for (const needle of [
+    "sd_present",
+    "sd_rows",
+    "stratum+ssl://",
+    "co2_ppm",
+    "has_lux",
+    "curSchedPaused",
+    "fl_sum",
+  ]) {
+    assert.ok(indexHtml.includes(needle), `index.html missing ${needle}`);
+  }
+});

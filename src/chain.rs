@@ -482,6 +482,7 @@ where
     let mut last_cur = get_currency();
     let mut last_coin = get_coin();
     let mut fail_streak: u8 = 0;
+    let mut boot_staggered = false;
 
     async fn drain_alerts<A: Fn() -> String<160>, W: FnMut() -> Option<(String<32>, String<96>)>, P: Fn() -> bool>(
         stack: Stack<'static>,
@@ -525,13 +526,19 @@ where
             continue;
         }
         stack.wait_config_up().await;
+        if !boot_staggered {
+            boot_staggered = true;
+            // Stagger first TLS poll by 4s so Wi-Fi/Stratum/mDNS/MQTT finish initial handshake before TLS peak.
+            Timer::after(Duration::from_secs(4)).await;
+            continue;
+        }
         drain_alerts(stack, &get_alert_url, &mut pop_alert, &is_paused).await;
 
         let cur = get_currency();
         let coin = get_coin();
         let chain_url = get_chain_url();
         let local_only = get_local_only();
-        if local_only && chain_url.is_empty() {
+        if local_only && (chain_url.is_empty() || coin == "bch") {
             Timer::after(Duration::from_secs(5)).await;
             continue;
         }
@@ -587,7 +594,7 @@ where
                 coin_upper, stats.block_height, stats.fast_fee_sat, stats.btc_price
             );
             on_update(stats.clone());
-            if stats.block_height > 0 && stats.btc_price > 0 { 60 } else { 15 }
+            if stats.block_height > 0 && (stats.btc_price > 0 || local_only) { 60 } else { 15 }
         } else {
             fail_streak = fail_streak.saturating_add(1);
             match fail_streak {

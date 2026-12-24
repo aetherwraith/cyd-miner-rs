@@ -52,9 +52,9 @@ pub fn record_lan_peer(ip: [u8; 4], hostname: &str, now_s: u32) {
         return;
     }
     let mut hb = [0u8; 24];
-    let h_clean = hostname.trim_ascii();
-    let hlen = h_clean.len().min(hb.len());
-    hb[..hlen].copy_from_slice(&h_clean.as_bytes()[..hlen]);
+    let h_safe: String<24> = crate::hstr(hostname.trim_ascii());
+    let hlen = h_safe.len();
+    hb[..hlen].copy_from_slice(h_safe.as_bytes());
     let ts = now_s.max(1);
     critical_section::with(|cs| {
         let mut arr = LAN_PEERS.borrow(cs).borrow_mut();
@@ -1345,19 +1345,26 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
         t.uptime_secs
     );
     if t.env.connected {
-        let _ = write!(
-            out,
-            "# TYPE cyd_env_temp_c gauge\ncyd_env_temp_c {:.2}\n\
-             # TYPE cyd_env_pressure_hpa gauge\ncyd_env_pressure_hpa {:.2}\n\
-             # TYPE cyd_env_pressure_delta_3h_hpa gauge\ncyd_env_pressure_delta_3h_hpa {:.2}\n\
-             # TYPE cyd_env_qnh_hpa gauge\ncyd_env_qnh_hpa {:.2}\n\
-             # TYPE cyd_env_altitude_m gauge\ncyd_env_altitude_m {:.1}\n",
-            t.env.temp_c,
-            t.env.pressure_hpa,
-            t.env.pressure_delta_3h,
-            t.env.qnh_hpa,
-            t.env.altitude_m
-        );
+        if t.env.sensor.has_temp() {
+            let _ = write!(
+                out,
+                "# TYPE cyd_env_temp_c gauge\ncyd_env_temp_c {:.2}\n",
+                t.env.temp_c
+            );
+        }
+        if t.env.sensor.has_pressure() {
+            let _ = write!(
+                out,
+                "# TYPE cyd_env_pressure_hpa gauge\ncyd_env_pressure_hpa {:.2}\n\
+                 # TYPE cyd_env_pressure_delta_3h_hpa gauge\ncyd_env_pressure_delta_3h_hpa {:.2}\n\
+                 # TYPE cyd_env_qnh_hpa gauge\ncyd_env_qnh_hpa {:.2}\n\
+                 # TYPE cyd_env_altitude_m gauge\ncyd_env_altitude_m {:.1}\n",
+                t.env.pressure_hpa,
+                t.env.pressure_delta_3h,
+                t.env.qnh_hpa,
+                t.env.altitude_m
+            );
+        }
         if t.env.sensor.has_humidity() {
             let _ = write!(
                 out,
@@ -1373,6 +1380,20 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
                 "# TYPE cyd_env_gas_kohm gauge\ncyd_env_gas_kohm {:.1}\n\
                  # TYPE cyd_env_iaq gauge\ncyd_env_iaq {}\n",
                 t.env.gas_kohm, t.env.iaq_score
+            );
+        }
+        if t.env.sensor.has_co2() {
+            let _ = write!(
+                out,
+                "# TYPE cyd_env_co2_ppm gauge\ncyd_env_co2_ppm {}\n",
+                t.env.co2_ppm
+            );
+        }
+        if t.env.has_lux {
+            let _ = write!(
+                out,
+                "# TYPE cyd_env_lux gauge\ncyd_env_lux {:.1}\n",
+                t.env.lux
             );
         }
     }
@@ -1464,7 +1485,9 @@ fn build_diag_buf<F: Fn() -> WebTelemetry>(
     let _ = write_json_str(&mut f, &tel.last_crash);
     let _ = write!(
         f,
-        ",\"env_sensor\":\"{}\",\"env_addr\":{},\"env_sda\":{},\"env_scl\":{},\"i2c_addrs\":[",
+        ",\"sd_present\":{},\"sd_rows\":{},\"env_sensor\":\"{}\",\"env_addr\":{},\"env_sda\":{},\"env_scl\":{},\"i2c_addrs\":[",
+        crate::sdlog::SD_PRESENT.load(Ordering::Relaxed),
+        crate::sdlog::SD_ROWS_WRITTEN.load(Ordering::Relaxed),
         tel.env.sensor.as_str(),
         tel.env.i2c_addr,
         tel.env.sda_pin,
@@ -1639,14 +1662,15 @@ fn parse_pool_test_body<C: Fn() -> MinerConfig>(
     }))
 }
 
-/// Heap-boxed end-to-end pool TCP + Stratum (`mining.subscribe` + optional `mining.authorize`) probe
+/// Heap-boxed end-to-end pool TCP/TLS + Stratum (`mining.subscribe` + optional `mining.authorize`) probe
 /// so its socket/line buffers never bloat 4× `http_task` `.bss`.
 #[inline(never)]
 async fn probe_pool_stratum(
     stack: Stack<'static>,
     req: Box<PoolTestReq>,
 ) -> Result<PoolProbeRes, &'static str> {
-    let ip = crate::resolve_host(stack, req.host.as_str())
+    let (dial_host, use_tls) = crate::stratum::parse_stratum_host(req.host.as_str());
+    let ip = crate::resolve_host(stack, dial_host)
         .await
         .ok_or("dns failed")?;
     let mut trx = [0u8; 512];
@@ -1669,63 +1693,79 @@ async fn probe_pool_stratum(
         en2_size: 0,
     };
 
-    let want_auth = !req.user.is_empty();
-    let mut tx_msg: String<384> = String::new();
-    let tx_ok = embassy_time::with_timeout(Duration::from_secs(2), async {
-        crate::stratum::format_subscribe(1, &mut tx_msg);
-        tsock.write_all(tx_msg.as_bytes()).await?;
-        if want_auth {
-            let pw = if req.pass.is_empty() { "x" } else { req.pass.as_str() };
-            crate::stratum::format_authorize(2, req.user.as_str(), pw, &mut tx_msg);
-            if tx_msg.ends_with('\n') {
-                tsock.write_all(tx_msg.as_bytes()).await?;
+    async fn exchange_probe<S: embedded_io_async::Read + embedded_io_async::Write>(
+        io: &mut S,
+        req: &PoolTestReq,
+        res: &mut PoolProbeRes,
+    ) {
+        let want_auth = !req.user.is_empty();
+        let mut tx_msg: String<384> = String::new();
+        let tx_ok = embassy_time::with_timeout(Duration::from_secs(3), async {
+            crate::stratum::format_subscribe(1, &mut tx_msg);
+            io.write_all(tx_msg.as_bytes()).await?;
+            if want_auth {
+                let pw = if req.pass.is_empty() { "x" } else { req.pass.as_str() };
+                crate::stratum::format_authorize(2, req.user.as_str(), pw, &mut tx_msg);
+                if tx_msg.ends_with('\n') {
+                    io.write_all(tx_msg.as_bytes()).await?;
+                }
             }
-        }
-        tsock.flush().await
-    })
-    .await
-    .is_ok();
+            io.flush().await
+        })
+        .await
+        .is_ok();
 
-    if tx_ok {
-        // Stream newline-delimited replies while skipping oversized lines (e.g. >512 B `mining.notify`)
-        // so `id: 2` (`mining.authorize`) replies are never blocked by buffer exhaustion.
-        let mut rx_chunk = [0u8; 256];
-        let mut line_buf = [0u8; 512];
-        let mut line_len = 0usize;
-        let mut discarding = false;
-        let deadline = Instant::now() + Duration::from_millis(2800);
-        'read: while Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            match embassy_time::with_timeout(rem, tsock.read(&mut rx_chunk)).await {
-                Ok(Ok(n)) if n > 0 => {
-                    for &b in &rx_chunk[..n] {
-                        if b == b'\n' {
-                            if !discarding
-                                && line_len > 0
-                                && let Ok(s) = core::str::from_utf8(&line_buf[..line_len])
-                            {
-                                apply_probe_reply_line(s, &mut res);
-                                if res.stratum_ok && (!want_auth || res.got_auth_reply) {
-                                    break 'read;
+        if tx_ok {
+            let mut rx_chunk = [0u8; 256];
+            let mut line_buf = [0u8; 512];
+            let mut line_len = 0usize;
+            let mut discarding = false;
+            let deadline = Instant::now() + Duration::from_millis(2800);
+            'read: while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match embassy_time::with_timeout(rem, io.read(&mut rx_chunk)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        for &b in &rx_chunk[..n] {
+                            if b == b'\n' {
+                                if !discarding
+                                    && line_len > 0
+                                    && let Ok(s) = core::str::from_utf8(&line_buf[..line_len])
+                                {
+                                    apply_probe_reply_line(s, res);
+                                    if res.stratum_ok && (!want_auth || res.got_auth_reply) {
+                                        break 'read;
+                                    }
                                 }
-                            }
-                            line_len = 0;
-                            discarding = false;
-                        } else if !discarding {
-                            if line_len < line_buf.len() {
-                                line_buf[line_len] = b;
-                                line_len += 1;
-                            } else {
-                                discarding = true;
+                                line_len = 0;
+                                discarding = false;
+                            } else if !discarding {
+                                if line_len < line_buf.len() {
+                                    line_buf[line_len] = b;
+                                    line_len += 1;
+                                } else {
+                                    discarding = true;
+                                }
                             }
                         }
                     }
+                    _ => break,
                 }
-                _ => break,
             }
         }
     }
-    tsock.abort();
+
+    if use_tls {
+        let _gate = crate::TLS_GATE.lock().await;
+        let _tls_act = crate::TlsActiveGuard::enter();
+        let (mut tls_rx, mut tls_tx) = crate::https::alloc_tls_bufs().ok_or("low heap for tls")?;
+        let mut tls = crate::https::open_tls(tsock, dial_host, &mut tls_rx, &mut tls_tx, 6)
+            .await
+            .map_err(|_| "tls handshake failed")?;
+        exchange_probe(&mut tls, &req, &mut res).await;
+    } else {
+        exchange_probe(&mut tsock, &req, &mut res).await;
+        tsock.abort();
+    }
     Ok(res)
 }
 
@@ -1839,7 +1879,7 @@ async fn write_http_response_inner(
 ) {
     let no_body_status = status.starts_with("204 ") || status.starts_with("304 ");
     {
-        let mut hdr: String<240> = String::new();
+        let mut hdr: String<320> = String::new();
         let enc = if gzip {
             "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
         } else {
@@ -2138,7 +2178,9 @@ where
                         | "/connecttest.txt"
                         | "/fwlink"
                 ))
-                || (matches!(method, "GET" | "HEAD") && matches!(path, "/api/config" | "/api/logs"));
+                || (matches!(method, "GET" | "HEAD")
+                    && (matches!(path, "/api/config" | "/api/logs")
+                        || (path == "/api/diag" && query_scan)));
             if protected {
                 let (auth_required, auth_ok) = {
                     let c = get_cfg();
@@ -2605,8 +2647,8 @@ where
                     .await;
                 }
                 ("GET", "/api/diag") => {
-                    let addrs = if query_scan && !is_head {
-                        crate::env::run_i2c_diag_scan().await
+                    let addrs = if query_scan && !is_head && get_ota_progress().is_none() {
+                        Box::pin(crate::env::run_i2c_diag_scan()).await
                     } else {
                         crate::env::read_i2c_scan_addrs()
                     };
@@ -2621,7 +2663,11 @@ where
                     .await;
                 }
                 ("POST", "/api/diag/i2c_scan") => {
-                    let addrs = crate::env::run_i2c_diag_scan().await;
+                    let addrs = if get_ota_progress().is_none() {
+                        Box::pin(crate::env::run_i2c_diag_scan()).await
+                    } else {
+                        crate::env::read_i2c_scan_addrs()
+                    };
                     let n = build_diag_buf(&get_tel, &addrs, &mut io_buf);
                     write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
                 }
@@ -2641,7 +2687,16 @@ where
                     .await;
                 }
                 ("POST", "/api/alert/test") => {
-                    if get_cfg().alert_url.is_empty() {
+                    if ap_mode_now {
+                        reply_json_err(
+                            &mut sock,
+                            false,
+                            "alerts unavailable in AP mode",
+                            true,
+                            &mut io_buf,
+                        )
+                        .await;
+                    } else if get_cfg().alert_url.is_empty() {
                         reply_json_err(
                             &mut sock,
                             false,
@@ -2650,13 +2705,20 @@ where
                             &mut io_buf,
                         )
                         .await;
-                    } else {
-                        let _ = on_action(WebAction::TestAlert);
+                    } else if on_action(WebAction::TestAlert) {
                         write_http_response(
                             &mut sock,
                             "200 OK",
                             "application/json",
                             b"{\"ok\":true}",
+                        )
+                        .await;
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "503 Service Unavailable",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"alert queue full\"}",
                         )
                         .await;
                     }

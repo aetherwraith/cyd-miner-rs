@@ -15,8 +15,15 @@ use log::{info, warn};
 
 static MQTT_CONNECTED: AtomicBool = AtomicBool::new(false);
 static MQTT_GOODBYE_SIG: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-static MQTT_EVENT_QUEUE: Channel<CriticalSectionRawMutex, (String<24>, String<96>), 4> =
-    Channel::new();
+static MQTT_EVENT_QUEUE: Channel<
+    CriticalSectionRawMutex,
+    alloc::boxed::Box<(String<24>, String<96>)>,
+    4,
+> = Channel::new();
+
+pub fn is_mqtt_connected() -> bool {
+    MQTT_CONNECTED.load(Ordering::Acquire)
+}
 
 /// Signal the MQTT client to publish `offline` + clean `DISCONNECT` before rebooting.
 pub fn signal_mqtt_goodbye() {
@@ -28,7 +35,10 @@ pub fn signal_mqtt_goodbye() {
 /// Queue an immediate non-retained `{base_topic}/event` JSON pulse (dropped if MQTT isn't connected).
 pub fn queue_mqtt_event(event: &str, detail: &str) {
     if MQTT_CONNECTED.load(Ordering::Acquire) {
-        let _ = MQTT_EVENT_QUEUE.try_send((crate::hstr(event), crate::hstr(detail)));
+        let _ = MQTT_EVENT_QUEUE.try_send(alloc::boxed::Box::new((
+            crate::hstr(event),
+            crate::hstr(detail),
+        )));
     }
 }
 
@@ -36,7 +46,32 @@ struct MqttConnGuard;
 impl Drop for MqttConnGuard {
     fn drop(&mut self) {
         MQTT_CONNECTED.store(false, Ordering::Release);
+        while MQTT_EVENT_QUEUE.try_receive().is_ok() {}
     }
+}
+
+async fn publish_mqtt_event(
+    sock: &mut TcpSocket<'_>,
+    base_topic: &str,
+    ev: &str,
+    detail: &str,
+    topic_buf: &mut String<80>,
+    payload_buf: &mut String<704>,
+) -> bool {
+    topic_buf.clear();
+    if write!(topic_buf, "{}/event", base_topic).is_err() {
+        return true;
+    }
+    payload_buf.clear();
+    let ok = payload_buf.push_str("{\"event\":").is_ok()
+        && crate::write_json_str(payload_buf, ev).is_ok()
+        && payload_buf.push_str(",\"detail\":").is_ok()
+        && crate::write_json_str(payload_buf, detail).is_ok()
+        && write!(payload_buf, ",\"uptime_s\":{}}}", Instant::now().as_secs()).is_ok();
+    if !ok {
+        return true;
+    }
+    stream_publish(sock, topic_buf, payload_buf.as_bytes(), false).await
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -213,8 +248,11 @@ const HA_ENTITIES: &[HaEntity] = &[
     ("button", "reboot", "Reboot", "", "", "restart", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"reboot\""),
 ];
 
-const HA_ENV_BASIC_ENTITIES: &[HaEntity] = &[
+const HA_ENV_TEMP_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_temp_c", "Room Temperature", "{{ value_json.env_temp_c | default(none) }}", "°C", "temperature", "measurement", ""),
+];
+
+const HA_ENV_PRESS_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_pressure", "Barometric Pressure", "{{ value_json.env_pressure_hpa | default(none) }}", "hPa", "atmospheric_pressure", "measurement", ""),
     ("sensor", "env_altitude", "Pressure Altitude", "{{ value_json.env_altitude_m | default(none) }}", "m", "", "measurement", ""),
 ];
@@ -230,16 +268,33 @@ const HA_ENV_GAS_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_iaq", "Air Quality Score", "{{ value_json.env_iaq | default(none) }}", "", "", "measurement", ""),
 ];
 
+const HA_ENV_CO2_ENTITIES: &[HaEntity] = &[
+    ("sensor", "env_co2", "CO2 Concentration", "{{ value_json.env_co2_ppm | default(none) }}", "ppm", "carbon_dioxide", "measurement", ""),
+];
+
+const HA_ENV_LUX_ENTITIES: &[HaEntity] = &[
+    ("sensor", "env_lux", "Ambient Light", "{{ value_json.env_lux | default(none) }}", "lx", "illuminance", "measurement", ""),
+];
+
+#[allow(clippy::too_many_arguments)]
 async fn publish_ha_env_entities(
     sock: &mut TcpSocket<'_>,
     node_id: &str,
     base_topic: &str,
     ip_str: &str,
     kind: crate::env::SensorKind,
+    has_lux: bool,
     topic_buf: &mut String<80>,
     payload_buf: &mut String<704>,
 ) -> bool {
-    if !publish_ha_entities(sock, node_id, base_topic, ip_str, HA_ENV_BASIC_ENTITIES, topic_buf, payload_buf).await {
+    if kind.has_temp()
+        && !publish_ha_entities(sock, node_id, base_topic, ip_str, HA_ENV_TEMP_ENTITIES, topic_buf, payload_buf).await
+    {
+        return false;
+    }
+    if kind.has_pressure()
+        && !publish_ha_entities(sock, node_id, base_topic, ip_str, HA_ENV_PRESS_ENTITIES, topic_buf, payload_buf).await
+    {
         return false;
     }
     if kind.has_humidity()
@@ -249,6 +304,16 @@ async fn publish_ha_env_entities(
     }
     if kind.has_gas()
         && !publish_ha_entities(sock, node_id, base_topic, ip_str, HA_ENV_GAS_ENTITIES, topic_buf, payload_buf).await
+    {
+        return false;
+    }
+    if kind.has_co2()
+        && !publish_ha_entities(sock, node_id, base_topic, ip_str, HA_ENV_CO2_ENTITIES, topic_buf, payload_buf).await
+    {
+        return false;
+    }
+    if has_lux
+        && !publish_ha_entities(sock, node_id, base_topic, ip_str, HA_ENV_LUX_ENTITIES, topic_buf, payload_buf).await
     {
         return false;
     }
@@ -264,7 +329,7 @@ async fn publish_ha_entities(
     topic_buf: &mut String<80>,
     payload_buf: &mut String<704>,
 ) -> bool {
-    for &(comp, key, label, tmpl, unit, dev_cls, st_cls, extra) in entities {
+    for (idx, &(comp, key, label, tmpl, unit, dev_cls, st_cls, extra)) in entities.iter().enumerate() {
         topic_buf.clear();
         if write!(topic_buf, "homeassistant/{}/{}/{}/config", comp, node_id, key).is_err() {
             warn!("MQTT HA topic overflow for {}", key);
@@ -313,6 +378,10 @@ async fn publish_ha_entities(
         }
         if !stream_publish(sock, topic_buf, payload_buf.as_bytes(), true).await {
             return false;
+        }
+        if idx % 4 == 3 {
+            let _ = sock.flush().await;
+            embassy_futures::yield_now().await;
         }
     }
     true
@@ -491,7 +560,7 @@ where
     {
         return true;
     }
-    let mut published_env_kind = crate::env::SensorKind::None;
+    let mut published_env: (crate::env::SensorKind, bool) = (crate::env::SensorKind::None, false);
 
     topic_buf.clear();
     let _ = write!(topic_buf, "{}/cmd", base_topic);
@@ -533,21 +602,22 @@ where
             last_pub = Some(Instant::now());
             // Dynamically publish HA env discovery as soon as an I2C sensor reports connected
             // (prevents boot-race omission on fast static-IP LANs).
-            let cur_env_kind = {
+            let cur_env = {
                 let t = get_tel();
                 if t.env.connected {
-                    t.env.sensor
+                    (t.env.sensor, t.env.has_lux)
                 } else {
-                    crate::env::SensorKind::None
+                    (crate::env::SensorKind::None, false)
                 }
             };
-            if cur_env_kind != crate::env::SensorKind::None && cur_env_kind != published_env_kind {
+            if (cur_env.0 != crate::env::SensorKind::None || cur_env.1) && cur_env != published_env {
                 if !publish_ha_env_entities(
                     &mut sock,
                     host_name,
                     base_topic,
                     ip_buf.as_str(),
-                    cur_env_kind,
+                    cur_env.0,
+                    cur_env.1,
                     &mut topic_buf,
                     &mut payload_buf,
                 )
@@ -555,7 +625,7 @@ where
                 {
                     break;
                 }
-                published_env_kind = cur_env_kind;
+                published_env = cur_env;
             }
             topic_buf.clear();
             let _ = write!(topic_buf, "{}/state", base_topic);
@@ -589,12 +659,17 @@ where
                 )
                 .is_ok();
                 if ok && tel.env.connected {
-                    ok = write!(
-                        payload_buf,
-                        ",\"env_temp_c\":{:.2},\"env_pressure_hpa\":{:.2},\"env_altitude_m\":{:.1}",
-                        tel.env.temp_c, tel.env.pressure_hpa, tel.env.altitude_m
-                    )
-                    .is_ok();
+                    if tel.env.sensor.has_temp() {
+                        ok = write!(payload_buf, ",\"env_temp_c\":{:.2}", tel.env.temp_c).is_ok();
+                    }
+                    if ok && tel.env.sensor.has_pressure() {
+                        ok = write!(
+                            payload_buf,
+                            ",\"env_pressure_hpa\":{:.2},\"env_altitude_m\":{:.1}",
+                            tel.env.pressure_hpa, tel.env.altitude_m
+                        )
+                        .is_ok();
+                    }
                     if ok && tel.env.sensor.has_humidity() {
                         let comf = crate::env::comfort_desc(
                             tel.env.temp_c,
@@ -616,6 +691,12 @@ where
                         )
                         .is_ok();
                     }
+                    if ok && tel.env.sensor.has_co2() {
+                        ok = write!(payload_buf, ",\"env_co2_ppm\":{}", tel.env.co2_ppm).is_ok();
+                    }
+                    if ok && tel.env.has_lux {
+                        ok = write!(payload_buf, ",\"env_lux\":{:.1}", tel.env.lux).is_ok();
+                    }
                 }
                 ok && payload_buf.push('}').is_ok()
             };
@@ -634,16 +715,9 @@ where
         }
 
         // Drain any pending instant non-retained MQTT events (`{base_topic}/event`).
-        while let Ok((ev, detail)) = MQTT_EVENT_QUEUE.try_receive() {
-            topic_buf.clear();
-            let _ = write!(topic_buf, "{}/event", base_topic);
-            payload_buf.clear();
-            let _ = payload_buf.push_str("{\"event\":");
-            let _ = crate::write_json_str(&mut payload_buf, &ev);
-            let _ = payload_buf.push_str(",\"detail\":");
-            let _ = crate::write_json_str(&mut payload_buf, &detail);
-            let _ = write!(payload_buf, ",\"uptime_s\":{}}}", Instant::now().as_secs());
-            if !stream_publish(&mut sock, &topic_buf, payload_buf.as_bytes(), false).await {
+        while let Ok(item) = MQTT_EVENT_QUEUE.try_receive() {
+            let (ev, detail) = *item;
+            if !publish_mqtt_event(&mut sock, base_topic, &ev, &detail, &mut topic_buf, &mut payload_buf).await {
                 return true;
             }
         }
@@ -674,16 +748,9 @@ where
                 let _ = sock.flush().await;
                 break;
             }
-            embassy_futures::select::Either3::Second((ev, detail)) => {
-                topic_buf.clear();
-                let _ = write!(topic_buf, "{}/event", base_topic);
-                payload_buf.clear();
-                let _ = payload_buf.push_str("{\"event\":");
-                let _ = crate::write_json_str(&mut payload_buf, &ev);
-                let _ = payload_buf.push_str(",\"detail\":");
-                let _ = crate::write_json_str(&mut payload_buf, &detail);
-                let _ = write!(payload_buf, ",\"uptime_s\":{}}}", Instant::now().as_secs());
-                if !stream_publish(&mut sock, &topic_buf, payload_buf.as_bytes(), false).await {
+            embassy_futures::select::Either3::Second(item) => {
+                let (ev, detail) = *item;
+                if !publish_mqtt_event(&mut sock, base_topic, &ev, &detail, &mut topic_buf, &mut payload_buf).await {
                     break;
                 }
             }
@@ -822,7 +889,7 @@ where
                     {
                         break;
                     }
-                    published_env_kind = crate::env::SensorKind::None;
+                    published_env = (crate::env::SensorKind::None, false);
                     last_pub = None;
                 }
             }

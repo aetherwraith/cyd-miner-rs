@@ -101,76 +101,55 @@ pub fn parse_app_desc(first_sector: &[u8]) -> Option<(String<32>, String<16>)> {
     Some((crate::hstr(ver), crate::hstr(date)))
 }
 
-/// Read the inactive OTA partition's `esp_app_desc_t` version and build date (called on boot before Core 1 starts).
-pub fn read_alt_slot_meta(flash: &mut Flash<'_, Blocking>) -> AltSlotMeta {
+/// Validate booted OTA slot (`PendingVerify` -> `Valid`) AND read inactive slot `esp_app_desc_t`
+/// in a single partition-table pass (saves 3 KB boot stack vs calling two separate readers).
+#[inline(never)]
+pub fn init_ota_on_boot(flash: &mut Flash<'_, Blocking>) -> (bool, &'static str, AltSlotMeta) {
     let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let next_slot = {
+    let (slot, next_slot_opt) = {
         let Ok(mut ota) = OtaUpdater::new(flash, &mut pt_buf) else {
-            return AltSlotMeta::default();
+            return (false, "factory", AltSlotMeta::default());
         };
-        let Ok((_region, next_slot)) = ota.next_partition() else {
-            return AltSlotMeta::default();
+        if let Ok(OtaImageState::PendingVerify) = ota.current_ota_state()
+            && ota.set_current_ota_state(OtaImageState::Valid).is_ok()
+        {
+            info!("OTA: marked newly booted partition as Valid");
+        }
+        let slot = match ota.selected_partition() {
+            Ok(AppPartitionSubType::Ota0) => "ota_0",
+            Ok(AppPartitionSubType::Ota1) => "ota_1",
+            _ => "ota",
         };
-        next_slot
+        let next = ota.next_partition().ok().map(|(_, s)| s);
+        (slot, next)
     };
-    let slot_name = match next_slot {
+    let Some(next_slot) = next_slot_opt else {
+        return (true, slot, AltSlotMeta::default());
+    };
+    let alt_slot = match next_slot {
         AppPartitionSubType::Ota0 => "ota_0",
         AppPartitionSubType::Ota1 => "ota_1",
         _ => "ota",
     };
-    let Ok(pt) = read_partition_table(flash, &mut pt_buf) else {
-        return AltSlotMeta {
-            slot: slot_name,
-            ..Default::default()
-        };
+    let mut meta = AltSlotMeta {
+        slot: alt_slot,
+        ..Default::default()
     };
-    let Some(entry) = pt.find_partition(PartitionType::App(next_slot)).ok().flatten() else {
-        return AltSlotMeta {
-            slot: slot_name,
-            ..Default::default()
-        };
-    };
-    let mut hdr_words = [0u32; 64]; // 256 bytes
-    if flash.read(entry.offset(), &mut hdr_words).is_err() {
-        return AltSlotMeta {
-            slot: slot_name,
-            ..Default::default()
-        };
-    }
-    let hdr_bytes = unsafe { core::slice::from_raw_parts(hdr_words.as_ptr().cast::<u8>(), 256) };
-    if let Some((version, build_date)) = parse_app_desc(hdr_bytes) {
-        AltSlotMeta {
-            slot: slot_name,
-            version,
-            build_date,
-            valid: true,
-        }
-    } else {
-        AltSlotMeta {
-            slot: slot_name,
-            ..Default::default()
-        }
-    }
-}
-
-/// Check partition table on boot; returns `(has_dual_ota, slot_name)`.
-/// If the booted slot is `PendingVerify`, marks it `Valid` so it won't roll back.
-pub fn validate_ota_on_boot(flash: &mut Flash<'_, Blocking>) -> (bool, &'static str) {
-    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let Ok(mut ota) = OtaUpdater::new(flash, &mut pt_buf) else {
-        return (false, "factory");
-    };
-    if let Ok(OtaImageState::PendingVerify) = ota.current_ota_state()
-        && ota.set_current_ota_state(OtaImageState::Valid).is_ok()
+    if let Ok(pt) = read_partition_table(flash, &mut pt_buf)
+        && let Some(entry) = pt.find_partition(PartitionType::App(next_slot)).ok().flatten()
     {
-        info!("OTA: marked newly booted partition as Valid");
+        let mut hdr_words = [0u32; 64]; // 256 bytes
+        if flash.read(entry.offset(), &mut hdr_words).is_ok() {
+            let hdr_bytes =
+                unsafe { core::slice::from_raw_parts(hdr_words.as_ptr().cast::<u8>(), 256) };
+            if let Some((version, build_date)) = parse_app_desc(hdr_bytes) {
+                meta.version = version;
+                meta.build_date = build_date;
+                meta.valid = true;
+            }
+        }
     }
-    let slot = match ota.selected_partition() {
-        Ok(AppPartitionSubType::Ota0) => "ota_0",
-        Ok(AppPartitionSubType::Ota1) => "ota_1",
-        _ => "ota",
-    };
-    (true, slot)
+    (true, slot, meta)
 }
 
 /// Stream a `POST /update` firmware upload (either `multipart/form-data` or raw `.bin`)
