@@ -44,8 +44,10 @@ Connect any supported 3.3 V I²C breakout to the CYD's `GPIO22` and `GPIO27` exp
 | **Bosch `BME280`** | `0x76`, `0x77` (chip ID `0x60`) | Temp, Humidity, Pressure, Altitude | Forced-mode sampling (low self-heating), dew point, absolute humidity, comfort rating, 3h trend |
 | **Bosch `BMP280`** | `0x76`, `0x77` (chip ID `0x58`) | Temp, Pressure, Altitude | Forced-mode sampling, 3h barometric trend & weather forecast |
 | **Sensirion `SHT4x`** (`SHT40`/`41`/`45`) | `0x44`, `0x45` | Temp, Humidity | High-precision single-shot with Sensirion CRC-8 verification (`0x31`/`0xFF`), dew point & comfort rating |
+| **Aosong `AHT20` / `AHT21`** | `0x38` | Temp, Humidity | Single-shot 20-bit temp & RH with CRC-8 verification (`0x31`/`0xFF`), dew point & comfort rating |
 | **Sensirion `SCD4x`** (`SCD40`/`41`) | `0x62` | True CO₂ (`ppm`), Temp, Humidity | Periodic 5 s measurement with CRC-8 verification and `FRESH`/`GOOD`/`STUFFY`/`VENTILATE` ratings |
 | **ROHM `BH1750`** | `0x23`, `0x5C` | Ambient Light (`lux`) | Works **standalone** OR as a **companion** alongside any primary sensor above; drives smooth `8%..80%` lux auto-brightness when `auto_brightness` is enabled |
+| **TI `INA219` / `INA226`** | `0x40`–`0x45` | Bus Voltage (`V`), Current (`mA`), Power (`W`), Efficiency (`KH/s/W`) | Works **standalone** OR as a **companion** (skips any `SHT4x`-claimed `0x44`/`0x45`); configurable `ina_shunt_mohm` (`1..5000 mΩ`, default `100 mΩ`) |
 
 ### Temperature Calibration & Self-Heating Compensation
 - **Active offset (`env_temp_offset`)**: Applied when mining is active (use the Web UI **Calibrate Temp** helper to compute `actual - raw` in one click).
@@ -60,13 +62,13 @@ Connect any supported 3.3 V I²C breakout to the CYD's `GPIO22` and `GPIO27` exp
 Insert a **FAT32-formatted** SDHC/SDXC microSD card into the CYD slot before powering on.
 
 - On boot, `sdlog.rs` probes `SPI3` (`CS=5`, `SCK=18`, `MISO=19`, `MOSI=23`) once. If no card is present, the task exits immediately with **0 B heap and 0% CPU overhead**.
-- When a FAT32 card is detected, telemetry is appended to **`/CYDLOG.CSV`** every **60 seconds** (with sector/directory size updates flushed after each row):
+- When a FAT32 card is detected, telemetry is appended to **`/CYDLOG.CSV`** every **60 seconds** with multi-cluster FAT32 allocation, FSInfo updates, power-loss tail-cluster recovery, and automatic 16 MiB cap/rotation:
 
 ```csv
-uptime_s,utc_epoch,rate_khs,hw_khs,sw_khs,shares_ok,shares_rej,best_diff,temp_c,env_temp_c,env_hum,env_press_hpa,env_co2_ppm,env_lux
+uptime_s,utc_epoch,rate_khs,hw_khs,sw_khs,shares_ok,shares_rej,best_diff,temp_c,env_temp_c,env_hum,env_press_hpa,env_co2_ppm,env_lux,pwr_v,pwr_ma,pwr_w
 ```
 
-- Card presence (`sd_present`) and rows written (`sd_rows`) are reported in `GET /api/diag` and the Web UI Diagnostics drawer.
+- Card presence (`sd_present`), rows written (`sd_rows`), and file size (`sd_bytes`) are reported in `GET /api/diag`; download or truncate via `GET /api/sd/csv` and `POST /api/sd/clear` (or the Diagnostics drawer buttons).
 
 ---
 

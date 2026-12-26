@@ -116,6 +116,9 @@ pub struct MinerConfig {
     pub ota_hmac_key: String<32>,
     pub dac_chime: bool,
     pub local_only_chain: bool,
+    pub night_clock: bool,
+    pub st7789: bool,
+    pub ina_shunt_mohm: u16,
 }
 
 impl Default for MinerConfig {
@@ -198,6 +201,9 @@ impl Default for MinerConfig {
             ota_hmac_key: String::new(),
             dac_chime: false,
             local_only_chain: false,
+            night_clock: false,
+            st7789: false,
+            ina_shunt_mohm: 100,
         }
     }
 }
@@ -588,6 +594,9 @@ impl MinerConfig {
                 "ota_hmac_key" => cfg.ota_hmac_key = json_val_str(raw, false)?,
                 "dac_chime" => cfg.dac_chime = json_val_bool(raw)?,
                 "local_only_chain" => cfg.local_only_chain = json_val_bool(raw)?,
+                "night_clock" => cfg.night_clock = json_val_bool(raw)?,
+                "st7789" => cfg.st7789 = json_val_bool(raw)?,
+                "ina_shunt_mohm" => cfg.ina_shunt_mohm = json_val_num::<u16>(raw)?.clamp(1, 5000),
                 _ => {}
             }
             Ok(())
@@ -722,7 +731,7 @@ impl MinerConfig {
         };
         write!(
             out,
-            ",\"env_temp_offset\":{:.2},\"env_idle_offset\":{:.2},\"env_temp_limit\":{:.1},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{},\"night_start_mins\":{},\"night_end_mins\":{},\"ota_require_sha256\":{},\"mine_start_mins\":{},\"mine_end_mins\":{},\"dac_chime\":{},\"local_only_chain\":{}",
+            ",\"env_temp_offset\":{:.2},\"env_idle_offset\":{:.2},\"env_temp_limit\":{:.1},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{},\"night_start_mins\":{},\"night_end_mins\":{},\"ota_require_sha256\":{},\"mine_start_mins\":{},\"mine_end_mins\":{},\"dac_chime\":{},\"local_only_chain\":{},\"night_clock\":{},\"st7789\":{},\"ina_shunt_mohm\":{}",
             env_off,
             env_idle_off,
             env_tlim,
@@ -738,7 +747,10 @@ impl MinerConfig {
             self.mine_start_mins,
             self.mine_end_mins,
             self.dac_chime,
-            self.local_only_chain
+            self.local_only_chain,
+            self.night_clock,
+            self.st7789,
+            self.ina_shunt_mohm.clamp(1, 5000)
         )?;
         w_str(out, false, "chain_api_url", &self.chain_api_url)?;
         w_str(out, false, "alert_url", &self.alert_url)?;

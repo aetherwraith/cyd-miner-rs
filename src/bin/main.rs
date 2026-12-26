@@ -64,10 +64,38 @@ use esp_radio::wifi::{Interface, WifiController};
 use heapless::String;
 use log::{info, warn};
 use mipidsi::Builder;
-use mipidsi::dcs::{InterfaceExt, SetInvertMode};
+use mipidsi::dcs::{InterfaceExt, SetAddressMode, SetInvertMode};
 use mipidsi::interface::SpiInterface;
-use mipidsi::models::ILI9341Rgb565;
-use mipidsi::options::{ColorInversion, ColorOrder, Orientation};
+use mipidsi::models::{ILI9341Rgb565, Model, ST7789};
+use mipidsi::options::{ColorInversion, ColorOrder, ModelOptions, Orientation};
+
+/// Runtime-selectable CYD display driver (`ILI9341` default or `ST7789` for dual-USB CYD boards)
+/// with a single concrete `mipidsi::Display` type (zero draw-code duplication / flash bloat).
+enum CydPanel {
+    Ili9341(ILI9341Rgb565),
+    St7789(ST7789),
+}
+
+impl Model for CydPanel {
+    type ColorFormat = embedded_graphics::pixelcolor::Rgb565;
+    const FRAMEBUFFER_SIZE: (u16, u16) = (240, 320);
+
+    fn init<DELAY, DI>(
+        &mut self,
+        di: &mut DI,
+        delay: &mut DELAY,
+        options: &ModelOptions,
+    ) -> Result<SetAddressMode, DI::Error>
+    where
+        DELAY: embedded_hal::delay::DelayNs,
+        DI: mipidsi::interface::Interface,
+    {
+        match self {
+            Self::Ili9341(m) => m.init(di, delay, options),
+            Self::St7789(m) => m.init(di, delay, options),
+        }
+    }
+}
 
 use net_tasks::{
     ap_dhcp_task, captive_dns_task, chain_task, env_task, http_task, mdns_task, mqtt_task,
@@ -462,22 +490,24 @@ fn xtensa_nop_pause() {
     }
 }
 
-/// Wait briefly for any in-flight `env_task` I2C transaction to finish before `software_reset()`,
-/// preventing a mid-transfer reset from stranding BME68x/BME280/BMP280 SDA low.
+/// Wait briefly for any in-flight `env_task` I2C or `sd_task` SPI3 transaction to finish before
+/// `software_reset()`, preventing stranded I2C lines or mid-write FAT32 corruption.
 #[inline(never)]
 async fn quiesce_env_i2c() {
-    for _ in 0..25 {
-        if !cyd_miner_rs::env::ENV_I2C_BUSY.load(Ordering::Acquire) {
+    for _ in 0..40 {
+        if !cyd_miner_rs::env::ENV_I2C_BUSY.load(Ordering::Acquire)
+            && !cyd_miner_rs::sdlog::SD_BUSY.load(Ordering::Acquire)
+        {
             break;
         }
-        Timer::after(Duration::from_millis(1)).await;
+        Timer::after(Duration::from_millis(2)).await;
     }
 }
 
 #[allow(clippy::large_stack_frames)]
 #[inline(never)]
 fn redraw_active_ui<DI>(
-    display: &mut mipidsi::Display<DI, ILI9341Rgb565, mipidsi::NoResetPin>,
+    display: &mut mipidsi::Display<DI, CydPanel, mipidsi::NoResetPin>,
     snap: &UiSnapshot,
     prev_snap: &mut Option<alloc::boxed::Box<UiSnapshot>>,
     screen_on: bool,
@@ -499,11 +529,11 @@ fn redraw_active_ui<DI>(
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn ensure_screen_awake<'a, DI, CH>(
-    display: &mut mipidsi::Display<DI, ILI9341Rgb565, mipidsi::NoResetPin>,
+    display: &mut mipidsi::Display<DI, CydPanel, mipidsi::NoResetPin>,
     delay: &mut Delay,
     bl_ch: &mut CH,
     cfg: &MinerConfig,
-    snap: &UiSnapshot,
+    snap: &mut UiSnapshot,
     prev_snap: &mut Option<alloc::boxed::Box<UiSnapshot>>,
     screen_on: &mut bool,
     last_activity: &mut Instant,
@@ -518,6 +548,7 @@ fn ensure_screen_awake<'a, DI, CH>(
     CH: ChannelIFace<'a, LowSpeed>,
 {
     *screen_on = true;
+    snap.night_clock_active = false;
     *last_activity = now;
     *last_cycle = now;
     let wake_floor = cfg.brightness.clamp(1, 25);
@@ -534,7 +565,7 @@ fn ensure_screen_awake<'a, DI, CH>(
 
 #[inline(never)]
 fn sleep_screen<'a, DI, CH>(
-    display: &mut mipidsi::Display<DI, ILI9341Rgb565, mipidsi::NoResetPin>,
+    display: &mut mipidsi::Display<DI, CydPanel, mipidsi::NoResetPin>,
     delay: &mut Delay,
     bl_ch: &mut CH,
     screen_on: &mut bool,
@@ -683,13 +714,14 @@ async fn main(spawner: Spawner) -> ! {
     }
     let _ = ch_r.set_duty(60); // Boot red pulse
 
-    // Display SPI2 with DMA
+    // Display SPI2 with DMA (cap at 40 MHz for ST7789 dual-USB CYDs; 60 MHz for ILI9341)
     let dma_rx_buf = dma_rx_buffer!(32).expect("DMA rx buf");
     let dma_tx_buf = dma_tx_buffer!(512).expect("DMA tx buf");
+    let spi_mhz = if cfg.st7789 { 40 } else { 60 };
     let spi = Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
-            .with_frequency(Rate::from_mhz(60))
+            .with_frequency(Rate::from_mhz(spi_mhz))
             .with_mode(Mode::_0),
     )
     .expect("SPI2 init")
@@ -706,7 +738,12 @@ async fn main(spawner: Spawner) -> ! {
     let mut di_buf = [0u8; 512];
     let di = SpiInterface::new(spi_dev, dc, &mut di_buf);
     let mut delay = Delay::new();
-    let mut display = Builder::new(ILI9341Rgb565, di)
+    let panel = if cfg.st7789 {
+        CydPanel::St7789(ST7789)
+    } else {
+        CydPanel::Ili9341(ILI9341Rgb565)
+    };
+    let mut display = Builder::new(panel, di)
         .orientation(Orientation::new().rotate(disp_rotation(cfg.flip_display)))
         .color_order(ColorOrder::Rgb)
         .invert_colors(if cfg.invert_colors {
@@ -716,7 +753,7 @@ async fn main(spawner: Spawner) -> ! {
         })
         .display_size(240, 320)
         .init(&mut delay)
-        .expect("ILI9341 init");
+        .expect("CYD display init");
 
     // Onboard LDR on GPIO34 (ADC1) for automatic ambient-light backlight
     let mut adc1_cfg = AdcConfig::new();
@@ -1133,7 +1170,7 @@ async fn main(spawner: Spawner) -> ! {
         {
             Timer::after(Duration::from_millis(8)).await;
             SW_HASHES.load(Ordering::Relaxed)
-        } else if cyd_miner_rs::TLS_ACTIVE.load(Ordering::Acquire)
+        } else if cyd_miner_rs::tls_active()
             || OTA_ACTIVE.load(Ordering::Acquire)
         {
             Timer::after(Duration::from_millis(4)).await;
@@ -1433,13 +1470,17 @@ async fn main(spawner: Spawner) -> ! {
 
         // MQTT / Web remote screen command
         match SCREEN_CMD.swap(0, Ordering::AcqRel) {
-            1 if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 => {
+            1 if !screen_on
+                || display.is_sleeping()
+                || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0
+                || snap.night_clock_active =>
+            {
                 ensure_screen_awake(
                     &mut display,
                     &mut delay,
                     &mut bl_ch,
                     &cfg,
-                    &snap,
+                    &mut snap,
                     &mut prev_snap,
                     &mut screen_on,
                     &mut last_activity,
@@ -1462,13 +1503,17 @@ async fn main(spawner: Spawner) -> ! {
             cal_step = 1;
             cal_raw_cur = None;
             cal_started = now;
-            if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+            if !screen_on
+                || display.is_sleeping()
+                || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0
+                || snap.night_clock_active
+            {
                 ensure_screen_awake(
                     &mut display,
                     &mut delay,
                     &mut bl_ch,
                     &cfg,
-                    &snap,
+                    &mut snap,
                     &mut prev_snap,
                     &mut screen_on,
                     &mut last_activity,
@@ -1640,13 +1685,17 @@ async fn main(spawner: Spawner) -> ! {
                 && now.saturating_duration_since(last_btn_press) >= Duration::from_millis(200)
             {
                 last_btn_press = now;
-                if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                if !screen_on
+                    || display.is_sleeping()
+                    || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0
+                    || snap.night_clock_active
+                {
                     ensure_screen_awake(
                         &mut display,
                         &mut delay,
                         &mut bl_ch,
                         &cfg,
-                        &snap,
+                        &mut snap,
                         &mut prev_snap,
                         &mut screen_on,
                         &mut last_activity,
@@ -1716,14 +1765,18 @@ async fn main(spawner: Spawner) -> ! {
                 touch_last_seen = now;
                 if touch_long_fired && touch_down_at.is_some() {
                     // Wait for finger lift after completed long-press (prevents immediate wake after long-press sleep)
-                } else if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+                } else if !screen_on
+                    || display.is_sleeping()
+                    || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0
+                    || snap.night_clock_active
+                {
                     last_activity = now;
                     ensure_screen_awake(
                         &mut display,
                         &mut delay,
                         &mut bl_ch,
                         &cfg,
-                        &snap,
+                        &mut snap,
                         &mut prev_snap,
                         &mut screen_on,
                         &mut last_activity,
@@ -1739,6 +1792,9 @@ async fn main(spawner: Spawner) -> ! {
                     touch_long_fired = true;
                 } else if touch_down_at.is_none() {
                     last_activity = now;
+                    if night_wake_until.is_some() {
+                        night_wake_until = Some(now + Duration::from_secs(60));
+                    }
                     touch_down_at = Some(now);
                     touch_down_pos = (tx, ty);
                     touch_long_fired = false;
@@ -1941,13 +1997,17 @@ async fn main(spawner: Spawner) -> ! {
 
         if IDENTIFY_REQ.swap(false, Ordering::AcqRel) {
             identify_until = Some(now + Duration::from_secs(10));
-            if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+            if !screen_on
+                || display.is_sleeping()
+                || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0
+                || snap.night_clock_active
+            {
                 ensure_screen_awake(
                     &mut display,
                     &mut delay,
                     &mut bl_ch,
                     &cfg,
-                    &snap,
+                    &mut snap,
                     &mut prev_snap,
                     &mut screen_on,
                     &mut last_activity,
@@ -1971,13 +2031,17 @@ async fn main(spawner: Spawner) -> ! {
                 dac2_chime_start(9);
                 chime_until = Some(now + Duration::from_millis(250));
             }
-            if !screen_on || display.is_sleeping() || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0 {
+            if !screen_on
+                || display.is_sleeping()
+                || BRIGHTNESS_PCT.load(Ordering::Relaxed) == 0
+                || snap.night_clock_active
+            {
                 ensure_screen_awake(
                     &mut display,
                     &mut delay,
                     &mut bl_ch,
                     &cfg,
-                    &snap,
+                    &mut snap,
                     &mut prev_snap,
                     &mut screen_on,
                     &mut last_activity,
@@ -2478,6 +2542,7 @@ async fn main(spawner: Spawner) -> ! {
             let mut cycled_full = false;
             if cfg.env_auto_cycle
                 && !snap.env_pinned
+                && !snap.night_clock_active
                 && snap.env.connected
                 && screen_on
                 && !display.is_sleeping()
@@ -2600,14 +2665,21 @@ async fn main(spawner: Spawner) -> ! {
                     } else {
                         night_wake_until = None;
                     }
+                    let nc_active = cfg.night_dim
+                        && cfg.night_clock
+                        && !ap_mode
+                        && night_frac >= 0.95
+                        && !night_wake_until.is_some_and(|u| now < u);
+                    snap.night_clock_active = nc_active;
                     if snap.thermal_throttle {
                         target_pct = target_pct.min(15);
                     }
-                    let min_pct = if cfg.night_dim && night_frac >= 0.99 && cfg.night_brightness == 0 {
-                        0
-                    } else {
-                        1
-                    };
+                    let min_pct =
+                        if cfg.night_dim && night_frac >= 0.99 && cfg.night_brightness == 0 && !cfg.night_clock {
+                            0
+                        } else {
+                            1
+                        };
                     let target_pct = target_pct.clamp(min_pct, 100);
                     snap.brightness = target_pct;
                     snap.auto_brightness = cfg.auto_brightness && preview.brightness.is_none();

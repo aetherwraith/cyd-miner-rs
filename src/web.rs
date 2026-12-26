@@ -296,6 +296,9 @@ pub struct ConfigPatch {
     pub ota_hmac_key: Option<String<32>>,
     pub dac_chime: Option<bool>,
     pub local_only_chain: Option<bool>,
+    pub night_clock: Option<bool>,
+    pub st7789: Option<bool>,
+    pub ina_shunt_mohm: Option<u16>,
 }
 
 impl ConfigPatch {
@@ -453,6 +456,11 @@ impl ConfigPatch {
                 "dac_chime" | "dacChime" => p.dac_chime = Some(json_val_bool(raw)?),
                 "local_only_chain" | "localOnlyChain" => {
                     p.local_only_chain = Some(json_val_bool(raw)?)
+                }
+                "night_clock" | "nightClock" => p.night_clock = Some(json_val_bool(raw)?),
+                "st7789" | "st7789Display" => p.st7789 = Some(json_val_bool(raw)?),
+                "ina_shunt_mohm" | "inaShuntMohm" => {
+                    p.ina_shunt_mohm = Some(json_val_num::<u16>(raw)?.clamp(1, 5000))
                 }
                 _ => {}
             }
@@ -677,6 +685,19 @@ fn append_status_json(t: &WebTelemetry, out: &mut dyn Write) {
     if t.env.connected {
         let _ = out.write_str(",\"env\":");
         crate::env::write_env_json(out, &t.env);
+    }
+    if t.env.has_power {
+        let eff = if t.env.power_w > 0.05 {
+            t.rate_1m_khs / t.env.power_w
+        } else {
+            0.0
+        };
+        let chip = if t.env.power_is_226 { "INA226" } else { "INA219" };
+        let _ = write!(
+            out,
+            ",\"pwr\":{{\"connected\":true,\"chip\":\"{}\",\"v\":{:.2},\"ma\":{:.1},\"w\":{:.2},\"eff\":{:.1}}}",
+            chip, t.env.bus_v, t.env.current_ma, t.env.power_w, eff
+        );
     }
     let _ = out.write_char('}');
 }
@@ -1249,6 +1270,19 @@ pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> PatchAp
     if let Some(v) = patch.local_only_chain {
         set_bool(&mut cfg.local_only_chain, v, &mut res.any);
     }
+    if let Some(v) = patch.night_clock {
+        set_bool(&mut cfg.night_clock, v, &mut res.any);
+    }
+    if let Some(v) = patch.st7789 {
+        set_bool(&mut cfg.st7789, v, &mut res.any);
+    }
+    if let Some(v) = patch.ina_shunt_mohm {
+        let clamped = v.clamp(1, 5000);
+        if cfg.ina_shunt_mohm != clamped {
+            cfg.ina_shunt_mohm = clamped;
+            res.any = true;
+        }
+    }
 
     res
 }
@@ -1396,6 +1430,21 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
                 t.env.lux
             );
         }
+        if t.env.has_power {
+            let eff = if t.env.power_w > 0.05 {
+                t.rate_1m_khs / t.env.power_w
+            } else {
+                0.0
+            };
+            let _ = write!(
+                out,
+                "# TYPE cyd_power_volts gauge\ncyd_power_volts {:.2}\n\
+                 # TYPE cyd_power_milliamps gauge\ncyd_power_milliamps {:.1}\n\
+                 # TYPE cyd_power_watts gauge\ncyd_power_watts {:.2}\n\
+                 # TYPE cyd_efficiency_khs_per_watt gauge\ncyd_efficiency_khs_per_watt {:.1}\n",
+                t.env.bus_v, t.env.current_ma, t.env.power_w, eff
+            );
+        }
     }
 }
 
@@ -1485,9 +1534,10 @@ fn build_diag_buf<F: Fn() -> WebTelemetry>(
     let _ = write_json_str(&mut f, &tel.last_crash);
     let _ = write!(
         f,
-        ",\"sd_present\":{},\"sd_rows\":{},\"env_sensor\":\"{}\",\"env_addr\":{},\"env_sda\":{},\"env_scl\":{},\"i2c_addrs\":[",
+        ",\"sd_present\":{},\"sd_rows\":{},\"sd_bytes\":{},\"env_sensor\":\"{}\",\"env_addr\":{},\"env_sda\":{},\"env_scl\":{},\"i2c_addrs\":[",
         crate::sdlog::SD_PRESENT.load(Ordering::Relaxed),
         crate::sdlog::SD_ROWS_WRITTEN.load(Ordering::Relaxed),
+        crate::sdlog::SD_FILE_BYTES.load(Ordering::Relaxed),
         tel.env.sensor.as_str(),
         tel.env.i2c_addr,
         tel.env.sda_pin,
@@ -1673,10 +1723,17 @@ async fn probe_pool_stratum(
     let ip = crate::resolve_host(stack, dial_host)
         .await
         .ok_or("dns failed")?;
+    // Acquire TLS_GATE BEFORE connecting TCP when TLS is requested so a queued handshake
+    // cannot expire the 4s TCP socket timeout while waiting for the gate.
+    let _tls_gate = if use_tls {
+        Some(crate::TLS_GATE.lock().await)
+    } else {
+        None
+    };
     let mut trx = [0u8; 512];
     let mut ttx = [0u8; 256];
     let mut tsock = TcpSocket::new(stack, &mut trx, &mut ttx);
-    tsock.set_timeout(Some(Duration::from_secs(4)));
+    tsock.set_timeout(Some(Duration::from_secs(if use_tls { 8 } else { 4 })));
     let t0 = Instant::now();
     if !matches!(
         embassy_time::with_timeout(Duration::from_secs(4), tsock.connect((ip, req.port))).await,
@@ -1755,7 +1812,6 @@ async fn probe_pool_stratum(
     }
 
     if use_tls {
-        let _gate = crate::TLS_GATE.lock().await;
         let _tls_act = crate::TlsActiveGuard::enter();
         let (mut tls_rx, mut tls_tx) = crate::https::alloc_tls_bufs().ok_or("low heap for tls")?;
         let mut tls = crate::https::open_tls(tsock, dial_host, &mut tls_rx, &mut tls_tx, 6)
@@ -2179,7 +2235,7 @@ where
                         | "/fwlink"
                 ))
                 || (matches!(method, "GET" | "HEAD")
-                    && (matches!(path, "/api/config" | "/api/logs")
+                    && (matches!(path, "/api/config" | "/api/logs" | "/api/sd/csv")
                         || (path == "/api/diag" && query_scan)));
             if protected {
                 let (auth_required, auth_ok) = {
@@ -2552,6 +2608,102 @@ where
                         is_head,
                     )
                     .await;
+                }
+                ("GET", "/api/sd/csv") => {
+                    if !crate::sdlog::SD_PRESENT.load(Ordering::Acquire) {
+                        write_http_response_maybe_head(
+                            &mut sock,
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"no microSD card\"}",
+                            is_head,
+                        )
+                        .await;
+                    } else if let Ok(_sd_guard) = crate::sdlog::SD_OP_LOCK.try_lock() {
+                        if let Some(sz) = crate::sdlog::sd_csv_stat().await {
+                            let mut hdr: String<320> = String::new();
+                            let _ = write!(
+                                hdr,
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"cydlog.csv\"\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                                sz
+                            );
+                            if sock.write_all(hdr.as_bytes()).await.is_ok() && !is_head {
+                                let mut off = 0u32;
+                                while off < sz {
+                                    let Some(n) =
+                                        crate::sdlog::sd_csv_read_chunk(off, &mut io_buf[..512])
+                                            .await
+                                    else {
+                                        break;
+                                    };
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    let take = n.min((sz - off) as usize);
+                                    if sock.write_all(&io_buf[..take]).await.is_err() {
+                                        break;
+                                    }
+                                    off = off.saturating_add(take as u32);
+                                }
+                            }
+                            let _ = sock.flush().await;
+                        } else {
+                            write_http_response_maybe_head(
+                                &mut sock,
+                                "503 Service Unavailable",
+                                "application/json",
+                                b"{\"error\":\"sd read timeout\"}",
+                                is_head,
+                            )
+                            .await;
+                        }
+                    } else {
+                        write_http_response_maybe_head(
+                            &mut sock,
+                            "503 Service Unavailable",
+                            "application/json",
+                            b"{\"error\":\"sd busy\"}",
+                            is_head,
+                        )
+                        .await;
+                    }
+                }
+                ("POST", "/api/sd/clear") => {
+                    if !crate::sdlog::SD_PRESENT.load(Ordering::Acquire) {
+                        write_http_response(
+                            &mut sock,
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"no microSD card\"}",
+                        )
+                        .await;
+                    } else if let Ok(_sd_guard) = crate::sdlog::SD_OP_LOCK.try_lock() {
+                        if crate::sdlog::sd_csv_clear().await {
+                            write_http_response(
+                                &mut sock,
+                                "200 OK",
+                                "application/json",
+                                b"{\"ok\":true}",
+                            )
+                            .await;
+                        } else {
+                            write_http_response(
+                                &mut sock,
+                                "500 Internal Server Error",
+                                "application/json",
+                                b"{\"error\":\"sd clear failed\"}",
+                            )
+                            .await;
+                        }
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "503 Service Unavailable",
+                            "application/json",
+                            b"{\"error\":\"sd busy\"}",
+                        )
+                        .await;
+                    }
                 }
                 ("GET", "/api/cities") => {
                     serve_gzip_cached(

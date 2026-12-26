@@ -196,16 +196,61 @@ pub async fn open_tcp_with_timeout(
         .map_err(|_| "connect failed")
 }
 
-/// Open an unpinned `embedded-tls` session over an already-connected `TcpSocket`.
-pub async fn open_tls<'a>(
-    sock: TcpSocket<'a>,
+/// `Clone`-able split-TCP wrapper enabling `embedded_tls::TlsConnection::split()` for cancel-safe
+/// pinned reads alongside concurrent writes (used by TLS Stratum and `mqtts://`).
+#[derive(Clone, Copy)]
+pub struct SplitTcp<'s, 'a> {
+    rx: &'s core::cell::RefCell<embassy_net::tcp::TcpReader<'a>>,
+    tx: &'s core::cell::RefCell<embassy_net::tcp::TcpWriter<'a>>,
+}
+
+impl<'s, 'a> SplitTcp<'s, 'a> {
+    pub fn new(
+        rx: &'s core::cell::RefCell<embassy_net::tcp::TcpReader<'a>>,
+        tx: &'s core::cell::RefCell<embassy_net::tcp::TcpWriter<'a>>,
+    ) -> Self {
+        Self { rx, tx }
+    }
+}
+
+impl embedded_io_async::ErrorType for SplitTcp<'_, '_> {
+    type Error = embassy_net::tcp::Error;
+}
+
+impl embedded_io_async::Read for SplitTcp<'_, '_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let mut rx = self.rx.borrow_mut();
+        rx.read(buf).await
+    }
+}
+
+impl embedded_io_async::Write for SplitTcp<'_, '_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        let mut tx = self.tx.borrow_mut();
+        tx.write(buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        let mut tx = self.tx.borrow_mut();
+        tx.flush().await
+    }
+}
+
+/// Open an unpinned `embedded-tls` session over any async `Read + Write` transport.
+/// Skips RFC 6066 SNI when `host` is a literal IP address.
+pub async fn open_tls_io<'a, S: AsyncRead + AsyncWrite + 'a>(
+    sock: S,
     host: &str,
     tls_rx: &'a mut [u8],
     tls_tx: &'a mut [u8],
     timeout_s: u64,
-) -> Result<TlsConnection<'a, TcpSocket<'a>, Aes128GcmSha256>, &'static str> {
-    let cfg = TlsConfig::new().with_server_name(host);
-    let mut tls: TlsConnection<'a, TcpSocket<'a>, Aes128GcmSha256> =
+) -> Result<TlsConnection<'a, S, Aes128GcmSha256>, &'static str> {
+    let cfg = if host.parse::<core::net::IpAddr>().is_ok() {
+        TlsConfig::new()
+    } else {
+        TlsConfig::new().with_server_name(host)
+    };
+    let mut tls: TlsConnection<'a, S, Aes128GcmSha256> =
         TlsConnection::new(sock, tls_rx, tls_tx);
     let mut rng = HalRng(Rng::new());
     embassy_time::with_timeout(
@@ -219,6 +264,17 @@ pub async fn open_tls<'a>(
     .map_err(|_| "tls handshake timeout")?
     .map_err(|_| "tls handshake failed")?;
     Ok(tls)
+}
+
+/// Open an unpinned `embedded-tls` session over an already-connected `TcpSocket`.
+pub async fn open_tls<'a>(
+    sock: TcpSocket<'a>,
+    host: &str,
+    tls_rx: &'a mut [u8],
+    tls_tx: &'a mut [u8],
+    timeout_s: u64,
+) -> Result<TlsConnection<'a, TcpSocket<'a>, Aes128GcmSha256>, &'static str> {
+    open_tls_io(sock, host, tls_rx, tls_tx, timeout_s).await
 }
 
 pub struct BufferedStream<'a, R> {

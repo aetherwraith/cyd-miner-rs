@@ -34,19 +34,28 @@ pub use net_util::*;
 /// Shared gate preventing concurrent heavy TLS + Wi-Fi scan heap peaks (`chain_task`, OTA URL, scan).
 pub static TLS_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 
-/// Set while TLS handshakes or OTA transfers are active so Core 0 yields SW mining for snappy I/O.
-pub static TLS_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Reference-counted active TLS/OTA guard so Core 0 yields SW mining for snappy I/O.
+pub static TLS_ACTIVE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+pub fn tls_active() -> bool {
+    TLS_ACTIVE.load(core::sync::atomic::Ordering::Acquire) > 0
+}
 
 pub struct TlsActiveGuard;
 impl TlsActiveGuard {
     pub fn enter() -> Self {
-        TLS_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+        TLS_ACTIVE.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         Self
     }
 }
 impl Drop for TlsActiveGuard {
     fn drop(&mut self) {
-        TLS_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+        let _ = TLS_ACTIVE.try_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |v| Some(v.saturating_sub(1)),
+        );
     }
 }
 

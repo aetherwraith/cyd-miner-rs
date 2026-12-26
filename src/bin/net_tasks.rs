@@ -21,8 +21,8 @@ use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{Runner, Stack};
 use embassy_time::{Duration, Instant, Timer};
-use embedded_io_async::Write as AsyncWrite;
-use embedded_tls::{Aes128GcmSha256, TlsConnection};
+use embedded_io_async::{Read as AsyncRead, Write as AsyncWrite};
+use embedded_tls::{Aes128GcmSha256, TlsReader, TlsWriter};
 use esp_hal::gpio::AnyPin;
 use esp_hal::peripherals::{GPIO5, GPIO18, GPIO19, GPIO23, I2C0, SPI3};
 use esp_hal::rng::Rng;
@@ -302,7 +302,15 @@ pub async fn env_task(
                 } else {
                     c.env_temp_offset
                 };
-                (eff_off, c.qnh_hpa, c.auto_qnh, c.latitude, c.longitude, c.local_only_chain)
+                (
+                    eff_off,
+                    c.qnh_hpa,
+                    c.auto_qnh,
+                    c.latitude,
+                    c.longitude,
+                    c.local_only_chain,
+                    c.ina_shunt_mohm,
+                )
             })
         },
         || {
@@ -372,6 +380,7 @@ pub async fn mqtt_task(stack: Stack<'static>) {
         |cmd| {
             let _ = PENDING_MQTT_CMD.try_send(cmd);
         },
+        || OTA_ACTIVE.load(Ordering::Acquire),
     )
     .await
 }
@@ -950,26 +959,39 @@ async fn wait_pool_backoff(secs: u64, honor_reconnect_wait: bool) {
     }
 }
 
-enum StratumStream<'a> {
-    Tcp(TcpSocket<'a>),
-    Tls(TlsConnection<'a, TcpSocket<'a>, Aes128GcmSha256>),
+enum StratumRx<'t, 's, 'a> {
+    Tcp(&'t core::cell::RefCell<embassy_net::tcp::TcpReader<'a>>),
+    Tls(TlsReader<'t, cyd_miner_rs::https::SplitTcp<'s, 'a>, Aes128GcmSha256>),
 }
 
-impl StratumStream<'_> {
+enum StratumTx<'t, 's, 'a> {
+    Tcp(&'t core::cell::RefCell<embassy_net::tcp::TcpWriter<'a>>),
+    Tls(TlsWriter<'t, cyd_miner_rs::https::SplitTcp<'s, 'a>, Aes128GcmSha256>),
+}
+
+impl<'t, 's: 't, 'a: 's> StratumRx<'t, 's, 'a> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        match self {
+            Self::Tcp(r) => {
+                let mut rx = r.borrow_mut();
+                rx.read(buf).await.map_err(|_| ())
+            }
+            Self::Tls(t) => t.read(buf).await.map_err(|_| ()),
+        }
+    }
+}
+
+impl<'t, 's: 't, 'a: 's> StratumTx<'t, 's, 'a> {
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), ()> {
         match self {
-            Self::Tcp(s) => s.write_all(buf).await.map_err(|_| ()),
+            Self::Tcp(w) => {
+                let mut tx = w.borrow_mut();
+                tx.write_all(buf).await.map_err(|_| ())
+            }
             Self::Tls(t) => {
                 t.write_all(buf).await.map_err(|_| ())?;
                 t.flush().await.map_err(|_| ())
             }
-        }
-    }
-
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
-        match self {
-            Self::Tcp(s) => s.read(buf).await.map_err(|_| ()),
-            Self::Tls(t) => t.read(buf).await.map_err(|_| ()),
         }
     }
 }
@@ -1042,9 +1064,17 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
             use_backup = false;
             FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
         }
+        let orig_use_tls = parse_stratum_host(p.host.as_str()).1;
         if let Some((rh, rp)) = RECONNECT_TARGET.lock().await.take() {
             if !rh.is_empty() {
-                p.host = rh;
+                if orig_use_tls && !rh.contains("://") {
+                    let mut prefixed: String<64> = String::new();
+                    let _ = prefixed.push_str("stratum+ssl://");
+                    let _ = prefixed.push_str(&rh);
+                    p.host = prefixed;
+                } else {
+                    p.host = rh;
+                }
             }
             if rp > 0 {
                 p.port = rp;
@@ -1072,19 +1102,28 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
             continue;
         };
 
-        let mut raw_sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        raw_sock.set_timeout(Some(Duration::from_secs(10)));
-        raw_sock.set_keep_alive(Some(Duration::from_secs(30)));
-        match embassy_time::with_timeout(
-            Duration::from_secs(8),
-            raw_sock.connect((remote_ip, p.port)),
-        )
-        .await
+        // Run TCP + optional TLS session in an inner scope so socket and 17.6 KB TLS buffers
+        // always drop BEFORE `wait_pool_backoff`.
+        let mut authorized = false;
+        let mut got_job = false;
+        let mut fail_tag: &str = "disconnect";
+        let mut intentional_break = false;
+        let mut reconnect_wait_s: Option<u64> = None;
+        let mut skip_cleanup = false;
+
         {
-            Ok(Ok(())) => {
-                raw_sock.set_timeout(Some(Duration::from_secs(190)));
-            }
-            _ => {
+            let mut raw_sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+            raw_sock.set_timeout(Some(Duration::from_secs(10)));
+            raw_sock.set_keep_alive(Some(Duration::from_secs(30)));
+            let tcp_ok = matches!(
+                embassy_time::with_timeout(
+                    Duration::from_secs(8),
+                    raw_sock.connect((remote_ip, p.port)),
+                )
+                .await,
+                Ok(Ok(()))
+            );
+            if !tcp_ok {
                 warn!("Stratum TCP connect failed/timeout ({}:{})", dial_host, p.port);
                 record_primary_fail(
                     has_backup,
@@ -1094,229 +1133,192 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                     "tcp",
                     false,
                 );
-                wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false).await;
-                continue;
-            }
-        }
+                skip_cleanup = true;
+            } else {
+                raw_sock.set_timeout(Some(Duration::from_secs(190)));
+                let (tcp_rx_raw, tcp_tx_raw) = raw_sock.split();
+                let tcp_rx_cell = core::cell::RefCell::new(tcp_rx_raw);
+                let tcp_tx_cell = core::cell::RefCell::new(tcp_tx_raw);
 
-        let mut tls_bufs = if use_tls {
-            match cyd_miner_rs::https::alloc_tls_bufs() {
-                Some(b) => Some(b),
-                None => {
-                    warn!("Stratum TLS: low heap for TLS buffers");
-                    wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false).await;
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let mut socket = if let Some((ref mut tls_rx, ref mut tls_tx)) = tls_bufs {
-            let tls_res = {
-                let _tls_act = cyd_miner_rs::TlsActiveGuard::enter();
-                cyd_miner_rs::https::open_tls(raw_sock, dial_host, tls_rx, tls_tx, 8).await
-            };
-            match tls_res {
-                Ok(t) => StratumStream::Tls(t),
-                Err(e) => {
-                    warn!("Stratum TLS handshake failed ({}:{}): {}", dial_host, p.port, e);
-                    record_primary_fail(
-                        has_backup,
-                        &mut use_backup,
-                        &mut primary_fails,
-                        &mut backup_started_at,
-                        "tls",
-                        false,
-                    );
-                    wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false).await;
-                    continue;
-                }
-            }
-        } else {
-            StratumStream::Tcp(raw_sock)
-        };
-
-        info!(
-            "Stratum {} connected to {}:{}",
-            if use_tls { "TLS" } else { "TCP" },
-            dial_host,
-            p.port
-        );
-        if ever_connected_pool {
-            POOL_RECONNECTS.fetch_add(1, Ordering::Relaxed);
-        } else {
-            ever_connected_pool = true;
-        }
-        let mut msg_id = 1u32;
-        let conf_id = msg_id;
-        format_configure(conf_id, &mut tx_msg);
-        msg_id += 1;
-        let sub_id = msg_id;
-        msg_id += 1;
-        let auth_id = msg_id;
-        msg_id += 1;
-        let mut handshake_ok = tx_msg.ends_with('\n') && socket.write_all(tx_msg.as_bytes()).await.is_ok();
-        if handshake_ok {
-            format_subscribe(sub_id, &mut tx_msg);
-            handshake_ok = tx_msg.ends_with('\n') && socket.write_all(tx_msg.as_bytes()).await.is_ok();
-        }
-        if handshake_ok {
-            format_authorize(auth_id, &p.user, &p.pass, &mut tx_msg);
-            handshake_ok = tx_msg.ends_with('\n') && socket.write_all(tx_msg.as_bytes()).await.is_ok();
-        }
-        if !handshake_ok {
-            record_primary_fail(
-                has_backup,
-                &mut use_backup,
-                &mut primary_fails,
-                &mut backup_started_at,
-                "tx",
-                false,
-            );
-            wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false).await;
-            continue;
-        }
-        if p.extranonce_sub {
-            format_extranonce_subscribe(msg_id, &mut tx_msg);
-            let _ = socket.write_all(tx_msg.as_bytes()).await;
-            msg_id += 1;
-        }
-        if p.suggest_diff > 0 {
-            format_suggest_difficulty(msg_id, p.suggest_diff, &mut tx_msg);
-            let _ = socket.write_all(tx_msg.as_bytes()).await;
-            msg_id += 1;
-        }
-        let first_submit_id = msg_id;
-
-        let mut sub_info = None;
-        let mut last_job: Option<alloc::boxed::Box<StratumJob>> = None;
-        let mut version_mask = 0u32;
-        let mut authorized = false;
-        let mut got_job = false;
-        let mut pool_diff = 1.0_f64;
-        let session_started = Instant::now();
-        let mut last_rx = Instant::now();
-        let mut sent_shares: [(u32, f64, f64, Option<Instant>); 8] = [(0, 1.0, 0.0, None); 8];
-        let mut consec_rej = 0u8;
-        let mut reconnect_wait_s: Option<u64> = None;
-        decoder.clear();
-
-        ROLL_EN2_REQ.store(false, Ordering::Relaxed);
-        let mut fail_tag: &str = "disconnect";
-        let mut intentional_break = false;
-        'session: loop {
-            if !WIFI_CONNECTED.load(Ordering::Relaxed)
-                || WIFI_RECONNECT.load(Ordering::Relaxed)
-                || POOL_RECONNECT.load(Ordering::Relaxed)
-                || !MINING_ENABLED.load(Ordering::Relaxed)
-            {
-                intentional_break = true;
-                break;
-            }
-            if use_backup {
-                let el = backup_started_at.elapsed().as_secs() as u32;
-                if el >= 600 {
-                    let (prim_host, prim_port) = with_config(|c| (c.pool_host.clone(), c.pool_port));
-                    if alloc::boxed::Box::pin(probe_primary_reachable(stack, prim_host, prim_port)).await {
-                        use_backup = false;
-                        primary_fails = 0;
-                        FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
-                        let _ = RECONNECT_TARGET.lock().await.take();
-                        critical_section::with(|cs| {
-                            FAILOVER_REASON.borrow(cs).borrow_mut().clear();
-                        });
-                        info!("Primary pool reachable after 600s; switching back");
-                        intentional_break = true;
-                        break;
+                let mut tls_bufs = if use_tls {
+                    if esp_alloc::HEAP.free() < 44_000 {
+                        warn!("Stratum TLS: heap below 44 KB safety floor");
+                        skip_cleanup = true;
+                        None
                     } else {
-                        backup_started_at = Instant::now();
-                        FAILOVER_RETRY_S.store(600, Ordering::Relaxed);
-                        info!("Primary pool still unreachable; remaining on backup pool");
+                        match cyd_miner_rs::https::alloc_tls_bufs() {
+                            Some(b) => Some(b),
+                            None => {
+                                warn!("Stratum TLS: low heap for TLS buffers");
+                                skip_cleanup = true;
+                                None
+                            }
+                        }
                     }
                 } else {
-                    FAILOVER_RETRY_S.store(600 - el, Ordering::Relaxed);
-                }
-            }
-            if last_rx.elapsed() >= Duration::from_secs(180) {
-                fail_tag = "silence_180s";
-                break;
-            }
-            if ROLL_EN2_REQ.swap(false, Ordering::AcqRel)
-                && let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_deref())
-            {
-                info!("Rolling extranonce2 (nonce/version window exhausted)");
-                publish_stratum_job(job, sub, &mut en2_counter, version_mask, pool_diff, false);
-            }
+                    None
+                };
 
-            // Clear primary failure streak only after sustained healthy work (prevents silence_180s/rej_10x failover loops).
-            if !use_backup
-                && primary_fails > 0
-                && authorized
-                && got_job
-                && consec_rej == 0
-                && session_started.elapsed() >= Duration::from_secs(200)
-            {
-                primary_fails = 0;
-                critical_section::with(|cs| {
-                    FAILOVER_REASON.borrow(cs).borrow_mut().clear();
-                });
-            }
+                let mut tls_conn = if let Some((ref mut tls_rx, ref mut tls_tx)) = tls_bufs {
+                    let split_io = cyd_miner_rs::https::SplitTcp::new(&tcp_rx_cell, &tcp_tx_cell);
+                    let tls_res = {
+                        let _gate = cyd_miner_rs::TLS_GATE.lock().await;
+                        let _tls_act = cyd_miner_rs::TlsActiveGuard::enter();
+                        cyd_miner_rs::https::open_tls_io(split_io, dial_host, tls_rx, tls_tx, 8).await
+                    };
+                    match tls_res {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            warn!("Stratum TLS handshake failed ({}:{}): {}", dial_host, p.port, e);
+                            record_primary_fail(
+                                has_backup,
+                                &mut use_backup,
+                                &mut primary_fails,
+                                &mut backup_started_at,
+                                "tls",
+                                false,
+                            );
+                            skip_cleanup = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
 
-            // Flush any queued shares first (FIFO via remove(0) since len <= 4)
-            while let Some(sh) = critical_section::with(|cs| {
-                let mut q = SHARE_QUEUE.borrow(cs).borrow_mut();
-                if q.is_empty() { None } else { Some(q.remove(0)) }
-            }) {
-                let sid = msg_id;
-                sent_shares[((sid - first_submit_id) as usize) & 7] =
-                    (sid, sh.pool_diff, sh.share_diff, Some(Instant::now()));
-                format_submit(
-                    sid,
-                    &p.user,
-                    &sh.job_id,
-                    &sh.en2_hex,
-                    &sh.ntime_hex,
-                    sh.nonce,
-                    sh.version_bits,
-                    &mut tx_msg,
-                );
-                msg_id += 1;
-                if tx_msg.ends_with('\n') && socket.write_all(tx_msg.as_bytes()).await.is_err() {
-                    break 'session;
-                }
-            }
+                if !skip_cleanup {
+                    let (mut rx_io, mut tx_io) = match tls_conn.as_mut() {
+                        Some(t) => {
+                            let (r, w) = t.split();
+                            (StratumRx::Tls(r), StratumTx::Tls(w))
+                        }
+                        None => (StratumRx::Tcp(&tcp_rx_cell), StratumTx::Tcp(&tcp_tx_cell)),
+                    };
 
-            match embassy_futures::select::select3(
-                Timer::after(Duration::from_secs(1)),
-                SHARE_SIGNAL.wait(),
-                socket.read(&mut read_buf),
-            )
-            .await
-            {
-                embassy_futures::select::Either3::First(())
-                | embassy_futures::select::Either3::Second(()) => {}
-                embassy_futures::select::Either3::Third(Ok(0))
-                | embassy_futures::select::Either3::Third(Err(_)) => break,
-                embassy_futures::select::Either3::Third(Ok(n)) => {
-                    last_rx = Instant::now();
-                    for &b in &read_buf[..n] {
-                        let Some(ev) = decoder.feed_byte(b, conf_id, sub_id) else {
-                            continue;
-                        };
-                        match ev {
-                            StratumEvent::ConfigureOk { version_mask: m } => {
-                                version_mask = m;
-                                if m != 0 {
-                                    info!("Stratum BIP-310 version-rolling mask=0x{:08x}", m);
-                                }
-                            }
-                            StratumEvent::SetVersionMask(m) => {
-                                if m != version_mask {
-                                    version_mask = m;
-                                    info!("Stratum BIP-310 mask updated -> 0x{:08x}", m);
-                                    if let (Some(sub), Some(job)) =
-                                        (sub_info.as_ref(), last_job.as_deref())
+                    info!(
+                        "Stratum {} connected to {}:{}",
+                        if use_tls { "TLS" } else { "TCP" },
+                        dial_host,
+                        p.port
+                    );
+                    if ever_connected_pool {
+                        POOL_RECONNECTS.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        ever_connected_pool = true;
+                    }
+                    let mut msg_id = 1u32;
+                    let conf_id = msg_id;
+                    format_configure(conf_id, &mut tx_msg);
+                    msg_id += 1;
+                    let sub_id = msg_id;
+                    msg_id += 1;
+                    let auth_id = msg_id;
+                    msg_id += 1;
+                    let mut handshake_ok =
+                        tx_msg.ends_with('\n') && tx_io.write_all(tx_msg.as_bytes()).await.is_ok();
+                    if handshake_ok {
+                        format_subscribe(sub_id, &mut tx_msg);
+                        handshake_ok =
+                            tx_msg.ends_with('\n') && tx_io.write_all(tx_msg.as_bytes()).await.is_ok();
+                    }
+                    if handshake_ok {
+                        format_authorize(auth_id, &p.user, &p.pass, &mut tx_msg);
+                        handshake_ok =
+                            tx_msg.ends_with('\n') && tx_io.write_all(tx_msg.as_bytes()).await.is_ok();
+                    }
+                    if !handshake_ok {
+                        record_primary_fail(
+                            has_backup,
+                            &mut use_backup,
+                            &mut primary_fails,
+                            &mut backup_started_at,
+                            "tx",
+                            false,
+                        );
+                        skip_cleanup = true;
+                    } else {
+                        if p.extranonce_sub {
+                            format_extranonce_subscribe(msg_id, &mut tx_msg);
+                            let _ = tx_io.write_all(tx_msg.as_bytes()).await;
+                            msg_id += 1;
+                        }
+                        if p.suggest_diff > 0 {
+                            format_suggest_difficulty(msg_id, p.suggest_diff, &mut tx_msg);
+                            let _ = tx_io.write_all(tx_msg.as_bytes()).await;
+                            msg_id += 1;
+                        }
+                        let first_submit_id = msg_id;
+
+                        let mut sub_info = None;
+                        let mut last_job: Option<alloc::boxed::Box<StratumJob>> = None;
+                        let mut version_mask = 0u32;
+                        let mut pool_diff = 1.0_f64;
+                        let session_started = Instant::now();
+                        let mut last_rx = Instant::now();
+                        let mut sent_shares: [(u32, f64, f64, Option<Instant>); 8] =
+                            [(0, 1.0, 0.0, None); 8];
+                        let mut consec_rej = 0u8;
+                        decoder.clear();
+                        ROLL_EN2_REQ.store(false, Ordering::Relaxed);
+
+                        'session: loop {
+                            // Keep `read_fut` pinned across 1s ticks & share flushes so split TLS
+                            // records are NEVER cancelled mid-frame!
+                            let read_res = {
+                                let mut read_fut = core::pin::pin!(rx_io.read(&mut read_buf));
+                                loop {
+                                    if !WIFI_CONNECTED.load(Ordering::Relaxed)
+                                        || WIFI_RECONNECT.load(Ordering::Relaxed)
+                                        || POOL_RECONNECT.load(Ordering::Relaxed)
+                                        || !MINING_ENABLED.load(Ordering::Relaxed)
                                     {
+                                        intentional_break = true;
+                                        break 'session;
+                                    }
+                                    if use_backup {
+                                        let el = backup_started_at.elapsed().as_secs() as u32;
+                                        if el >= 600 {
+                                            let (prim_host, prim_port) =
+                                                with_config(|c| (c.pool_host.clone(), c.pool_port));
+                                            if alloc::boxed::Box::pin(probe_primary_reachable(
+                                                stack, prim_host, prim_port,
+                                            ))
+                                            .await
+                                            {
+                                                use_backup = false;
+                                                primary_fails = 0;
+                                                FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
+                                                let _ = RECONNECT_TARGET.lock().await.take();
+                                                critical_section::with(|cs| {
+                                                    FAILOVER_REASON.borrow(cs).borrow_mut().clear();
+                                                });
+                                                info!(
+                                                    "Primary pool reachable after 600s; switching back"
+                                                );
+                                                intentional_break = true;
+                                                break 'session;
+                                            } else {
+                                                backup_started_at = Instant::now();
+                                                FAILOVER_RETRY_S.store(600, Ordering::Relaxed);
+                                                info!(
+                                                    "Primary pool still unreachable; remaining on backup pool"
+                                                );
+                                            }
+                                        } else {
+                                            FAILOVER_RETRY_S.store(600 - el, Ordering::Relaxed);
+                                        }
+                                    }
+                                    if last_rx.elapsed() >= Duration::from_secs(180) {
+                                        fail_tag = "silence_180s";
+                                        break 'session;
+                                    }
+                                    if ROLL_EN2_REQ.swap(false, Ordering::AcqRel)
+                                        && let (Some(sub), Some(job)) =
+                                            (sub_info.as_ref(), last_job.as_deref())
+                                    {
+                                        info!(
+                                            "Rolling extranonce2 (nonce/version window exhausted)"
+                                        );
                                         publish_stratum_job(
                                             job,
                                             sub,
@@ -1326,191 +1328,342 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                             false,
                                         );
                                     }
-                                }
-                            }
-                            StratumEvent::SubscribeOk(info) => {
-                                info!("Stratum subscribed (en2_size={})", info.extranonce2_size);
-                                sub_info = Some(info);
-                                if let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_deref())
-                                    && !got_job
-                                {
-                                    got_job = true;
-                                    publish_stratum_job(
-                                        job,
-                                        sub,
-                                        &mut en2_counter,
-                                        version_mask,
-                                        pool_diff,
-                                        true,
-                                    );
-                                }
-                            }
-                            StratumEvent::SubscribeErr => {
-                                fail_tag = "subscribe";
-                                warn!("Stratum subscribe failed; reconnecting...");
-                                break 'session;
-                            }
-                            StratumEvent::SetExtranonce(info) => {
-                                info!("Stratum extranonce updated (en2_size={})", info.extranonce2_size);
-                                sub_info = Some(info);
-                                // Always drop shares mined under the old extranonce1
-                                critical_section::with(|cs| {
-                                    let mut q = SHARE_QUEUE.borrow(cs).borrow_mut();
-                                    if !q.is_empty() {
-                                        SHARES_STALE.fetch_add(q.len() as u32, Ordering::Relaxed);
-                                        q.clear();
-                                    }
-                                });
-                                if let (Some(sub), Some(job)) = (sub_info.as_ref(), last_job.as_deref()) {
-                                    publish_stratum_job(
-                                        job,
-                                        sub,
-                                        &mut en2_counter,
-                                        version_mask,
-                                        pool_diff,
-                                        false,
-                                    );
-                                }
-                            }
-                            StratumEvent::Ping { id } => {
-                                format_pong(id, &mut tx_msg);
-                                if socket.write_all(tx_msg.as_bytes()).await.is_err() {
-                                    break 'session;
-                                }
-                            }
-                            StratumEvent::Reconnect { host, port, wait_s } => {
-                                warn!("Stratum client.reconnect requested (wait={}s)", wait_s);
-                                if host.is_some() || port.is_some() {
-                                    *RECONNECT_TARGET.lock().await = Some((
-                                        host.unwrap_or_default(),
-                                        port.unwrap_or(p.port),
-                                    ));
-                                }
-                                reconnect_wait_s = Some((wait_s.min(30)) as u64);
-                                intentional_break = true;
-                                break 'session;
-                            }
-                            StratumEvent::SetDifficulty(d) => {
-                                pool_diff = d;
-                                critical_section::with(|cs| {
-                                    POOL_DIFF.borrow(cs).set(d);
-                                });
-                                info!("Stratum difficulty: {}", d);
-                            }
-                            StratumEvent::Notify(job) => {
-                                if let Some(ref sub) = sub_info {
-                                    got_job = true;
-                                    publish_stratum_job(
-                                        &job,
-                                        sub,
-                                        &mut en2_counter,
-                                        version_mask,
-                                        pool_diff,
-                                        true,
-                                    );
-                                }
-                                last_job = Some(job);
-                            }
-                            StratumEvent::ShareReply { id, accepted, stale, error } => {
-                                if id == auth_id {
-                                    if accepted {
-                                        authorized = true;
-                                        reconnect_backoff_s = 3;
-                                        POOL_CONNECTED.store(true, Ordering::Relaxed);
-                                        info!("Stratum authorized!");
-                                    } else {
-                                        fail_tag = "auth";
-                                        warn!("Stratum authorize failed; reconnecting...");
-                                        break 'session;
-                                    }
-                                } else if id >= first_submit_id {
-                                    let slot_idx = ((id - first_submit_id) as usize) & 7;
-                                    let slot = sent_shares[slot_idx];
-                                    let (s_pdiff, s_diff) = if slot.0 == id {
-                                        if let Some(t) = slot.3 {
-                                            POOL_PING_MS.store(
-                                                t.elapsed().as_millis().min(9999) as u32,
-                                                Ordering::Relaxed,
-                                            );
-                                        }
-                                        sent_shares[slot_idx].3 = None;
-                                        (slot.1, slot.2)
-                                    } else {
-                                        (pool_diff, pool_diff)
-                                    };
-                                    let ns = NotableShare {
-                                        uptime_s: Instant::now().as_secs() as u32,
-                                        diff: s_diff,
-                                        accepted,
-                                    };
-                                    if !stale || accepted {
+                                    if !use_backup
+                                        && primary_fails > 0
+                                        && authorized
+                                        && got_job
+                                        && consec_rej == 0
+                                        && session_started.elapsed() >= Duration::from_secs(200)
+                                    {
+                                        primary_fails = 0;
                                         critical_section::with(|cs| {
-                                            let mut h = SHARED_HISTORY.borrow(cs).borrow_mut();
-                                            let n = (h.notable_len as usize).min(h.notable.len());
-                                            if n < h.notable.len() {
-                                                h.notable[n] = ns;
-                                                h.notable_len = (n + 1) as u8;
-                                            } else {
-                                                h.notable.rotate_left(1);
-                                                h.notable[7] = ns;
-                                            }
+                                            FAILOVER_REASON.borrow(cs).borrow_mut().clear();
                                         });
                                     }
-                                    if accepted {
-                                        consec_rej = 0;
-                                        if !use_backup && primary_fails > 0 {
-                                            primary_fails = 0;
-                                            critical_section::with(|cs| {
-                                                FAILOVER_REASON.borrow(cs).borrow_mut().clear();
-                                            });
-                                        }
-                                        SHARES_OK.fetch_add(1, Ordering::Relaxed);
-                                        critical_section::with(|cs| {
-                                            let cell = OK_WORK_DIFF.borrow(cs);
-                                            cell.set(cell.get() + s_pdiff);
-                                        });
-                                        SHARE_FLASH.store(true, Ordering::Relaxed);
-                                        UDP_CELEBRATE_SIG.signal(());
-                                        critical_section::with(|cs| {
-                                            LAST_SHARE_ERR.borrow(cs).borrow_mut().clear();
-                                        });
-                                        info!("Share #{} ACCEPTED!", id);
-                                    } else {
-                                        let err_s = error.unwrap_or_else(|| {
-                                            cyd_miner_rs::hstr(if stale { "stale" } else { "rejected" })
-                                        });
-                                        critical_section::with(|cs| {
-                                            *LAST_SHARE_ERR.borrow(cs).borrow_mut() = err_s.clone();
-                                        });
-                                        if stale {
-                                            SHARES_STALE.fetch_add(1, Ordering::Relaxed);
-                                            warn!("Share #{} stale ({})", id, err_s);
+                                    // Flush queued shares via `tx_io` without touching pinned `read_fut`
+                                    while let Some(sh) = critical_section::with(|cs| {
+                                        let mut q = SHARE_QUEUE.borrow(cs).borrow_mut();
+                                        if q.is_empty() {
+                                            None
                                         } else {
-                                            SHARES_REJ.fetch_add(1, Ordering::Relaxed);
-                                            consec_rej = consec_rej.saturating_add(1);
-                                            warn!("Share #{} rejected ({})", id, err_s);
-                                            if consec_rej >= 10 {
-                                                fail_tag = "rej_10x";
-                                                warn!("10x consecutive share rejections; reconnecting/failing over");
-                                                record_primary_fail(
-                                                    has_backup,
-                                                    &mut use_backup,
-                                                    &mut primary_fails,
-                                                    &mut backup_started_at,
-                                                    "rej_10x",
-                                                    true,
+                                            Some(q.remove(0))
+                                        }
+                                    }) {
+                                        let sid = msg_id;
+                                        sent_shares[((sid - first_submit_id) as usize) & 7] =
+                                            (sid, sh.pool_diff, sh.share_diff, Some(Instant::now()));
+                                        format_submit(
+                                            sid,
+                                            &p.user,
+                                            &sh.job_id,
+                                            &sh.en2_hex,
+                                            &sh.ntime_hex,
+                                            sh.nonce,
+                                            sh.version_bits,
+                                            &mut tx_msg,
+                                        );
+                                        msg_id += 1;
+                                        if tx_msg.ends_with('\n')
+                                            && tx_io.write_all(tx_msg.as_bytes()).await.is_err()
+                                        {
+                                            break 'session;
+                                        }
+                                    }
+
+                                    match embassy_futures::select::select3(
+                                        Timer::after(Duration::from_secs(1)),
+                                        SHARE_SIGNAL.wait(),
+                                        &mut read_fut,
+                                    )
+                                    .await
+                                    {
+                                        embassy_futures::select::Either3::First(())
+                                        | embassy_futures::select::Either3::Second(()) => {}
+                                        embassy_futures::select::Either3::Third(res) => break res,
+                                    }
+                                }
+                            };
+
+                            match read_res {
+                                Ok(0) | Err(_) => break 'session,
+                                Ok(n) => {
+                                    last_rx = Instant::now();
+                                    for &b in &read_buf[..n] {
+                                        let Some(ev) = decoder.feed_byte(b, conf_id, sub_id) else {
+                                            continue;
+                                        };
+                                        match ev {
+                                            StratumEvent::ConfigureOk { version_mask: m } => {
+                                                version_mask = m;
+                                                if m != 0 {
+                                                    info!(
+                                                        "Stratum BIP-310 version-rolling mask=0x{:08x}",
+                                                        m
+                                                    );
+                                                }
+                                            }
+                                            StratumEvent::SetVersionMask(m) => {
+                                                if m != version_mask {
+                                                    version_mask = m;
+                                                    info!(
+                                                        "Stratum BIP-310 mask updated -> 0x{:08x}",
+                                                        m
+                                                    );
+                                                    if let (Some(sub), Some(job)) =
+                                                        (sub_info.as_ref(), last_job.as_deref())
+                                                    {
+                                                        publish_stratum_job(
+                                                            job,
+                                                            sub,
+                                                            &mut en2_counter,
+                                                            version_mask,
+                                                            pool_diff,
+                                                            false,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            StratumEvent::SubscribeOk(info) => {
+                                                info!(
+                                                    "Stratum subscribed (en2_size={})",
+                                                    info.extranonce2_size
                                                 );
+                                                sub_info = Some(info);
+                                                if let (Some(sub), Some(job)) =
+                                                    (sub_info.as_ref(), last_job.as_deref())
+                                                    && !got_job
+                                                {
+                                                    got_job = true;
+                                                    publish_stratum_job(
+                                                        job,
+                                                        sub,
+                                                        &mut en2_counter,
+                                                        version_mask,
+                                                        pool_diff,
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                            StratumEvent::SubscribeErr => {
+                                                fail_tag = "subscribe";
+                                                warn!("Stratum subscribe failed; reconnecting...");
                                                 break 'session;
                                             }
+                                            StratumEvent::SetExtranonce(info) => {
+                                                info!(
+                                                    "Stratum extranonce updated (en2_size={})",
+                                                    info.extranonce2_size
+                                                );
+                                                sub_info = Some(info);
+                                                critical_section::with(|cs| {
+                                                    let mut q = SHARE_QUEUE.borrow(cs).borrow_mut();
+                                                    if !q.is_empty() {
+                                                        SHARES_STALE.fetch_add(
+                                                            q.len() as u32,
+                                                            Ordering::Relaxed,
+                                                        );
+                                                        q.clear();
+                                                    }
+                                                });
+                                                if let (Some(sub), Some(job)) =
+                                                    (sub_info.as_ref(), last_job.as_deref())
+                                                {
+                                                    publish_stratum_job(
+                                                        job,
+                                                        sub,
+                                                        &mut en2_counter,
+                                                        version_mask,
+                                                        pool_diff,
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                            StratumEvent::Ping { id } => {
+                                                format_pong(id, &mut tx_msg);
+                                                if tx_io.write_all(tx_msg.as_bytes()).await.is_err() {
+                                                    break 'session;
+                                                }
+                                            }
+                                            StratumEvent::Reconnect { host, port, wait_s } => {
+                                                warn!(
+                                                    "Stratum client.reconnect requested (wait={}s)",
+                                                    wait_s
+                                                );
+                                                if host.is_some() || port.is_some() {
+                                                    *RECONNECT_TARGET.lock().await = Some((
+                                                        host.unwrap_or_default(),
+                                                        port.unwrap_or(p.port),
+                                                    ));
+                                                }
+                                                reconnect_wait_s = Some((wait_s.min(30)) as u64);
+                                                intentional_break = true;
+                                                break 'session;
+                                            }
+                                            StratumEvent::SetDifficulty(d) => {
+                                                pool_diff = d;
+                                                critical_section::with(|cs| {
+                                                    POOL_DIFF.borrow(cs).set(d);
+                                                });
+                                                info!("Stratum difficulty: {}", d);
+                                            }
+                                            StratumEvent::Notify(job) => {
+                                                if let Some(ref sub) = sub_info {
+                                                    got_job = true;
+                                                    publish_stratum_job(
+                                                        &job,
+                                                        sub,
+                                                        &mut en2_counter,
+                                                        version_mask,
+                                                        pool_diff,
+                                                        true,
+                                                    );
+                                                }
+                                                last_job = Some(job);
+                                            }
+                                            StratumEvent::ShareReply {
+                                                id,
+                                                accepted,
+                                                stale,
+                                                error,
+                                            } => {
+                                                if id == auth_id {
+                                                    if accepted {
+                                                        authorized = true;
+                                                        reconnect_backoff_s = 3;
+                                                        POOL_CONNECTED.store(true, Ordering::Relaxed);
+                                                        info!("Stratum authorized!");
+                                                    } else {
+                                                        fail_tag = "auth";
+                                                        warn!(
+                                                            "Stratum authorize failed; reconnecting..."
+                                                        );
+                                                        break 'session;
+                                                    }
+                                                } else if id >= first_submit_id {
+                                                    let slot_idx =
+                                                        ((id - first_submit_id) as usize) & 7;
+                                                    let slot = sent_shares[slot_idx];
+                                                    let (s_pdiff, s_diff) = if slot.0 == id {
+                                                        if let Some(t) = slot.3 {
+                                                            POOL_PING_MS.store(
+                                                                t.elapsed().as_millis().min(9999)
+                                                                    as u32,
+                                                                Ordering::Relaxed,
+                                                            );
+                                                        }
+                                                        sent_shares[slot_idx].3 = None;
+                                                        (slot.1, slot.2)
+                                                    } else {
+                                                        (pool_diff, pool_diff)
+                                                    };
+                                                    let ns = NotableShare {
+                                                        uptime_s: Instant::now().as_secs() as u32,
+                                                        diff: s_diff,
+                                                        accepted,
+                                                    };
+                                                    if !stale || accepted {
+                                                        critical_section::with(|cs| {
+                                                            let mut h = SHARED_HISTORY
+                                                                .borrow(cs)
+                                                                .borrow_mut();
+                                                            let n = (h.notable_len as usize)
+                                                                .min(h.notable.len());
+                                                            if n < h.notable.len() {
+                                                                h.notable[n] = ns;
+                                                                h.notable_len = (n + 1) as u8;
+                                                            } else {
+                                                                h.notable.rotate_left(1);
+                                                                h.notable[7] = ns;
+                                                            }
+                                                        });
+                                                    }
+                                                    if accepted {
+                                                        consec_rej = 0;
+                                                        if !use_backup && primary_fails > 0 {
+                                                            primary_fails = 0;
+                                                            critical_section::with(|cs| {
+                                                                FAILOVER_REASON
+                                                                    .borrow(cs)
+                                                                    .borrow_mut()
+                                                                    .clear();
+                                                            });
+                                                        }
+                                                        SHARES_OK.fetch_add(1, Ordering::Relaxed);
+                                                        critical_section::with(|cs| {
+                                                            let cell = OK_WORK_DIFF.borrow(cs);
+                                                            cell.set(cell.get() + s_pdiff);
+                                                        });
+                                                        SHARE_FLASH.store(true, Ordering::Relaxed);
+                                                        UDP_CELEBRATE_SIG.signal(());
+                                                        critical_section::with(|cs| {
+                                                            LAST_SHARE_ERR
+                                                                .borrow(cs)
+                                                                .borrow_mut()
+                                                                .clear();
+                                                        });
+                                                        info!("Share #{} ACCEPTED!", id);
+                                                    } else {
+                                                        let err_s = error.unwrap_or_else(|| {
+                                                            cyd_miner_rs::hstr(if stale {
+                                                                "stale"
+                                                            } else {
+                                                                "rejected"
+                                                            })
+                                                        });
+                                                        critical_section::with(|cs| {
+                                                            *LAST_SHARE_ERR
+                                                                .borrow(cs)
+                                                                .borrow_mut() = err_s.clone();
+                                                        });
+                                                        if stale {
+                                                            SHARES_STALE
+                                                                .fetch_add(1, Ordering::Relaxed);
+                                                            warn!(
+                                                                "Share #{} stale ({})",
+                                                                id, err_s
+                                                            );
+                                                        } else {
+                                                            SHARES_REJ
+                                                                .fetch_add(1, Ordering::Relaxed);
+                                                            consec_rej =
+                                                                consec_rej.saturating_add(1);
+                                                            warn!(
+                                                                "Share #{} rejected ({})",
+                                                                id, err_s
+                                                            );
+                                                            if consec_rej >= 10 {
+                                                                fail_tag = "rej_10x";
+                                                                warn!(
+                                                                    "10x consecutive share rejections; reconnecting/failing over"
+                                                                );
+                                                                record_primary_fail(
+                                                                    has_backup,
+                                                                    &mut use_backup,
+                                                                    &mut primary_fails,
+                                                                    &mut backup_started_at,
+                                                                    "rej_10x",
+                                                                    true,
+                                                                );
+                                                                break 'session;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            StratumEvent::Unknown => {}
                                         }
                                     }
                                 }
                             }
-                            StratumEvent::Unknown => {}
                         }
                     }
                 }
             }
+        }
+
+        if skip_cleanup {
+            wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false).await;
+            continue;
         }
 
         if !intentional_break && (!authorized || !got_job || fail_tag == "silence_180s") {

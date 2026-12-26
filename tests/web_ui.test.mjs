@@ -176,3 +176,22 @@ test("v1.2.0 UI controls & sensor/TLS/SD wiring in index.html", () => {
     assert.ok(indexHtml.includes(needle), `index.html missing ${needle}`);
   }
 });
+
+test("v1.3.0 UI controls, SD export, power card, Night Clock, ST7789, mqtts & Fleet Restore/GH OTA", () => {
+  for (const needle of [
+    "pwr_card",
+    "pw_w",
+    "sd_dl",
+    "sd_clr",
+    "/api/sd/csv",
+    "/api/sd/clear",
+    "fleetRestoreAll",
+    "fleetGithubOta",
+    "f_st7",
+    "f_nclk",
+    "f_ina",
+    "mqtts://",
+  ]) {
+    assert.ok(indexHtml.includes(needle), `index.html missing ${needle}`);
+  }
+});

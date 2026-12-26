@@ -155,6 +155,7 @@ pub struct UiSnapshot {
     pub mine_window_paused: bool,
     pub spark_window: u8,
     pub show_qr: bool,
+    pub night_clock_active: bool,
 }
 
 impl Default for UiSnapshot {
@@ -231,6 +232,7 @@ impl Default for UiSnapshot {
             mine_window_paused: false,
             spark_window: 0,
             show_qr: false,
+            night_clock_active: false,
         }
     }
 }
@@ -559,6 +561,10 @@ pub fn draw_full<D: DrawTarget<Color = Rgb565>>(
     snap: &UiSnapshot,
     env_hist: Option<&crate::env::EnvHistory>,
 ) -> Result<(), D::Error> {
+    if snap.night_clock_active && !snap.ap_mode {
+        disp.clear(BG)?;
+        return draw_night_clock(disp, snap, None);
+    }
     let eh = env_hist.unwrap_or(&EMPTY_ENV_HIST);
     disp.clear(BG)?;
     draw_header(disp, snap)?;
@@ -574,6 +580,119 @@ pub fn draw_full<D: DrawTarget<Color = Rgb565>>(
         }
     }
     draw_footer(disp, snap)?;
+    Ok(())
+}
+
+/// Ultra-dim red/amber minimalist Night Clock screen (zero-flicker 2x digits on pure black).
+fn draw_night_clock<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    snap: &UiSnapshot,
+    prev: Option<&UiSnapshot>,
+) -> Result<(), D::Error> {
+    const NC_MAIN: Rgb565 = Rgb565::new(14, 5, 0);
+    const NC_DIM: Rgb565 = Rgb565::new(8, 2, 0);
+
+    let mut time_s: String<8> = String::new();
+    if let Some((hh, mm)) = snap.clock_hhmm {
+        let _ = write!(time_s, "{:02}:{:02}", hh, mm);
+    } else {
+        let h = (snap.uptime_secs / 3600) % 100;
+        let m = (snap.uptime_secs % 3600) / 60;
+        let _ = write!(time_s, "{:02}:{:02}", h, m);
+    }
+    let mut prev_time_s: String<8> = String::new();
+    let prev_t_opt = prev.map(|p| {
+        if let Some((hh, mm)) = p.clock_hhmm {
+            let _ = write!(prev_time_s, "{:02}:{:02}", hh, mm);
+        } else {
+            let h = (p.uptime_secs / 3600) % 100;
+            let m = (p.uptime_secs % 3600) / 60;
+            let _ = write!(prev_time_s, "{:02}:{:02}", h, m);
+        }
+        prev_time_s.as_str()
+    });
+    if prev_t_opt != Some(time_s.as_str()) {
+        draw_text_2x_centered_diff(
+            disp,
+            time_s.as_str(),
+            prev_t_opt,
+            160,
+            66,
+            10,
+            310,
+            &FONT_10X20,
+            NC_MAIN,
+            BG,
+        )?;
+    }
+
+    let date_dirty = prev.is_none_or(|p| {
+        let pd = p.clock_dt.map(|d| (d.0, d.1, d.2, d.6));
+        let cd = snap.clock_dt.map(|d| (d.0, d.1, d.2, d.6));
+        pd != cd
+    });
+    if date_dirty {
+        fill_rect(disp, 10, 124, 300, 18, BG)?;
+        if let Some((yr, mo, dy, _, _, _, wd)) = snap.clock_dt {
+            const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            const MONS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let mut ds: String<24> = String::new();
+            let _ = write!(
+                ds,
+                "{} {:02} {} {}",
+                DAYS[(wd as usize) % 7],
+                dy,
+                MONS[(mo.saturating_sub(1) as usize) % 12],
+                yr
+            );
+            Text::with_alignment(
+                ds.as_str(),
+                Point::new(160, 136),
+                MonoTextStyle::new(&FONT_7X13_BOLD, NC_DIM),
+                Alignment::Center,
+            )
+            .draw(disp)?;
+        }
+    }
+
+    let sub_dirty = prev.is_none_or(|p| {
+        p.mining_enabled != snap.mining_enabled
+            || p.env.connected != snap.env.connected
+            || q_f32(p.env.temp_c, 10.0) != q_f32(snap.env.temp_c, 10.0)
+            || q_f32(p.total_khs, 0.1) != q_f32(snap.total_khs, 0.1)
+            || p.use_fahrenheit != snap.use_fahrenheit
+    });
+    if sub_dirty {
+        fill_rect(disp, 10, 174, 300, 16, BG)?;
+        let mut sub: String<40> = String::new();
+        if snap.env.connected && snap.env.sensor.has_temp() {
+            let t = if snap.use_fahrenheit {
+                snap.env.temp_c * 1.8 + 32.0
+            } else {
+                snap.env.temp_c
+            };
+            let u = if snap.use_fahrenheit { "F" } else { "C" };
+            let _ = write!(sub, "{:.1}{}  ", t, u);
+        }
+        if snap.mining_enabled {
+            if snap.total_khs >= 1000.0 {
+                let _ = write!(sub, "{:.2} MH/s", snap.total_khs / 1000.0);
+            } else {
+                let _ = write!(sub, "{:.0} KH/s", snap.total_khs);
+            }
+        } else {
+            let _ = sub.push_str("PAUSED");
+        }
+        Text::with_alignment(
+            sub.as_str(),
+            Point::new(160, 186),
+            MonoTextStyle::new(&FONT_6X10, NC_DIM),
+            Alignment::Center,
+        )
+        .draw(disp)?;
+    }
     Ok(())
 }
 
@@ -648,6 +767,14 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
     prev: Option<&UiSnapshot>,
     env_hist: Option<&crate::env::EnvHistory>,
 ) -> Result<(), D::Error> {
+    let nc_now = snap.night_clock_active && !snap.ap_mode;
+    let nc_prev = prev.is_some_and(|p| p.night_clock_active && !p.ap_mode);
+    if nc_now != nc_prev {
+        return draw_full(disp, snap, env_hist);
+    }
+    if nc_now {
+        return draw_night_clock(disp, snap, prev);
+    }
     let env_hist = env_hist.unwrap_or(&EMPTY_ENV_HIST);
     let hdr_worker_dirty = prev.map_or(false, |p| p.worker != snap.worker || p.accent != snap.accent);
     if hdr_worker_dirty {
@@ -736,6 +863,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || p.blocks_found != snap.blocks_found
                     || (p.total_khs == 0.0) != (snap.total_khs == 0.0)
                     || q_f32(p.total_khs, 0.1) != q_f32(snap.total_khs, 0.1)
+                    || p.env.has_power != snap.env.has_power
+                    || q_f32(p.env.power_w, 100.0) != q_f32(snap.env.power_w, 100.0)
             });
             if hero_dirty {
                 fill_rect(disp, 14, 54, 172, 46, CARD_BG)?;
@@ -782,7 +911,10 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                 if snap.blocks_found > 0 {
                     let _ = write!(sub2, "BLK:{} ", snap.blocks_found);
                 }
-                if snap.fast_fee_sat > 0 && !odds_str.is_empty() {
+                if snap.env.has_power && snap.env.power_w > 0.05 {
+                    let eff = snap.total_khs / snap.env.power_w;
+                    let _ = write!(sub2, "{:.2}W ({:.0} KH/W)", snap.env.power_w, eff);
+                } else if snap.fast_fee_sat > 0 && !odds_str.is_empty() {
                     let _ = write!(sub2, "{}sat | {}", snap.fast_fee_sat, odds_str);
                 } else if snap.fast_fee_sat > 0 {
                     let _ = write!(sub2, "fee {} sat/vB", snap.fast_fee_sat);
@@ -971,6 +1103,8 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
                     || p.mining_enabled != snap.mining_enabled
                     || p.mine_window_paused != snap.mine_window_paused
                     || p.accent != snap.accent
+                    || p.env.has_power != snap.env.has_power
+                    || q_f32(p.env.power_w, 100.0) != q_f32(snap.env.power_w, 100.0)
             });
             if bench_dirty {
                 draw_bench_values(disp, snap)?;
@@ -2369,14 +2503,30 @@ fn draw_env_clock_values<D: DrawTarget<Color = Rgb565>>(
                     "{:.1}{} | {:.0}% | {:.1}hPa | IAQ {}",
                     disp_temp, unit, e.humidity_pct, e.pressure_hpa, e.iaq_score
                 );
-            } else if e.sensor.has_humidity() {
+            } else if e.sensor.has_co2() {
+                let _ = write!(
+                    l1,
+                    "{:.1}{} | {:.0}% | CO2 {}ppm",
+                    disp_temp, unit, e.humidity_pct, e.co2_ppm
+                );
+            } else if e.sensor.has_humidity() && e.sensor.has_pressure() {
                 let _ = write!(
                     l1,
                     "{:.1}{} | {:.0}% | {:.1}hPa | {:.0}m",
                     disp_temp, unit, e.humidity_pct, e.pressure_hpa, e.altitude_m
                 );
-            } else {
+            } else if e.sensor.has_humidity() {
+                let _ = write!(
+                    l1,
+                    "{:.1}{} | {:.0}% | Dew {:.1}{}",
+                    disp_temp, unit, e.humidity_pct, e.dew_point_c, unit
+                );
+            } else if e.sensor.has_pressure() {
                 let _ = write!(l1, "{:.1}{} | {:.1} hPa | {:.0}m", disp_temp, unit, e.pressure_hpa, e.altitude_m);
+            } else if e.has_power {
+                let _ = write!(l1, "{:.2}V | {:.0}mA | {:.2}W", e.bus_v, e.current_ma, e.power_w);
+            } else if e.has_lux {
+                let _ = write!(l1, "Ambient Light: {:.1} lx", e.lux);
             }
         }
         Text::with_alignment(
@@ -2461,6 +2611,22 @@ fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnaps
     line.clear();
     let _ = write!(line, "{:>6.1} KH/s", snap.total_khs);
     Text::new(line.as_str(), Point::new(132, 134), MonoTextStyle::new(&FONT_7X13_BOLD, EMERALD)).draw(disp)?;
+
+    if snap.env.has_power {
+        fill_rect(disp, 14, 172, 200, 16, CARD_BG)?;
+        let eff = if snap.env.power_w > 0.05 {
+            snap.total_khs / snap.env.power_w
+        } else {
+            0.0
+        };
+        let mut pl: String<32> = String::new();
+        let _ = write!(
+            pl,
+            "{:.2}V {:.0}mA {:.2}W ({:.0}K/W)",
+            snap.env.bus_v, snap.env.current_ma, snap.env.power_w, eff
+        );
+        Text::new(pl.as_str(), Point::new(16, 184), MonoTextStyle::new(&FONT_6X10, GOLD)).draw(disp)?;
+    }
 
     // Interactive Mining Pause / Resume pill (tap x=216..306, y=152..184)
     let (pill_bg, pill_fg, pill_txt) = if snap.mine_window_paused {

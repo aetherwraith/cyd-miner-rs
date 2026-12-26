@@ -152,6 +152,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
   <div class="card ok"><div class="lbl">Shares</div><div class="val" id="sh">0/0</div><div class="sub" id="pd">diff --</div></div>
   <div class="card gold"><div class="lbl">Best Difficulty</div><div class="val" id="sb">0.00</div><div class="sub" id="ab">all 0.00</div></div>
   <div class="card blue"><div class="lbl">Jobs &amp; Solo Odds</div><div class="val" id="jb">#0</div><div class="sub" id="ip">--</div></div>
+  <div class="card gold" id="pwr_card" style="display:none"><div class="lbl">Power &amp; Efficiency</div><div class="val" id="pw_w">-- W</div><div class="sub" id="pw_sub">-- V &bull; -- mA &bull; -- KH/s/W</div></div>
 </div>
 <div class="card cfg-card">
   <form id="cfg">
@@ -189,8 +190,8 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
 
     <div class="sec-h"><span>MQTT (Home Assistant)</span></div>
     <div class="chk"><input id="f_mqe" type="checkbox"><label for="f_mqe" style="margin:0">MQTT Enabled</label></div>
-    <div><label for="f_mqh">Broker Host</label><input id="f_mqh" maxlength="64" placeholder="optional"></div>
-    <div><label for="f_mqp">Port</label><input id="f_mqp" type="number" min="1" max="65535" value="1883"></div>
+    <div><label for="f_mqh">Broker Host (optional mqtts:// for TLS)</label><input id="f_mqh" maxlength="64" placeholder="host or mqtts://broker.example"></div>
+    <div><label for="f_mqp">Port (1883 TCP / 8883 TLS)</label><input id="f_mqp" type="number" min="1" max="65535" value="1883"></div>
     <div><label for="f_mqt">Base Topic</label><input id="f_mqt" maxlength="40" placeholder="blank = hostname"></div>
     <div><label for="f_mqu">Username</label><input id="f_mqu" maxlength="32" placeholder="optional"></div>
     <div><div style="display:flex;justify-content:space-between;align-items:center"><label for="f_mqpw">Password</label><label for="f_mqpw_clr" style="margin:0;color:var(--mut)"><input id="f_mqpw_clr" type="checkbox" style="width:auto;vertical-align:middle"> clear</label></div><input id="f_mqpw" type="password" maxlength="64" placeholder="leave blank to keep"></div>
@@ -219,7 +220,9 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div class="chk"><input id="f_ab" type="checkbox"><label for="f_ab" style="margin:0">Auto Backlight (LDR)</label></div>
     <div class="chk"><input id="f_fl" type="checkbox"><label for="f_fl" style="margin:0">Flip Display 180&deg;</label></div>
     <div class="chk"><input id="f_inv" type="checkbox"><label for="f_inv" style="margin:0">Invert Colors</label></div>
+    <div class="chk"><input id="f_st7" type="checkbox"><label for="f_st7" style="margin:0">ST7789 Panel (Dual-USB CYD, reboot)</label></div>
     <div class="chk"><input id="f_nd" type="checkbox"><label for="f_nd" style="margin:0">Night Dimming (Solar or Fixed)</label></div>
+    <div class="chk"><input id="f_nclk" type="checkbox"><label for="f_nclk" style="margin:0">Night Clock Mode (dim amber clock)</label></div>
     <div><label for="f_nbr">Night Brightness (%, 0=off)</label><input id="f_nbr" type="number" min="0" max="100" value="8"></div>
     <div><label for="f_nf">Night Fade (mins)</label><input id="f_nf" type="number" min="0" max="120" value="30"></div>
     <div><label for="f_ns">Fixed Night Start (HH:MM, blank=solar)</label><input id="f_ns" maxlength="5" placeholder="e.g. 22:00"></div>
@@ -240,6 +243,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div class="chk"><input id="f_fah" type="checkbox"><label for="f_fah" style="margin:0">Display Env Temp in &deg;F</label></div>
     <div class="chk"><input id="f_cyc" type="checkbox"><label for="f_cyc" style="margin:0">Auto-Cycle Views (Dash + Env Pages)</label></div>
     <div><label for="f_cys">Cycle Interval (secs, 3-300)</label><input id="f_cys" type="number" min="3" max="300" value="10"></div>
+    <div><label for="f_ina">INA219/226 Shunt (m&Omega;, default 100)</label><input id="f_ina" type="number" min="1" max="5000" value="100"></div>
     <div class="chk"><input id="f_chm" type="checkbox"><label for="f_chm" style="margin:0">Onboard Speaker Chime (GPIO26, block/storm)</label></div>
 
     <div class="sec-h"><span>Security, Webhooks &amp; Self-Hosting (Optional)</span></div>
@@ -275,8 +279,11 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-size:11px;color:var(--txt);cursor:pointer"><input id="fl_auto" type="checkbox" style="width:auto" onchange="toggleFleetAuto()">Auto 10s</label>
     <button type="button" class="sec sm" onclick="fleetCmd('/api/identify')">Identify All</button>
     <button type="button" class="sec sm" onclick="fleetBackupAll()">Backup All JSON</button>
+    <button type="button" class="sec sm" onclick="$('fl_rst').click()">Restore Backup</button>
+    <input id="fl_rst" type="file" accept=".json,application/json" style="display:none" onchange="fleetRestoreAll(this)">
     <button type="button" class="sec sm" onclick="exportFleetCsv()">Export CSV</button>
     <button type="button" class="sec sm" onclick="startFleetOta()">Rolling OTA (.bin)</button>
+    <button type="button" class="sec sm" onclick="fleetGithubOta()">GitHub Latest OTA</button>
     <label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-size:11px;color:var(--mut);cursor:pointer"><input id="fl_can" type="checkbox" checked style="width:auto">Canary 1st</label>
     <input id="fl_bin" type="file" accept=".bin" style="display:none" onchange="fleetRollingOta(this)">
     <span id="fl_sum" style="font-size:12px;color:var(--mut);margin-inline-start:auto"></span>
@@ -292,10 +299,12 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
   <div id="fl_list" style="font-family:ui-monospace,monospace;font-size:12px;overflow-x:auto"></div>
 </div>
 <div id="diag_box" class="card" style="display:none;margin-top:16px">
-  <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
     <b style="font-size:12px;color:var(--cyan)">HARDWARE DIAGNOSTICS</b>
     <button type="button" class="sec sm" onclick="openDiag(false)">Refresh</button>
     <button type="button" class="sec sm" onclick="openDiag(true)">I2C Bus Scan</button>
+    <button type="button" id="sd_dl" class="sec sm" style="display:none" onclick="dlSdCsv()">Download CSV</button>
+    <button type="button" id="sd_clr" class="sec sm" style="display:none;color:var(--warn)" onclick="clearSdCsv()">Clear CSV</button>
     <button type="button" class="sec sm" onclick="$('diag_box').style.display='none'">Close</button>
   </div>
   <pre id="diag_pre" style="font-size:11px;color:var(--txt);white-space:pre-wrap;word-break:break-word"></pre>
@@ -384,8 +393,13 @@ function applyTel(d){
   const odds=fmtOdds(d.rate_khs,d.net_diff);
   $('ip').textContent=d.ip+(odds?' \u2022 '+odds:'');
   if(d.ip&&!$('fl_sub').value&&d.ip!=='--')$('fl_sub').value=d.ip.split('.').slice(0,3).join('.')+'.';
-  const eb=$('env_box');
-  if(d.env&&d.env.connected){
+  const eb=$('env_box'),pc=$('pwr_card');
+  if(d.pwr&&d.pwr.connected){
+    pc.style.display='';
+    $('pw_w').textContent=d.pwr.w.toFixed(2)+' W';
+    $('pw_sub').textContent=d.pwr.v.toFixed(2)+'V \u2022 '+Math.round(d.pwr.ma)+'mA \u2022 '+d.pwr.eff.toFixed(0)+' KH/s/W ('+d.pwr.chip+')';
+  }else{pc.style.display='none';}
+  if(d.env&&d.env.connected&&d.env.sensor!=='INA219'&&d.env.sensor!=='INA226'){
     const e=d.env,uf=!!d.use_fahrenheit,ft=c=>uf?(c*1.8+32).toFixed(1)+'\u00b0F':c.toFixed(1)+'\u00b0C';
     curRawTemp=e.raw_temp_c;
     eb.style.display='';
@@ -497,8 +511,8 @@ function onSyncToggle(){
 function numOr(v,d){const n=parseFloat(v);return Number.isFinite(n)?n:d;}
 let hasAuth=false,lastBody=null,isImported=false;
 const SFIELDS=[['f_hn','hostname'],['f_ssid','ssid'],['f_bw','backup_wallet'],['f_bk','backup_worker'],['f_mqh','mqtt_host'],['f_mqt','mqtt_topic'],['f_mqu','mqtt_user'],['f_sip','static_ip'],['f_sgw','static_gw'],['f_smk','static_mask'],['f_sdn','static_dns'],['f_ntp','ntp_host'],['f_cau','chain_api_url'],['f_alu','alert_url']];
-const NFIELDS=[['f_sd','pool_suggest_diff',0,0,4294967295],['f_bsd','backup_suggest_diff',0,0,4294967295],['f_tz','tz_offset_mins',0,-720,840],['f_to','screen_timeout_mins',0,0,255],['f_br','brightness',25,1,100],['f_lb','led_brightness',40,1,100],['f_tl','temp_limit',85,0,95],['f_toff','temp_offset',0,-30,30],['f_nbr','night_brightness',8,0,100],['f_nf','night_fade_mins',30,0,120],['f_cys','env_cycle_secs',10,3,300]];
-const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_nd','night_dim',false],['f_auth','auth_enabled',false],['f_osha','ota_require_sha256',false],['f_min','mining_enabled',true],['f_aqn','auto_qnh',true],['f_fah','use_fahrenheit',false],['f_cyc','env_auto_cycle',false],['f_chm','dac_chime',false],['f_loc','local_only_chain',false]];
+const NFIELDS=[['f_sd','pool_suggest_diff',0,0,4294967295],['f_bsd','backup_suggest_diff',0,0,4294967295],['f_tz','tz_offset_mins',0,-720,840],['f_to','screen_timeout_mins',0,0,255],['f_br','brightness',25,1,100],['f_lb','led_brightness',40,1,100],['f_tl','temp_limit',85,0,95],['f_toff','temp_offset',0,-30,30],['f_nbr','night_brightness',8,0,100],['f_nf','night_fade_mins',30,0,120],['f_cys','env_cycle_secs',10,3,300],['f_ina','ina_shunt_mohm',100,1,5000]];
+const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_st7','st7789',false],['f_nd','night_dim',false],['f_nclk','night_clock',false],['f_auth','auth_enabled',false],['f_osha','ota_require_sha256',false],['f_min','mining_enabled',true],['f_aqn','auto_qnh',true],['f_fah','use_fahrenheit',false],['f_cyc','env_auto_cycle',false],['f_chm','dac_chime',false],['f_loc','local_only_chain',false]];
 function parseHHMM(s){const m=/^(\d{1,2}):(\d{2})$/.exec((s||'').trim());if(!m)return -1;const h=+m[1],mn=+m[2];return h<24&&mn<60?h*60+mn:-1;}
 function fmtHHMM(v){return v>=0&&v<1440?String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0'):'';}
 function buildBody(){
@@ -753,10 +767,29 @@ async function openDiag(doScan){
       'Heap Free   : '+Math.round((d.heap_free||0)/1024)+' KB (min '+Math.round((d.heap_min_free||0)/1024)+' KB)\n'+
       'Reset / Up  : '+d.reset_reason+' | up '+(fmtDur(d.uptime_s)||'0s')+(d.last_crash?' | prev_crash='+d.last_crash:'')+'\n'+
       'Env Sensor  : '+d.env_sensor+(d.env_addr?' (0x'+Number(d.env_addr).toString(16)+' SDA='+d.env_sda+' SCL='+d.env_scl+')':'')+'\n'+
-      'microSD Log : '+(d.sd_present?('CYDLOG.CSV ('+(d.sd_rows||0)+' rows)'):'no FAT32 card')+'\n'+
+      'microSD Log : '+(d.sd_present?('CYDLOG.CSV ('+(d.sd_rows||0)+' rows, '+((d.sd_bytes||0)/1024).toFixed(1)+' KB)'):'no FAT32 card')+'\n'+
       'I2C Bus     : '+((d.i2c_addrs&&d.i2c_addrs.length)?d.i2c_addrs.join(', '):'(none)');
+    $('sd_dl').style.display=$('sd_clr').style.display=d.sd_present?'':'none';
   }catch(e){$('diag_pre').textContent='Diag failed: '+(e.message||'net');}
   b.scrollIntoView({behavior:'smooth'});
+}
+async function dlSdCsv(){
+  try{
+    const r=await apiReq('/api/sd/csv');
+    if(!r.ok){$('msg').textContent='SD CSV error ('+r.status+')';return;}
+    const u=URL.createObjectURL(await r.blob());
+    const a=document.createElement('a');a.href=u;a.download=(curHost||'cyd')+'-cydlog.csv';a.click();
+    setTimeout(()=>URL.revokeObjectURL(u),1000);
+  }catch(e){$('msg').textContent='SD download failed';}
+}
+async function clearSdCsv(){
+  if(!confirm('Truncate CYDLOG.CSV on the microSD card and start fresh?'))return;
+  try{
+    const r=await apiPost('/api/sd/clear');
+    $('msg').textContent=r.ok?'microSD CSV cleared':'Clear failed ('+r.status+')';
+    if(r.ok)openDiag(false);
+  }catch(e){$('msg').textContent='SD clear failed';}
+  setTimeout(()=>$('msg').textContent='',2500);
 }
 async function testAlert(){
   try{
@@ -854,6 +887,56 @@ async function fleetBackupAll(){
   const a=document.createElement('a');a.href=u;a.download='cyd-fleet-backup.json';a.click();
   setTimeout(()=>URL.revokeObjectURL(u),1000);
   $('fl_sum').textContent='Backed up '+ok+'/'+fleet.length+' node configs';
+}
+async function fleetRestoreAll(inp){
+  const f=inp.files[0];inp.value='';if(!f||otaRunning)return;
+  if(!fleet.length){$('fl_sum').textContent='Scan fleet first';return;}
+  let data;
+  try{data=JSON.parse(await f.text());}catch(e){$('fl_sum').textContent='Invalid JSON backup file';return;}
+  const entries=data&&data.nodes&&typeof data.nodes==='object'?Object.entries(data.nodes):[];
+  if(!entries.length){$('fl_sum').textContent='Backup JSON has no "nodes" entries';return;}
+  const lh=location.hostname.toLowerCase(),ch=curHost.toLowerCase();
+  const isSelf=d=>{
+    const ip=d._ip||d.ip||'',hn=(d.hostname||'').toLowerCase();
+    return (ip&&(ip===lh||ip===curIp))||(hn&&(lh===hn||lh===hn+'.local'||(ch&&hn===ch)));
+  };
+  const plan=[];
+  for(const [bip,rec] of entries){
+    if(!rec||!rec.config||typeof rec.config!=='object')continue;
+    let node=fleet.find(d=>(d._ip||d.ip)===bip);
+    if(!node&&rec.hostname){
+      const want=String(rec.hostname).toLowerCase();
+      const hits=fleet.filter(d=>(d.hostname||'').toLowerCase()===want);
+      if(hits.length===1)node=hits[0];
+    }
+    if(node&&!node._offline)plan.push({node,cfg:rec.config});
+  }
+  if(!plan.length){$('fl_sum').textContent='No online fleet nodes matched backup';return;}
+  const ordered=[...plan.filter(x=>!isSelf(x.node)),...plan.filter(x=>isSelf(x.node))];
+  if(!confirm('Restore config from '+f.name+' to '+ordered.length+' matching fleet node(s)? (Masked "********" secrets are preserved)'))return;
+  let tok=lsGet('cyd_tok'),ok=0,errs=[],askedAuth=false;
+  for(let i=0;i<ordered.length;i++){
+    const {node,cfg}=ordered[i],ip=node._ip||node.ip,name=node.hostname||ip;
+    const clean={};
+    for(const [k,v] of Object.entries(cfg)){if(v!=='********')clean[k]=v;}
+    $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] Restoring '+name+'...';
+    const post=async()=>{
+      const h={'Content-Type':'application/json'};if(tok)h['Authorization']='Bearer '+tok;
+      const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),6000);
+      try{return await fetch('http://'+ip+'/api/config',{method:'POST',headers:h,body:JSON.stringify(clean),signal:ac.signal});}
+      finally{clearTimeout(tm);}
+    };
+    try{
+      let r=await post();
+      if(r.status===401&&!askedAuth){
+        askedAuth=true;
+        const t=prompt('Admin password required for '+name+':');
+        if(t){tok=t;lsSet('cyd_tok',t);r=await post();}
+      }
+      if(r.ok)ok++;else errs.push(name+'('+r.status+')');
+    }catch(e){errs.push(name+'(net)');}
+  }
+  $('fl_sum').textContent='Restored '+ok+'/'+ordered.length+' nodes'+(errs.length?' | failed: '+errs.join(', '):'!');
 }
 function renderFleet(keepSum){
   const fl=$('fl_list');fl.textContent='';
@@ -953,7 +1036,7 @@ async function fleetSyncCfg(){
   const cats=[];const keys=[];
   if($('sc_pool').checked){cats.push('Pool');keys.push('pool_host','pool_port','wallet','pool_suggest_diff','pool_extranonce_sub','backup_pool_host','backup_pool_port','backup_wallet','backup_suggest_diff','backup_extranonce_sub','currency','coin','mine_start_mins','mine_end_mins');}
   if($('sc_loc').checked){cats.push('Location');keys.push('timezone','tz_offset_mins','latitude','longitude','ntp_host');}
-  if($('sc_disp').checked){cats.push('Display');keys.push('night_dim','night_brightness','night_fade_mins','night_start_mins','night_end_mins','invert_colors','auto_brightness','temp_limit','dac_chime');}
+  if($('sc_disp').checked){cats.push('Display');keys.push('night_dim','night_clock','night_brightness','night_fade_mins','night_start_mins','night_end_mins','invert_colors','auto_brightness','temp_limit','dac_chime');}
   if($('sc_sec').checked){cats.push('Security/LAN');keys.push('chain_api_url','local_only_chain','alert_url','ota_require_sha256');}
   if(!keys.length){$('fl_sum').textContent='Select at least one sync category';return;}
   if(!confirm('Sync ['+cats.join(', ')+'] settings to '+fleet.length+' fleet nodes? (Preserves each node hostname, worker, static IP & colour)'))return;
@@ -978,7 +1061,98 @@ function startFleetOta(){
 }
 async function fleetRollingOta(inp){
   const f=inp.files[0];inp.value='';if(!f||!fleet.length||otaRunning)return;
-  const buf=new Uint8Array(await f.arrayBuffer());
+  await fleetRollingOtaBuf(new Uint8Array(await f.arrayBuffer()),f.name);
+}
+async function fleetGithubOta(){
+  if(otaRunning){$('fl_sum').textContent='Rolling OTA already in progress';return;}
+  if(!fleet.length){$('fl_sum').textContent='Scan fleet first';return;}
+  $('fl_sum').textContent='Checking latest GitHub release...';
+  try{
+    const r=await fetch('https://api.github.com/repos/aetherwraith/cyd-miner-rs/releases/latest');
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const rel=await r.json();
+    const bin=(rel.assets||[]).find(a=>a.name.endsWith('.bin'));
+    if(!bin)throw new Error('No .bin asset in '+rel.tag_name);
+    let expectedSha='';
+    if(typeof bin.digest==='string'){const m=bin.digest.match(/[a-fA-F0-9]{64}/);if(m)expectedSha=m[0].toLowerCase();}
+    if(!expectedSha&&rel.body){const m=rel.body.match(/[a-fA-F0-9]{64}/);if(m)expectedSha=m[0].toLowerCase();}
+    const binVer=normVer(rel.tag_name);
+    $('fl_sum').textContent='Downloading '+bin.name+' ('+rel.tag_name+')...';
+    let buf=null;
+    try{
+      const dr=await fetch(bin.browser_download_url);
+      if(dr.ok)buf=new Uint8Array(await dr.arrayBuffer());
+    }catch(_){}
+    if(buf&&buf.length>1024){
+      if(expectedSha&&sha256Hex(buf)!==expectedSha)throw new Error('SHA-256 mismatch on downloaded release!');
+      return await fleetRollingOtaBuf(buf,bin.name);
+    }
+    // Browser CORS fallback: orchestrate canary-first sequential POST /api/ota_url pull directly on each rig
+    otaRunning=true;
+    try{
+      $('fl_sum').textContent='Checking live versions on '+fleet.length+' node(s)...';
+      await refreshFleet(true,true);
+      const dual=fleet.filter(d=>d.hasDualOta!==false);
+      let skipped=dual.filter(d=>!d._offline&&binVer&&normVer(d.version)===binVer);
+      let targets=dual.filter(d=>d._offline||!binVer||normVer(d.version)!==binVer);
+      if(!targets.length){
+        if(!confirm('All '+dual.length+' nodes are already on v'+binVer+'. Force re-pull '+rel.tag_name+' anyway?')){
+          $('fl_sum').textContent='All nodes already on v'+binVer;return;
+        }
+        targets=dual;skipped=[];
+      }else if(!confirm('GitHub URL Rolling OTA '+rel.tag_name+' ('+bin.name+') to '+targets.length+' node(s)?'+(skipped.length?' (Skipping '+skipped.length+' on v'+binVer+')':''))){
+        renderFleet();return;
+      }
+      const lh=location.hostname.toLowerCase(),ch=curHost.toLowerCase();
+      const isSelf=d=>{const ip=d._ip||d.ip||'',hn=(d.hostname||'').toLowerCase();return (ip&&(ip===lh||ip===curIp))||(hn&&(lh===hn||lh===hn+'.local'||(ch&&hn===ch)));};
+      const ordered=[...targets.filter(d=>!isSelf(d)),...targets.filter(isSelf)];
+      const useCanary=$('fl_can')&&$('fl_can').checked&&ordered.length>1;
+      const tok=lsGet('cyd_tok');
+      let ok=0,failed=[],aborted=false,hmacSig='';
+      for(let i=0;i<ordered.length;i++){
+        const node=ordered[i],ip=node._ip||node.ip,name=node.hostname||ip,prevSlot=node.ota_slot||'',prevVer=normVer(node.version);
+        $('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] Pulling '+rel.tag_name+' on '+name+'...';
+        let started=false,lastErr='',hmacPrompted=false;
+        for(let att=0;att<2&&!started;att++){
+          const h={'Content-Type':'application/json'};if(tok)h['Authorization']='Bearer '+tok;
+          const body={url:bin.browser_download_url};if(expectedSha)body.sha256=expectedSha;if(hmacSig)body.sig=hmacSig;
+          try{
+            const pr=await fetch('http://'+ip+'/api/ota_url',{method:'POST',headers:h,body:JSON.stringify(body)});
+            if(pr.ok){started=true;}else{
+              const txt=await pr.text().catch(()=>'');
+              if(pr.status===400&&txt.includes('hmac')&&!hmacPrompted){hmacPrompted=true;const s=prompt('HMAC-SHA256 sig for '+name+':');if(s){hmacSig=s.trim();att--;continue;}}
+              lastErr='HTTP '+pr.status;break;
+            }
+          }catch(e){lastErr=e.message||'net';}
+        }
+        if(!started){failed.push(name+'('+lastErr+')');if(useCanary&&i===0){aborted=true;break;}continue;}
+        let up=false,rolledBack=false;
+        for(let t=0;t<45;t++){
+          await new Promise(rs=>setTimeout(rs,2500));
+          const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),1800);
+          try{
+            const pr=await fetch('http://'+ip+'/probe',{signal:ac.signal});
+            if(pr.ok){
+              const pd=await pr.json();
+              const slotFlipped=!!(prevSlot&&pd.ota_slot&&pd.ota_slot!==prevSlot);
+              const verChanged=!!(binVer&&normVer(pd.version)===binVer&&prevVer!==binVer);
+              if(slotFlipped||verChanged||(!prevSlot&&pd.uptime_s<45)){Object.assign(node,pd,{_ip:ip,_offline:false});saveFleet();renderFleet(true);up=true;break;}
+              if(prevSlot&&pd.ota_slot===prevSlot&&pd.uptime_s<45){Object.assign(node,pd,{_ip:ip,_offline:false});saveFleet();renderFleet(true);rolledBack=true;break;}
+            }
+          }catch(_){}finally{clearTimeout(tm);}
+        }
+        if(up){ok++;if(useCanary&&i===0&&!confirm('Canary '+name+' succeeded on '+(node.version||rel.tag_name)+'. Continue remaining '+(ordered.length-1)+' node(s)?')){aborted=true;break;}}
+        else if(rolledBack){failed.push(name+'(ROLLBACK)');aborted=true;break;}
+        else{failed.push(name+'(timeout)');if(useCanary&&i===0){aborted=true;break;}}
+      }
+      saveFleet();renderFleet();
+      $('fl_sum').textContent='GitHub OTA '+rel.tag_name+': '+ok+'/'+ordered.length+' updated'+(skipped.length?', '+skipped.length+' skipped':'')+(failed.length?' | failed: '+failed.join(', '):'!')+(aborted?' [STOPPED]':'');
+    }finally{otaRunning=false;}
+  }catch(e){$('fl_sum').textContent='GitHub OTA error: '+(e.message||'net');}
+}
+async function fleetRollingOtaBuf(buf,fname){
+  if(!fleet.length||otaRunning)return;
+  const f={name:fname,size:buf.length};
   if(buf.length<1024||buf[0]!==0xe9){$('fl_sum').textContent='Invalid ESP32 firmware .bin (missing 0xE9 magic)';return;}
   const chipId=buf[12]|(buf[13]<<8);
   if(chipId!==0){$('fl_sum').textContent='Invalid firmware: not built for ESP32 (chip_id='+chipId+')';return;}

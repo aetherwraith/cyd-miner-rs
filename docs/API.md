@@ -32,9 +32,11 @@ All HTTP endpoints are served on **port `80`** with `Access-Control-Allow-Origin
 | `GET` | `/events` | No | Server-Sent Events stream pushing 2 s telemetry frames + share/block events |
 | `GET` | `/api/history` | No | 1-hour rolling hashrate history (`2m`, `15m`, `1h` series) |
 | `GET` | `/metrics` | No | Prometheus text exposition format (`cyd_hashrate_khs`, `cyd_shares_*`, `cyd_heap_*`, `cyd_temp_celsius`, `cyd_env_*`, etc.) |
-| `GET` | `/api/diag` | Optional* | Hardware diagnostics: `hw_loop_tier`, `hw_loop_name`, `hw_false_hits`, `hw_stalls`, `ldr_raw`, `heap_free`, `heap_min_free`, `last_crash`, `sd_present`, `sd_rows`, `i2c_addrs`. Append `?scan=1` (*requires auth if enabled*) to trigger a fresh I²C scan |
+| `GET` | `/api/diag` | Optional* | Hardware diagnostics: `hw_loop_tier`, `hw_loop_name`, `hw_false_hits`, `hw_stalls`, `ldr_raw`, `heap_free`, `heap_min_free`, `last_crash`, `sd_present`, `sd_rows`, `sd_bytes`, `i2c_addrs`. Append `?scan=1` (*requires auth if enabled*) to trigger a fresh I²C scan |
 | `POST` | `/api/diag/i2c_scan` | Yes | Trigger an on-demand `0x08..=0x77` I²C bus scan and return discovered addresses |
 | `GET` | `/api/logs` | Yes | In-memory UTF-8-safe ring buffer of recent firmware logs |
+| `GET` | `/api/sd/csv` | Yes | Stream `/CYDLOG.CSV` from an attached FAT32 microSD card in 512 B chunks (`text/csv`, `404` if no card, `503` if busy) |
+| `POST` | `/api/sd/clear` | Yes | Truncate `/CYDLOG.CSV`, free extra FAT32 clusters, and re-write the CSV header |
 
 ### Environmental Sensor Endpoints
 
@@ -76,7 +78,7 @@ All HTTP endpoints are served on **port `80`** with `Access-Control-Allow-Origin
 
 ## MQTT & Home Assistant Auto-Discovery
 
-When `mqtt_host` is configured (default port `1883`, base topic default `cyd-miner/<hostname>`):
+When `mqtt_host` is configured (default port `1883` for plain TCP, or prefix with `mqtts://` / `tls://` / `ssl://` and port `8883` for encrypted TLS; base topic default `cyd-miner/<hostname>`):
 
 - **State topic**: `<topic>/state` (JSON published periodically with hashrate, shares, best diff, temp, RSSI, screen/mining/brightness state, plus all active sensor readings).
 - **Availability (LWT)**: `<topic>/status` (`online` / `offline`, with clean `offline` goodbye on reboot).

@@ -265,6 +265,9 @@ mod roundtrip_tests {
         cfg.ota_hmac_key = crate::hstr("super-secret-hmac-key");
         cfg.dac_chime = true;
         cfg.local_only_chain = true;
+        cfg.night_clock = true;
+        cfg.st7789 = true;
+        cfg.ina_shunt_mohm = 50;
         let mut buf: heapless::String<3584> = heapless::String::new();
         cfg.write_json(false, &mut buf).unwrap();
         assert!(buf.write_str("").is_ok());
@@ -297,6 +300,9 @@ mod roundtrip_tests {
         assert_eq!(parsed.ota_hmac_key.as_str(), "super-secret-hmac-key");
         assert!(parsed.dac_chime);
         assert!(parsed.local_only_chain);
+        assert!(parsed.night_clock);
+        assert!(parsed.st7789);
+        assert_eq!(parsed.ina_shunt_mohm, 50);
         // Verify ota_hmac_key is masked when mask_secrets = true
         let mut masked: heapless::String<3584> = heapless::String::new();
         cfg.write_json(true, &mut masked).unwrap();
@@ -346,6 +352,9 @@ mod roundtrip_tests {
         cfg.ota_hmac_key = crate::hstr("k".repeat(32).as_str());
         cfg.dac_chime = true;
         cfg.local_only_chain = true;
+        cfg.night_clock = true;
+        cfg.st7789 = true;
+        cfg.ina_shunt_mohm = 5000;
         cfg.best_diff = 1.23e18;
         cfg.shares_ok_total = u32::MAX;
         cfg.shares_rej_total = u32::MAX;
@@ -754,5 +763,70 @@ mod roundtrip_tests {
         // BH1750 high-res conversion: raw / 1.2 lux
         let lux = (1200u16 as f32) / 1.2;
         assert!((lux - 1000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn v130_ina_power_aht20_mqtts_and_sd_csv_header() {
+        // INA226 & INA219 decode math (mirrors env::decode_ina_power)
+        fn decode_ina_power(is_226: bool, bus_raw: u16, shunt_raw: i16, shunt_mohm: u16) -> (f32, f32, f32) {
+            let shunt_ohm = (shunt_mohm.clamp(1, 5000) as f32) / 1000.0;
+            let (bus_v, shunt_mv) = if is_226 {
+                ((bus_raw as f32) * 0.00125, (shunt_raw as f32) * 0.0025)
+            } else {
+                (((bus_raw >> 3) as f32) * 0.004, (shunt_raw as f32) * 0.01)
+            };
+            let current_ma = (shunt_mv / shunt_ohm).max(0.0);
+            let power_w = (bus_v * current_ma) / 1000.0;
+            (bus_v, current_ma, power_w)
+        }
+        // INA226: 4000 * 1.25mV = 5.00V; 10000 * 2.5uV = 25.0mV across 100mOhm -> 250mA, 1.25W
+        let (v226, ma226, w226) = decode_ina_power(true, 4000, 10000, 100);
+        assert!((v226 - 5.0).abs() < 0.01);
+        assert!((ma226 - 250.0).abs() < 0.1);
+        assert!((w226 - 1.25).abs() < 0.01);
+        // INA219: (1250 << 3) -> 5.00V; 2500 * 10uV = 25.0mV across 50mOhm -> 500mA, 2.50W
+        let (v219, ma219, w219) = decode_ina_power(false, 1250 << 3, 2500, 50);
+        assert!((v219 - 5.0).abs() < 0.01);
+        assert!((ma219 - 500.0).abs() < 0.1);
+        assert!((w219 - 2.50).abs() < 0.01);
+
+        // AHT20 20-bit bit-unpacking (50% RH -> raw_h = 0x80000; 25C -> raw_t = 0x60000)
+        let ab: [u8; 6] = [0x18, 0x80, 0x00, 0x06, 0x00, 0x00];
+        let raw_h = ((ab[1] as u32) << 12) | ((ab[2] as u32) << 4) | ((ab[3] as u32) >> 4);
+        let raw_t = (((ab[3] & 0x0F) as u32) << 16) | ((ab[4] as u32) << 8) | (ab[5] as u32);
+        let rh = (raw_h as f32) * 100.0 / 1_048_576.0;
+        let tc = (raw_t as f32) * 200.0 / 1_048_576.0 - 50.0;
+        assert!((rh - 50.0).abs() < 0.01);
+        assert!((tc - 25.0).abs() < 0.01);
+
+        // mqtts:// host parser logic (mirrors mqtt::parse_mqtt_host)
+        fn parse_mqtt_host(raw: &str) -> (&str, bool) {
+            let s = raw.trim_ascii();
+            for pfx in ["mqtts://", "tls://", "ssl://"] {
+                if let Some(rest) = crate::strip_prefix_ascii_case(s, pfx) {
+                    return (rest.trim_end_matches('/'), true);
+                }
+            }
+            for pfx in ["mqtt://", "tcp://"] {
+                if let Some(rest) = crate::strip_prefix_ascii_case(s, pfx) {
+                    return (rest.trim_end_matches('/'), false);
+                }
+            }
+            (s.trim_end_matches('/'), false)
+        }
+        assert_eq!(parse_mqtt_host("mqtts://broker.hivemq.com/"), ("broker.hivemq.com", true));
+        assert_eq!(parse_mqtt_host("TLS://192.168.4.10"), ("192.168.4.10", true));
+        assert_eq!(parse_mqtt_host("mqtt://homeassistant.local/"), ("homeassistant.local", false));
+        assert_eq!(parse_mqtt_host("  192.168.4.5/ "), ("192.168.4.5", false));
+
+        // GET /api/sd/csv header must fit comfortably in String<320>
+        let mut hdr: heapless::String<320> = heapless::String::new();
+        write!(
+            hdr,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"cydlog.csv\"\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            16_777_216u32
+        )
+        .expect("SD CSV header must fit in String<320>");
+        assert!(hdr.ends_with("\r\n\r\n"));
     }
 }

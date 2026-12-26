@@ -69,11 +69,13 @@ Arguments containing spaces may be wrapped in double quotes (e.g. `set wifi "My 
 | `set auto <on\|off>` | Toggle automatic brightness (`BH1750` lux if present, otherwise onboard LDR) |
 | `set accent <rrggbb>` | Set UI accent & synced LED colour in hex (e.g. `00d4ff`) |
 | `set flip <on\|off>` | Rotate display and touch 180° |
-| `set invert <on\|off>` | Toggle ILI9341 colour inversion |
+| `set invert <on\|off>` | Toggle ILI9341/ST7789 colour inversion |
+| `set st7789 <on\|off>` | Select ST7789 panel driver (40 MHz SPI2 for dual-USB CYDs; reboot to apply) |
 | `set timeout <mins>` | Screen idle sleep timeout in minutes (`0` = always on) |
 | `set tz <IANA\|POSIX\|hours>` | Set timezone (e.g. `Europe/London`, `GMT0BST,M3.5.0/1,M10.5.0`, or `-5`) |
 | `set city <name>` | Apply a built-in city preset (sets lat/lon/timezone, e.g. `Belfast`, `London`, `New York`) |
 | `set night <on\|off> [br] [fade_m]` | Toggle solar/fixed night dimming, optional night brightness (`0-100`), and fade minutes |
+| `set nightclock <on\|off>` | Show ultra-dim amber minimalist Night Clock at 1% PWM during night dimming instead of turning screen off |
 | `set nightwindow <HH:MM> <HH:MM>` | Use a fixed local-time night dimming window instead of solar sunset/sunrise |
 | `set nightwindow off` | Return to solar sunset/sunrise night dimming |
 | `set led <off\|status\|steady> [br]` | Configure RGB LED mode and optional brightness (`1-100`) |
@@ -91,6 +93,7 @@ Arguments containing spaces may be wrapped in double quotes (e.g. `set wifi "My 
 | `set envlimit <0\|15..50>` | Pause mining if room temperature exceeds limit (°C, `0` = disabled) |
 | `set unit <c\|f>` | Switch environmental temperature display between °C and °F |
 | `set cycle <on\|off> [secs]` | Toggle `[DASH]` ↔ `[ENV]` sub-page auto-cycle and dwell seconds |
+| `set inashunt <1..5000>` | Set `INA219`/`INA226` shunt resistance in milliohms (default `100` mΩ) |
 
 ---
 

@@ -75,10 +75,10 @@ const HELP_TEXT: &str = concat!(
     "  set pool <host> <port> <wallet> [worker]\n",
     "  set backup <host> <port> [user] [pw] [sdiff] | set backup off\n",
     "  set hostname <name> | set currency <gbp|usd|eur> | set coin <auto|btc|bch>\n",
-    "  set brightness <1-100> | set auto <on|off> | set accent <rrggbb>\n",
-    "  set flip <on|off> | set invert <on|off> | set timeout <mins>\n",
+    "  set brightness <1-100> | set auto <on|off> | set accent <rrggbb> | set st7789 <on|off>\n",
+    "  set flip <on|off> | set invert <on|off> | set timeout <mins> | set inashunt <mohm>\n",
     "  set tz <IANA|POSIX|hours> | set city <name> | set ntp <host|off>\n",
-    "  set night <on|off> [br] [fade_m] | set nightwindow <HH:MM> <HH:MM> | set nightwindow off\n",
+    "  set night <on|off> [br] [fade_m] | set nightclock <on|off> | set nightwindow <HH:MM> <HH:MM> | set nightwindow off\n",
     "  set led <off|status|steady> [br] | set templimit <0-95> | set tempoffset <-30..30>\n",
     "  set mqtt <host> <port> [topic] | set mqtt off | set auth <pass|on|off>\n",
     "  set chainurl <http://host[:port]|off> | set localchain <on|off> | set alerturl <url|off>\n",
@@ -109,7 +109,20 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say("OK: daily extremes reset requested");
                 }
                 _ if e.connected => {
-                    if e.sensor.has_gas() {
+                    if e.has_power {
+                        say_fmt(format_args!(
+                            "Power={} addr=0x{:02X} Bus={:.2}V Cur={:.1}mA Power={:.2}W Shunt={}mOhm",
+                            if e.power_is_226 { "INA226" } else { "INA219" },
+                            e.power_addr,
+                            e.bus_v,
+                            e.current_ma,
+                            e.power_w,
+                            cfg.ina_shunt_mohm
+                        ));
+                    }
+                    if !e.sensor.has_temp() && !e.has_lux && e.has_power {
+                        // Power-only sensor already printed above
+                    } else if e.sensor.has_gas() {
                         say_fmt(format_args!(
                             "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) Gas={:.1}kOhm IAQ={}({}) Dew={:.1}C 3h={:+.2}hPa Mining={}",
                             e.sensor.as_str(),
@@ -236,17 +249,20 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 let _ = win_s.push_str("solar");
             }
             say_fmt(format_args!(
-                "Display: br={}% auto={} accent=#{:06x} flip={} invert={} timeout={}m night={} (br={}% fade={}m win={})",
+                "Display: br={}% auto={} accent=#{:06x} flip={} invert={} st7789={} timeout={}m night={} (br={}% fade={}m clk={} win={}) shunt={}mOhm",
                 cfg.brightness,
                 cfg.auto_brightness,
                 cfg.accent_rgb & 0x00FF_FFFF,
                 cfg.flip_display,
                 cfg.invert_colors,
+                cfg.st7789,
                 cfg.screen_timeout_mins,
                 cfg.night_dim,
                 cfg.night_brightness,
                 cfg.night_fade_mins,
-                win_s
+                cfg.night_clock,
+                win_s,
+                cfg.ina_shunt_mohm
             ));
             say_fmt(format_args!(
                 "LED: mode={} color=#{:06x} br={}% scrOff={} | Temp: lim={}C off={}C | TZ={} ({:.4},{:.4})",
@@ -969,6 +985,30 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say_fmt(format_args!("OK: local_only_chain={}", en));
                 }
                 None => say("ERR: usage: set localchain <on|off>"),
+            },
+            Some("nightclock") => match next_arg().and_then(parse_bool_flag) {
+                Some(en) => {
+                    cfg.night_clock = en;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: night_clock={}", en));
+                }
+                None => say("ERR: usage: set nightclock <on|off>"),
+            },
+            Some("st7789") => match next_arg().and_then(parse_bool_flag) {
+                Some(en) => {
+                    cfg.st7789 = en;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: st7789={} (reboot to apply)", en));
+                }
+                None => say("ERR: usage: set st7789 <on|off>"),
+            },
+            Some("inashunt") => match next_arg().and_then(|s| s.parse::<u16>().ok()) {
+                Some(v) if (1..=5000).contains(&v) => {
+                    cfg.ina_shunt_mohm = v;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: ina_shunt_mohm={}", v));
+                }
+                _ => say("ERR: usage: set inashunt <1..5000>"),
             },
             Some("auth") => {
                 if let Some(v) = next_arg() {

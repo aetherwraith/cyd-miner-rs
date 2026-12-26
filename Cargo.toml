@@ -3,7 +3,7 @@ autobins     = false
 edition      = "2024"
 name         = "cyd-miner-rs"
 rust-version = "1.100"
-version      = "1.2.0"
+version      = "1.3.0"
 
 [[bin]]
 name = "cyd-miner-rs"
@@ -52,6 +52,7 @@ esp-radio = { version = "1.0.0-rc.0", features = [
 critical-section = "1.2.0"
 static_cell      = "2.1.1"
 embassy-sync     = "0.8.0"
+embedded-hal     = "1.0.0"
 embedded-hal-bus = "0.3.0"
 embedded-graphics = "0.8.1"
 mipidsi          = "0.9.0"
