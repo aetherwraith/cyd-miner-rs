@@ -140,7 +140,7 @@ pub fn hex_to_bytes(hex: &str, out: &mut [u8]) -> Result<usize, ()> {
     if !bytes.len().is_multiple_of(2) || bytes.len() / 2 > out.len() {
         return Err(());
     }
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out[i] = (hi << 4) | lo;
@@ -193,7 +193,7 @@ pub fn build_header(
     hdr[0..4].copy_from_slice(&rolled_ver.to_le_bytes());
 
     // prevhash (8x 32-bit words, each word byte-reversed)
-    for (i, chunk) in job.prevhash.chunks_exact(4).enumerate() {
+    for (i, chunk) in job.prevhash.as_chunks::<4>().0.iter().enumerate() {
         let off = 4 + i * 4;
         hdr[off] = chunk[3];
         hdr[off + 1] = chunk[2];
@@ -221,9 +221,9 @@ pub fn build_header(
 
 pub fn format_configure(id: u32, out: &mut String<384>) {
     out.clear();
-    let _ = write!(
+    let _ = writeln!(
         out,
-        "{{\"id\":{},\"method\":\"mining.configure\",\"params\":[[\"version-rolling\"],{{\"version-rolling.mask\":\"1fffe000\",\"version-rolling.min-bit-count\":2}}]}}\n",
+        "{{\"id\":{},\"method\":\"mining.configure\",\"params\":[[\"version-rolling\"],{{\"version-rolling.mask\":\"1fffe000\",\"version-rolling.min-bit-count\":2}}]}}",
         id
     );
 }
@@ -231,7 +231,7 @@ pub fn format_configure(id: u32, out: &mut String<384>) {
 pub fn format_pong(id: Option<u32>, out: &mut String<384>) {
     out.clear();
     if let Some(i) = id {
-        let _ = write!(out, "{{\"id\":{},\"result\":\"pong\",\"error\":null}}\n", i);
+        let _ = writeln!(out, "{{\"id\":{},\"result\":\"pong\",\"error\":null}}", i);
     } else {
         let _ = out.push_str("{\"id\":null,\"result\":\"pong\",\"error\":null}\n");
     }
@@ -239,9 +239,9 @@ pub fn format_pong(id: Option<u32>, out: &mut String<384>) {
 
 pub fn format_subscribe(id: u32, out: &mut String<384>) {
     out.clear();
-    let _ = write!(
+    let _ = writeln!(
         out,
-        "{{\"id\":{},\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/{}\"]}}\n",
+        "{{\"id\":{},\"method\":\"mining.subscribe\",\"params\":[\"cyd-miner-rs/{}\"]}}",
         id,
         env!("CARGO_PKG_VERSION")
     );
@@ -249,18 +249,18 @@ pub fn format_subscribe(id: u32, out: &mut String<384>) {
 
 pub fn format_extranonce_subscribe(id: u32, out: &mut String<384>) {
     out.clear();
-    let _ = write!(
+    let _ = writeln!(
         out,
-        "{{\"id\":{},\"method\":\"mining.extranonce.subscribe\",\"params\":[]}}\n",
+        "{{\"id\":{},\"method\":\"mining.extranonce.subscribe\",\"params\":[]}}",
         id
     );
 }
 
 pub fn format_suggest_difficulty(id: u32, diff: u32, out: &mut String<384>) {
     out.clear();
-    let _ = write!(
+    let _ = writeln!(
         out,
-        "{{\"id\":{},\"method\":\"mining.suggest_difficulty\",\"params\":[{}]}}\n",
+        "{{\"id\":{},\"method\":\"mining.suggest_difficulty\",\"params\":[{}]}}",
         id, diff
     );
 }
@@ -274,6 +274,7 @@ pub fn format_authorize(id: u32, user: &str, pw: &str, out: &mut String<384>) {
     let _ = out.push_str("]}\n");
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn format_submit(
     id: u32,
     user: &str,
@@ -290,9 +291,9 @@ pub fn format_submit(
     let _ = out.push(',');
     let _ = crate::write_json_str(out, job_id);
     if let Some(vb) = version_bits {
-        let _ = write!(out, ",\"{}\",\"{}\",\"{:08x}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce, vb);
+        let _ = writeln!(out, ",\"{}\",\"{}\",\"{:08x}\",\"{:08x}\"]}}", en2_hex, ntime_hex, nonce, vb);
     } else {
-        let _ = write!(out, ",\"{}\",\"{}\",\"{:08x}\"]}}\n", en2_hex, ntime_hex, nonce);
+        let _ = writeln!(out, ",\"{}\",\"{}\",\"{:08x}\"]}}", en2_hex, ntime_hex, nonce);
     }
 }
 
@@ -366,12 +367,11 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
                         cur = after_null;
                     } else if cur.starts_with('"')
                         && let Some(h) = next_quoted_str(&mut cur)
+                        && !h.is_empty()
                     {
-                        if !h.is_empty() {
-                            let mut hs = String::new();
-                            if hs.push_str(h).is_ok() {
-                                host = Some(hs);
-                            }
+                        let mut hs = String::new();
+                        if hs.push_str(h).is_ok() {
+                            host = Some(hs);
                         }
                     }
                     // Preserve positional commas so `["pool.x", "", 10]` doesn't shift wait_s into port.
@@ -548,13 +548,13 @@ fn next_quoted_str<'a>(s: &mut &'a str) -> Option<&'a str> {
 }
 
 fn parse_extranonce_pair(arr: &str) -> Option<SubscribeInfo> {
-    let cur = arr.strip_prefix('[')?.trim_start();
+    let cur = arr.strip_prefix('[')?.trim_ascii_start();
     parse_extranonce_tail(cur)
 }
 
 fn parse_subscribe_result(arr: &str) -> Option<SubscribeInfo> {
     // Skip nested subscription array `[[...],`
-    let inner = arr.strip_prefix('[')?.trim_start();
+    let inner = arr.strip_prefix('[')?.trim_ascii_start();
     let rest = if let Some(nested) = find_balanced_array(inner) {
         &inner[nested.len()..]
     } else {
@@ -593,7 +593,7 @@ fn parse_notify_params(arr: &str) -> Option<alloc::boxed::Box<StratumJob>> {
 }
 
 struct NotifyStream {
-    job: alloc::boxed::Box<StratumJob>,
+    job: Option<alloc::boxed::Box<StratumJob>>,
     job_id_raw: Vec<u8, 64>,
     field: u8,
     in_str: bool,
@@ -612,7 +612,7 @@ struct NotifyStream {
 impl NotifyStream {
     fn new(capture_raw: bool) -> Self {
         Self {
-            job: alloc::boxed::Box::default(),
+            job: Some(alloc::boxed::Box::default()),
             job_id_raw: Vec::new(),
             field: 0,
             in_str: false,
@@ -626,6 +626,48 @@ impl NotifyStream {
             failed: false,
             raw_cap: capture_raw.then(|| alloc::boxed::Box::new((String::new(), String::new()))),
             small_overflow: false,
+        }
+    }
+
+    fn reset(&mut self, capture_raw: bool) {
+        if let Some(ref mut j) = self.job {
+            j.job_id.clear();
+            j.prevhash = [0u8; 32];
+            j.coinb1_state = Sha256State::new();
+            j.coinb2.clear();
+            j.merkle_branches.clear();
+            j.version = [0u8; 4];
+            j.nbits = [0u8; 4];
+            j.ntime = [0u8; 4];
+            j.ntime_hex.clear();
+            j.clean_jobs = false;
+        } else {
+            self.job = Some(alloc::boxed::Box::default());
+        }
+        self.job_id_raw.clear();
+        self.field = 0;
+        self.in_str = false;
+        self.esc = false;
+        self.in_merkle = false;
+        self.merkle_buf = [0u8; 32];
+        self.hex_half = None;
+        self.pos = 0;
+        self.clean_buf = [0u8; 8];
+        self.clean_len = 0;
+        self.failed = false;
+        self.small_overflow = false;
+        if capture_raw {
+            match self.raw_cap {
+                Some(ref mut cap) => {
+                    cap.0.clear();
+                    cap.1.clear();
+                }
+                None => {
+                    self.raw_cap = Some(alloc::boxed::Box::new((String::new(), String::new())));
+                }
+            }
+        } else {
+            self.raw_cap = None;
         }
     }
 
@@ -675,11 +717,12 @@ impl NotifyStream {
                 b']' | b'}' if self.field == 8 => {
                     self.field = 9;
                 }
-                _ if self.field == 8 && (b.is_ascii_alphabetic() || b == b'0' || b == b'1') => {
-                    if self.clean_len < self.clean_buf.len() {
-                        self.clean_buf[self.clean_len] = b;
-                        self.clean_len += 1;
-                    }
+                _ if self.field == 8
+                    && (b.is_ascii_alphabetic() || b == b'0' || b == b'1')
+                    && self.clean_len < self.clean_buf.len() =>
+                {
+                    self.clean_buf[self.clean_len] = b;
+                    self.clean_len += 1;
                 }
                 _ => {}
             }
@@ -714,8 +757,9 @@ impl NotifyStream {
                     if self.job_id_raw.is_empty() {
                         self.failed = true;
                     } else if let Ok(s) = core::str::from_utf8(&self.job_id_raw) {
-                        self.job.job_id.clear();
-                        if self.job.job_id.push_str(s).is_err() {
+                        let job = self.job.as_mut().unwrap();
+                        job.job_id.clear();
+                        if job.job_id.push_str(s).is_err() {
                             self.failed = true;
                         }
                     } else {
@@ -732,7 +776,8 @@ impl NotifyStream {
                 2 => self.field = 3,
                 3 => self.field = 4,
                 4 => {
-                    if self.pos != 32 || self.job.merkle_branches.push(self.merkle_buf).is_err() {
+                    let job = self.job.as_mut().unwrap();
+                    if self.pos != 32 || job.merkle_branches.push(self.merkle_buf).is_err() {
                         self.failed = true;
                     }
                 }
@@ -776,7 +821,8 @@ impl NotifyStream {
                 }
             }
             1..=7 => {
-                if self.field == 7 && self.job.ntime_hex.push(b as char).is_err() {
+                let job = self.job.as_mut().unwrap();
+                if self.field == 7 && job.ntime_hex.push(b as char).is_err() {
                     self.failed = true;
                     return;
                 }
@@ -787,17 +833,17 @@ impl NotifyStream {
                 if let Some(hi) = self.hex_half.take() {
                     let byte = (hi << 4) | n;
                     match self.field {
-                        1 => Self::push_fixed(&mut self.job.prevhash, &mut self.pos, byte, &mut self.failed),
-                        2 => self.job.coinb1_state.update(&[byte]),
+                        1 => Self::push_fixed(&mut job.prevhash, &mut self.pos, byte, &mut self.failed),
+                        2 => job.coinb1_state.update(&[byte]),
                         3 => {
-                            if self.job.coinb2.push(byte).is_err() {
+                            if job.coinb2.push(byte).is_err() {
                                 self.failed = true;
                             }
                         }
                         4 => Self::push_fixed(&mut self.merkle_buf, &mut self.pos, byte, &mut self.failed),
-                        5 => Self::push_fixed(&mut self.job.version, &mut self.pos, byte, &mut self.failed),
-                        6 => Self::push_fixed(&mut self.job.nbits, &mut self.pos, byte, &mut self.failed),
-                        7 => Self::push_fixed(&mut self.job.ntime, &mut self.pos, byte, &mut self.failed),
+                        5 => Self::push_fixed(&mut job.version, &mut self.pos, byte, &mut self.failed),
+                        6 => Self::push_fixed(&mut job.nbits, &mut self.pos, byte, &mut self.failed),
+                        7 => Self::push_fixed(&mut job.ntime, &mut self.pos, byte, &mut self.failed),
                         _ => {}
                     }
                 } else {
@@ -808,13 +854,18 @@ impl NotifyStream {
         }
     }
 
-    fn finish(mut self) -> Option<alloc::boxed::Box<StratumJob>> {
+    fn take_job(&mut self) -> Option<alloc::boxed::Box<StratumJob>> {
         if self.failed || self.field < 8 {
             return None;
         }
         let cb = &self.clean_buf[..self.clean_len];
-        self.job.clean_jobs = cb.eq_ignore_ascii_case(b"true") || cb == b"1";
-        Some(self.job)
+        let mut job = self.job.take()?;
+        job.clean_jobs = cb.eq_ignore_ascii_case(b"true") || cb == b"1";
+        Some(job)
+    }
+
+    fn finish(mut self) -> Option<alloc::boxed::Box<StratumJob>> {
+        self.take_job()
     }
 }
 
@@ -822,6 +873,7 @@ impl NotifyStream {
 pub struct StratumLineDecoder {
     line_buf: Vec<u8, 768>,
     notify: Option<alloc::boxed::Box<NotifyStream>>,
+    notify_active: bool,
     notify_had_method: bool,
     notify_tail_mode: bool,
     tail: [u8; 15],
@@ -858,6 +910,7 @@ impl StratumLineDecoder {
         Self {
             line_buf: Vec::new(),
             notify: None,
+            notify_active: false,
             notify_had_method: false,
             notify_tail_mode: false,
             tail: [0u8; 15],
@@ -868,7 +921,7 @@ impl StratumLineDecoder {
 
     pub fn clear(&mut self) {
         self.line_buf.clear();
-        self.notify = None;
+        self.notify_active = false;
         self.notify_had_method = false;
         self.notify_tail_mode = false;
         self.tail_len = 0;
@@ -878,13 +931,17 @@ impl StratumLineDecoder {
     pub fn feed_byte(&mut self, b: u8, conf_id: u32, sub_id: u32) -> Option<StratumEvent> {
         if b == b'\n' {
             let line_str = core::str::from_utf8(&self.line_buf).unwrap_or("");
-            let ev = if let Some(ns) = self.notify.take() {
-                if self.notify_had_method {
-                    Some(ns.finish().map_or(StratumEvent::Unknown, StratumEvent::Notify))
-                } else if !ns.small_overflow
-                    && let Some(ref cap) = ns.raw_cap
-                {
-                    Some(parse_reconstructed_line(&cap.0, &cap.1, line_str, conf_id, sub_id))
+            let ev = if self.notify_active {
+                if let Some(ref mut ns) = self.notify {
+                    if self.notify_had_method {
+                        Some(ns.take_job().map_or(StratumEvent::Unknown, StratumEvent::Notify))
+                    } else if !ns.small_overflow
+                        && let Some(ref cap) = ns.raw_cap
+                    {
+                        Some(parse_reconstructed_line(&cap.0, &cap.1, line_str, conf_id, sub_id))
+                    } else {
+                        Some(StratumEvent::Unknown)
+                    }
                 } else {
                     Some(StratumEvent::Unknown)
                 }
@@ -909,14 +966,17 @@ impl StratumLineDecoder {
             if self.tail_len == 15 && &self.tail == b"\"mining.notify\"" {
                 self.notify_had_method = true;
             }
-            if !self.notify_had_method && self.line_buf.push(b).is_err() {
-                if let Some(ref mut ns) = self.notify {
-                    ns.small_overflow = true;
-                }
+            if !self.notify_had_method
+                && self.line_buf.push(b).is_err()
+                && let Some(ref mut ns) = self.notify
+            {
+                ns.small_overflow = true;
             }
             return None;
         }
-        if let Some(ref mut ns) = self.notify {
+        if self.notify_active
+            && let Some(ref mut ns) = self.notify
+        {
             ns.feed(b);
             if ns.is_done() {
                 self.notify_tail_mode = true;
@@ -932,27 +992,37 @@ impl StratumLineDecoder {
             self.line_buf.clear();
             return None;
         }
-        if b == b'[' {
-            if let Ok(line_str) = core::str::from_utf8(&self.line_buf) {
-                let method = crate::json_str(line_str, &["method"]);
-                let before_bracket = line_str[..line_str.len() - 1].trim_ascii_end();
-                let after_params = before_bracket.ends_with(':')
-                    && before_bracket[..before_bracket.len() - 1]
-                        .trim_ascii_end()
-                        .ends_with("\"params\"");
-                if after_params && (method == Some("mining.notify") || method.is_none()) {
-                    self.notify_had_method = method == Some("mining.notify");
-                    let mut ns = alloc::boxed::Box::new(NotifyStream::new(!self.notify_had_method));
-                    if let Some(ref mut cap) = ns.raw_cap
-                        && cap.0.push_str(line_str).is_err()
-                    {
-                        ns.small_overflow = true;
+        if b == b'['
+            && let Ok(line_str) = core::str::from_utf8(&self.line_buf)
+        {
+            let method = crate::json_str(line_str, &["method"]);
+            let before_bracket = line_str[..line_str.len() - 1].trim_ascii_end();
+            let after_params = before_bracket.ends_with(':')
+                && before_bracket[..before_bracket.len() - 1]
+                    .trim_ascii_end()
+                    .ends_with("\"params\"");
+            if after_params && (method == Some("mining.notify") || method.is_none()) {
+                self.notify_had_method = method == Some("mining.notify");
+                let ns = match self.notify {
+                    Some(ref mut existing) => {
+                        existing.reset(!self.notify_had_method);
+                        existing
                     }
-                    self.notify = Some(ns);
-                    self.notify_tail_mode = false;
-                    self.tail_len = 0;
-                    self.line_buf.clear();
+                    None => {
+                        self.notify =
+                            Some(alloc::boxed::Box::new(NotifyStream::new(!self.notify_had_method)));
+                        self.notify.as_mut().unwrap()
+                    }
+                };
+                if let Some(ref mut cap) = ns.raw_cap
+                    && cap.0.push_str(line_str).is_err()
+                {
+                    ns.small_overflow = true;
                 }
+                self.notify_active = true;
+                self.notify_tail_mode = false;
+                self.tail_len = 0;
+                self.line_buf.clear();
             }
         }
         None

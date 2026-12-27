@@ -70,8 +70,9 @@ document.getElementById('ghBtn').onclick=async()=>{
     const r=await fetch('https://api.github.com/repos/aetherwraith/cyd-miner-rs/releases/latest');
     if(!r.ok)throw new Error('HTTP '+r.status);
     const rel=await r.json();
-    const bin=(rel.assets||[]).find(a=>a.name.endsWith('.bin'));
-    const shaAsset=(rel.assets||[]).find(a=>a.name.endsWith('.sha256'));
+    const assets=rel.assets||[];
+    const bin=assets.find(a=>a.name.endsWith('.bin')&&!a.name.includes('merged'))||assets.find(a=>a.name.endsWith('.bin'));
+    const shaAsset=assets.find(a=>a.name.endsWith('.sha256'));
     if(bin)document.getElementById('url').value=bin.browser_download_url;
     let sha='';
     if(bin&&typeof bin.digest==='string'){const m=bin.digest.match(/[a-fA-F0-9]{64}/);if(m)sha=m[0];}
@@ -167,10 +168,35 @@ document.getElementById('fu').onsubmit=async e=>{
     let tok=lsGet('cyd_tok');if(tok)h['Authorization']='Bearer '+tok;
     let r=await fetch('/api/ota_url',{method:'POST',headers:h,body:JSON.stringify(payload)});
     if(r.status===401){tok=prompt('Admin password required:');if(tok){lsSet('cyd_tok',tok);h['Authorization']='Bearer '+tok;r=await fetch('/api/ota_url',{method:'POST',headers:h,body:JSON.stringify(payload)});}}
-    clearInterval(poll);poll=null;
     const txt=await r.text();let d={};try{d=JSON.parse(txt);}catch(_){}
-    if(r.ok&&d.ok){pg.style.width='100%';st.textContent='Pulled '+d.written+'B! Rebooting...';setTimeout(()=>location.href='/',8000);return;}
-    pg.style.width='0%';st.textContent='Failed: '+(d.error||txt||r.status);
+    if((r.status===202||d.queued)&&d.ok){
+      st.textContent='URL OTA queued — downloading & flashing...';
+      let sawActive=false,done=false;
+      for(let t=0;t<90;t++){
+        await new Promise(rs=>setTimeout(rs,1500));
+        try{
+          const sr=await fetch('/api/system/update');
+          if(sr.ok){
+            const sd=await sr.json();
+            if(sd.otaActive){
+              sawActive=true;
+              if(typeof sd.otaProgressPct==='number'){
+                pg.style.width=Math.max(5,sd.otaProgressPct)+'%';
+                st.textContent='Pulling & flashing... '+sd.otaProgressPct+'%';
+                if(sd.otaProgressPct>=100){done=true;break;}
+              }
+            }else if(sawActive){done=true;break;}
+          }
+        }catch(_){if(sawActive){done=true;break;}}
+      }
+      clearInterval(poll);poll=null;
+      if(done){pg.style.width='100%';st.textContent='OTA complete! Rebooting (redirecting in 8s)...';setTimeout(()=>location.href='/',8000);return;}
+      pg.style.width='0%';st.textContent='URL OTA timed out — check device logs';
+    }else{
+      clearInterval(poll);poll=null;
+      if(r.ok&&d.ok){pg.style.width='100%';st.textContent='Pulled '+d.written+'B! Rebooting...';setTimeout(()=>location.href='/',8000);return;}
+      pg.style.width='0%';st.textContent='Failed: '+(d.error||txt||r.status);
+    }
   }catch(ex){if(poll)clearInterval(poll);pg.style.width='0%';st.textContent='Pull OTA error: '+(ex&&ex.message?ex.message:'network');}
   btns.forEach(b=>b.disabled=false);
 };

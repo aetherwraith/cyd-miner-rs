@@ -2,8 +2,8 @@
 //! and streaming `POST /update` / URL OTA handler for `cyd-miner-rs`.
 
 use crate::https::{
-    BufferedStream, ChunkedReader, ParsedHttpUrl, alloc_tls_bufs, open_tcp_with_timeout, open_tls,
-    parse_http_url, read_http_head, send_all, try_alloc_vec, write_get_request_range,
+    BufferedStream, ChunkedReader, CleanTls, ParsedHttpUrl, alloc_tls_bufs, open_tcp_with_timeout,
+    open_tls, parse_http_url, read_http_head, send_all, try_alloc_vec, write_get_request_range,
 };
 use crate::sha256_miner::{HmacSha256, Sha256State, ct_eq_32};
 use alloc::vec::Vec;
@@ -12,7 +12,6 @@ use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::Duration;
 use embedded_io_async::{ErrorType, Read as AsyncRead, Write as AsyncWrite};
-use embedded_tls::{Aes128GcmSha256, TlsConnection};
 use esp_bootloader_esp_idf::ota::OtaImageState;
 use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
 use esp_bootloader_esp_idf::partitions::{
@@ -29,7 +28,7 @@ const SECTOR_WORDS: usize = SECTOR_SIZE / 4;
 /// Unified concrete stream type so `stream_ota_impl` is monomorphized once across TCP upload, HTTP URL, and HTTPS URL.
 enum OtaStream<'a, 'b> {
     Tcp(&'a mut TcpSocket<'b>),
-    Tls(&'a mut TlsConnection<'b, TcpSocket<'b>, Aes128GcmSha256>),
+    Tls(&'a mut CleanTls<'b, TcpSocket<'b>>),
 }
 
 #[derive(Debug)]
@@ -99,6 +98,22 @@ pub fn parse_app_desc(first_sector: &[u8]) -> Option<(String<32>, String<16>)> {
     let ver = read_cstr(&first_sector[48..80]);
     let date = read_cstr(&first_sector[128..144]);
     Some((crate::hstr(ver), crate::hstr(date)))
+}
+
+/// Parse a 64-character hex string (with optional `0x` prefix and ASCII whitespace) into a 32-byte digest.
+pub fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    let clean = hex
+        .trim_ascii()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    if clean.len() != 64 {
+        return None;
+    }
+    crate::stratum::hex_to_bytes(clean, &mut out)
+        .ok()
+        .filter(|&n| n == 32)
+        .map(|_| out)
 }
 
 /// Validate booted OTA slot (`PendingVerify` -> `Valid`) AND read inactive slot `esp_app_desc_t`
@@ -451,6 +466,9 @@ async fn read_hdrs_and_stream<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
             return Err("ota range resume mismatch");
         }
     } else if head.status == 200 {
+        if let Some(ref ck) = *resume_ckpt {
+            invalidate_ota_slot_header(flash, ck.part_off, enter_flash, exit_flash).await;
+        }
         *resume_ckpt = None;
     } else {
         return Err("ota url returned non-200 status");
@@ -742,6 +760,8 @@ struct OtaCheckpoint {
     tail32: [u8; 32],
     tail_len: usize,
     hash_appended: bool,
+    /// Deferred sector 0 image header (written atomically only after SHA-256/HMAC verify passes).
+    sector0_words: Vec<u32>,
 }
 
 struct OtaWriter {
@@ -749,6 +769,7 @@ struct OtaWriter {
     part_cap: usize,
     est_total: usize,
     sector_words: Vec<u32>,
+    sector0_words: Vec<u32>,
     sector_fill: usize,
     flash_off: u32,
     last_pct: u8,
@@ -772,11 +793,14 @@ impl OtaWriter {
     ) -> Result<Self, &'static str> {
         let sector_words =
             try_alloc_vec(SECTOR_WORDS, 0xFFFF_FFFFu32).ok_or("low heap for sector buffer")?;
+        let sector0_words =
+            try_alloc_vec(SECTOR_WORDS, 0xFFFF_FFFFu32).ok_or("low heap for sector0 buffer")?;
         Ok(Self {
             part_off,
             part_cap,
             est_total,
             sector_words,
+            sector0_words,
             sector_fill: 0,
             flash_off: 0,
             last_pct: 0,
@@ -794,12 +818,18 @@ impl OtaWriter {
     fn from_checkpoint(ck: &OtaCheckpoint) -> Result<Self, &'static str> {
         let sector_words =
             try_alloc_vec(SECTOR_WORDS, 0xFFFF_FFFFu32).ok_or("low heap for sector buffer")?;
+        let mut sector0_words =
+            try_alloc_vec(SECTOR_WORDS, 0xFFFF_FFFFu32).ok_or("low heap for sector0 buffer")?;
+        if ck.sector0_words.len() == SECTOR_WORDS {
+            sector0_words.copy_from_slice(&ck.sector0_words);
+        }
         let pct = ((ck.flash_off as u64 * 100) / (ck.total_len as u64).max(1)).min(99) as u8;
         Ok(Self {
             part_off: ck.part_off,
             part_cap: ck.part_cap,
             est_total: ck.total_len,
             sector_words,
+            sector0_words,
             sector_fill: 0,
             flash_off: ck.flash_off,
             last_pct: pct,
@@ -878,24 +908,33 @@ impl OtaWriter {
         exit_flash: &mut X,
         on_progress: &mut P,
     ) -> Result<(), &'static str> {
-        if self.flash_off == 0 {
-            validate_esp32_image_header(sector_bytes(&self.sector_words))?;
-        }
         if (self.flash_off as usize) + SECTOR_SIZE > self.part_cap {
             return Err("image overflowed partition");
         }
-        write_sector_paused(
-            flash,
-            self.part_off,
-            self.flash_off,
-            &self.sector_words,
-            enter_flash,
-            exit_flash,
-        )
-        .await?;
+        if self.flash_off == 0 {
+            // Atomic sector-0-last OTA: validate header, erase sector 0 immediately to mark alt slot
+            // invalid, and buffer sector 0 in RAM until final SHA-256/HMAC verification succeeds!
+            validate_esp32_image_header(sector_bytes(&self.sector_words))?;
+            invalidate_ota_slot_header(flash, self.part_off, enter_flash, exit_flash).await;
+            self.sector0_words.copy_from_slice(&self.sector_words);
+        } else {
+            write_sector_paused(
+                flash,
+                self.part_off,
+                self.flash_off,
+                &self.sector_words,
+                enter_flash,
+                exit_flash,
+            )
+            .await?;
+        }
         embassy_futures::yield_now().await;
         self.flash_off += SECTOR_SIZE as u32;
         self.sector_fill = 0;
+        let mut s0_clone = Vec::new();
+        if s0_clone.try_reserve_exact(self.sector0_words.len()).is_ok() {
+            s0_clone.extend_from_slice(&self.sector0_words);
+        }
         self.last_committed = Some(OtaCheckpoint {
             part_off: self.part_off,
             part_cap: self.part_cap,
@@ -907,6 +946,7 @@ impl OtaWriter {
             tail32: self.tail32,
             tail_len: self.tail_len,
             hash_appended: self.hash_appended,
+            sector0_words: s0_clone,
         });
         let pct = ((self.flash_off as u64 * 100) / (self.est_total as u64).max(1)).min(99) as u8;
         if pct != self.last_pct {
@@ -962,23 +1002,41 @@ impl OtaWriter {
         let hash_appended = self.hash_appended;
         let tail32 = self.tail32;
         let tail_len = self.tail_len;
+        let sector0_words = self.sector0_words;
         drop(self.sector_words);
-        if let (Some(exp), Some(s)) = (expected_sha256, sha)
-            && !ct_eq_32(&s.finalize(), &exp)
-        {
-            invalidate_ota_slot_header(flash, part_off, enter_flash, exit_flash).await;
-            return Err("firmware sha256 mismatch");
+        // Verify all integrity checks BEFORE committing buffered sector 0 to flash!
+        if let Some(exp) = expected_sha256 {
+            let actual = sha.map(|s| s.finalize()).unwrap_or([0u8; 32]);
+            if !ct_eq_32(&actual, &exp) {
+                return Err("SHA-256 mismatch");
+            }
         }
-        if let (Some(exp), Some(h)) = (expected_hmac, hmac)
-            && !ct_eq_32(&h.finalize(), &exp)
-        {
-            invalidate_ota_slot_header(flash, part_off, enter_flash, exit_flash).await;
-            return Err("firmware hmac signature mismatch");
+        if let Some(exp_h) = expected_hmac {
+            let actual = hmac.map(|h| h.finalize()).unwrap_or([0u8; 32]);
+            if !ct_eq_32(&actual, &exp_h) {
+                return Err("HMAC-SHA256 signature mismatch");
+            }
         }
-        if hash_appended && tail_len == 32 && appended_sha.finalize() != tail32 {
-            invalidate_ota_slot_header(flash, part_off, enter_flash, exit_flash).await;
-            return Err("esp32 appended sha256 mismatch");
+        if hash_appended {
+            if tail_len != 32 {
+                return Err("truncated ESP-IDF appended SHA-256");
+            }
+            let actual = appended_sha.finalize();
+            if !ct_eq_32(&actual, &tail32) {
+                return Err("ESP-IDF appended image SHA-256 mismatch");
+            }
         }
+        // All cryptographic checks passed — commit sector 0 atomically now!
+        write_sector_paused(
+            flash,
+            part_off,
+            0,
+            &sector0_words,
+            enter_flash,
+            exit_flash,
+        )
+        .await?;
+        drop(sector0_words);
         activate_ota_target(flash, enter_flash, exit_flash).await?;
         on_progress(100);
         info!("OTA complete ({} bytes written), rebooting...", total_written);

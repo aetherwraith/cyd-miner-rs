@@ -1,5 +1,6 @@
 //! Zero-alloc `no_std` MQTT 3.1.1 client with auth, LWT, stream reassembly, and HA discovery.
 
+use crate::https::{TransportRx, TransportTx};
 use crate::web::WebTelemetry;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -9,8 +10,6 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use embedded_io_async::{Read as AsyncRead, Write as AsyncWrite};
-use embedded_tls::{Aes128GcmSha256, TlsReader, TlsWriter};
 use heapless::String;
 use log::{info, warn};
 
@@ -29,55 +28,6 @@ pub fn parse_mqtt_host(raw: &str) -> (&str, bool) {
         }
     }
     (s.trim_end_matches('/'), false)
-}
-
-enum MqttRx<'t, 's, 'a> {
-    Tcp(&'t core::cell::RefCell<embassy_net::tcp::TcpReader<'a>>),
-    Tls(TlsReader<'t, crate::https::SplitTcp<'s, 'a>, Aes128GcmSha256>),
-}
-
-enum MqttTx<'t, 's, 'a> {
-    Tcp(&'t core::cell::RefCell<embassy_net::tcp::TcpWriter<'a>>),
-    Tls(TlsWriter<'t, crate::https::SplitTcp<'s, 'a>, Aes128GcmSha256>),
-}
-
-impl<'t, 's: 't, 'a: 's> MqttRx<'t, 's, 'a> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
-        match self {
-            Self::Tcp(r) => {
-                let mut rx = r.borrow_mut();
-                rx.read(buf).await.map_err(|_| ())
-            }
-            Self::Tls(t) => t.read(buf).await.map_err(|_| ()),
-        }
-    }
-}
-
-impl<'t, 's: 't, 'a: 's> MqttTx<'t, 's, 'a> {
-    async fn write_raw(&mut self, buf: &[u8]) -> Result<(), ()> {
-        match self {
-            Self::Tcp(w) => {
-                let mut tx = w.borrow_mut();
-                tx.write_all(buf).await.map_err(|_| ())
-            }
-            Self::Tls(t) => t.write_all(buf).await.map_err(|_| ()),
-        }
-    }
-
-    async fn flush(&mut self) -> Result<(), ()> {
-        match self {
-            Self::Tcp(w) => {
-                let mut tx = w.borrow_mut();
-                tx.flush().await.map_err(|_| ())
-            }
-            Self::Tls(t) => t.flush().await.map_err(|_| ()),
-        }
-    }
-
-    async fn write_and_flush(&mut self, buf: &[u8]) -> Result<(), ()> {
-        self.write_raw(buf).await?;
-        self.flush().await
-    }
 }
 
 static MQTT_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -118,7 +68,7 @@ impl Drop for MqttConnGuard {
 }
 
 async fn publish_mqtt_event<'t, 's: 't, 'a: 's>(
-    tx: &mut MqttTx<'t, 's, 'a>,
+    tx: &mut TransportTx<'t, 's, 'a>,
     base_topic: &str,
     ev: &str,
     detail: &str,
@@ -157,9 +107,12 @@ pub enum MqttCmd {
     ScreenOff,
     Reboot,
     NightDim(bool),
+    NightClock(bool),
     AutoBrightness(bool),
     Brightness(u8),
     Mining(bool),
+    PoolPrimary,
+    PoolBackup,
 }
 
 fn encode_rem_len(mut len: usize, out: &mut [u8], pos: &mut usize) {
@@ -259,7 +212,7 @@ fn build_subscribe(pkt_id: u16, topic: &str, out: &mut [u8]) -> Option<usize> {
 }
 
 async fn stream_publish<'t, 's: 't, 'a: 's>(
-    tx: &mut MqttTx<'t, 's, 'a>,
+    tx: &mut TransportTx<'t, 's, 'a>,
     topic: &str,
     payload: &[u8],
     retain: bool,
@@ -310,6 +263,7 @@ const HA_ENTITIES: &[HaEntity] = &[
     ("binary_sensor", "thermal", "Thermal Throttle", "{{ 'ON' if value_json.thermal_throttle else 'OFF' }}", "", "problem", "", ""),
     ("switch", "screen", "Screen", "{{ 'ON' if value_json.screen_on else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"screen_on\",\"pl_off\":\"screen_off\""),
     ("switch", "night_dim", "Night Dimming", "{{ 'ON' if value_json.night_dim else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"night_dim:true\",\"pl_off\":\"night_dim:false\""),
+    ("switch", "night_clock", "Night Clock", "{{ 'ON' if value_json.night_clock else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"night_clock:true\",\"pl_off\":\"night_clock:false\""),
     ("switch", "auto_brightness", "Auto Brightness", "{{ 'ON' if value_json.auto_brightness else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"auto_brightness:true\",\"pl_off\":\"auto_brightness:false\""),
     ("switch", "mining", "Mining", "{{ 'ON' if value_json.mining_enabled else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"mining:true\",\"pl_off\":\"mining:false\""),
     ("number", "brightness", "Brightness", "{{ value_json.brightness }}", "%", "", "", ",\"cmd_t\":\"~/cmd\",\"cmd_tpl\":\"brightness:{{ value | int }}\",\"min\":1,\"max\":100"),
@@ -341,6 +295,10 @@ const HA_ENV_CO2_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_co2", "CO2 Concentration", "{{ value_json.env_co2_ppm | default(none) }}", "ppm", "carbon_dioxide", "measurement", ""),
 ];
 
+const HA_ENV_TVOC_ENTITIES: &[HaEntity] = &[
+    ("sensor", "env_tvoc", "TVOC Concentration", "{{ value_json.env_tvoc_ppb | default(none) }}", "ppb", "volatile_organic_compounds_parts", "measurement", ""),
+];
+
 const HA_ENV_LUX_ENTITIES: &[HaEntity] = &[
     ("sensor", "env_lux", "Ambient Light", "{{ value_json.env_lux | default(none) }}", "lx", "illuminance", "measurement", ""),
 ];
@@ -354,11 +312,12 @@ const HA_ENV_PWR_ENTITIES: &[HaEntity] = &[
 
 #[allow(clippy::too_many_arguments)]
 async fn publish_ha_env_entities<'t, 's: 't, 'a: 's>(
-    tx: &mut MqttTx<'t, 's, 'a>,
+    tx: &mut TransportTx<'t, 's, 'a>,
     node_id: &str,
     base_topic: &str,
     ip_str: &str,
     kind: crate::env::SensorKind,
+    has_tvoc: bool,
     has_lux: bool,
     has_power: bool,
     topic_buf: &mut String<80>,
@@ -384,8 +343,13 @@ async fn publish_ha_env_entities<'t, 's: 't, 'a: 's>(
     {
         return false;
     }
-    if kind.has_co2()
+    if (kind.has_co2() || has_tvoc)
         && !publish_ha_entities(tx, node_id, base_topic, ip_str, HA_ENV_CO2_ENTITIES, topic_buf, payload_buf).await
+    {
+        return false;
+    }
+    if has_tvoc
+        && !publish_ha_entities(tx, node_id, base_topic, ip_str, HA_ENV_TVOC_ENTITIES, topic_buf, payload_buf).await
     {
         return false;
     }
@@ -403,7 +367,7 @@ async fn publish_ha_env_entities<'t, 's: 't, 'a: 's>(
 }
 
 async fn publish_ha_entities<'t, 's: 't, 'a: 's>(
-    tx: &mut MqttTx<'t, 's, 'a>,
+    tx: &mut TransportTx<'t, 's, 'a>,
     node_id: &str,
     base_topic: &str,
     ip_str: &str,
@@ -462,7 +426,6 @@ async fn publish_ha_entities<'t, 's: 't, 'a: 's>(
             return false;
         }
         if idx % 4 == 3 {
-            let _ = tx.flush().await;
             embassy_futures::yield_now().await;
         }
     }
@@ -476,6 +439,7 @@ pub async fn run_mqtt_client<K, F, M, G, P>(
     get_conn: M,
     mut on_cmd: G,
     is_paused: P,
+    ota_pause_sig: &'static Signal<CriticalSectionRawMutex, ()>,
 ) -> !
 where
     K: Fn() -> u32,
@@ -508,6 +472,7 @@ where
             &get_conn,
             &mut on_cmd,
             &is_paused,
+            ota_pause_sig,
         ))
         .await;
         let delay_s = if connected {
@@ -522,6 +487,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_mqtt_session<K, F, M, G, P>(
     stack: Stack<'static>,
     conn_cfg: MqttConnCfg,
@@ -530,6 +496,7 @@ async fn run_mqtt_session<K, F, M, G, P>(
     get_conn: &M,
     on_cmd: &mut G,
     is_paused: &P,
+    ota_pause_sig: &'static Signal<CriticalSectionRawMutex, ()>,
 ) -> bool
 where
     K: Fn() -> u32,
@@ -546,6 +513,34 @@ where
     .await
     else {
         return false;
+    };
+
+    // Acquire TLS_GATE BEFORE heap floor check, TLS buffer allocation, and TCP connect
+    // so concurrent TLS callers never race on the 44 KB heap floor or peak together.
+    let tls_gate = if use_tls {
+        let g = crate::TLS_GATE.lock().await;
+        if is_paused() {
+            return false;
+        }
+        Some(g)
+    } else {
+        None
+    };
+
+    let mut tls_bufs = if use_tls {
+        if esp_alloc::HEAP.free() < 44_000 {
+            warn!("MQTT TLS: heap below 44 KB safety floor");
+            return false;
+        }
+        match crate::https::alloc_tls_bufs() {
+            Some(b) => Some(b),
+            None => {
+                warn!("MQTT TLS: low heap for TLS buffers");
+                return false;
+            }
+        }
+    } else {
+        None
     };
 
     let mut rx_buf = [0u8; 512];
@@ -571,28 +566,13 @@ where
     let tcp_rx_cell = core::cell::RefCell::new(tcp_rx_raw);
     let tcp_tx_cell = core::cell::RefCell::new(tcp_tx_raw);
 
-    let mut tls_bufs = if use_tls {
-        if esp_alloc::HEAP.free() < 44_000 {
-            warn!("MQTT TLS: heap below 44 KB safety floor");
-            return false;
-        }
-        match crate::https::alloc_tls_bufs() {
-            Some(b) => Some(b),
-            None => {
-                warn!("MQTT TLS: low heap for TLS buffers");
-                return false;
-            }
-        }
-    } else {
-        None
-    };
     let mut tls_conn = if let Some((ref mut tls_rx, ref mut tls_tx)) = tls_bufs {
         let split_io = crate::https::SplitTcp::new(&tcp_rx_cell, &tcp_tx_cell);
         let tls_res = {
-            let _gate = crate::TLS_GATE.lock().await;
             let _tls_act = crate::TlsActiveGuard::enter();
             crate::https::open_tls_io(split_io, dial_host, tls_rx, tls_tx, 8).await
         };
+        drop(tls_gate);
         match tls_res {
             Ok(t) => Some(t),
             Err(e) => {
@@ -601,15 +581,16 @@ where
             }
         }
     } else {
+        drop(tls_gate);
         None
     };
 
     let (mut rx_io, mut tx_io) = match tls_conn.as_mut() {
         Some(t) => {
             let (r, w) = t.split();
-            (MqttRx::Tls(r), MqttTx::Tls(w))
+            (TransportRx::Tls(r), TransportTx::Tls(w))
         }
-        None => (MqttRx::Tcp(&tcp_rx_cell), MqttTx::Tcp(&tcp_tx_cell)),
+        None => (TransportRx::Tcp(&tcp_rx_cell), TransportTx::Tcp(&tcp_tx_cell)),
     };
 
     let host_name = conn_cfg.hostname.as_str();
@@ -698,8 +679,8 @@ where
     {
         return true;
     }
-    let mut published_env: (crate::env::SensorKind, bool, bool) =
-        (crate::env::SensorKind::None, false, false);
+    let mut published_env: (crate::env::SensorKind, bool, bool, bool) =
+        (crate::env::SensorKind::None, false, false, false);
 
     topic_buf.clear();
     let _ = write!(topic_buf, "{}/cmd", base_topic);
@@ -729,11 +710,14 @@ where
                     break 'mqtt;
                 }
                 if use_tls && is_paused() {
-                    // Release 17.6 KB TLS buffers cleanly while OTA is active
+                    // Release 17.6 KB TLS buffers cleanly (500ms cap) while OTA is active
                     topic_buf.clear();
                     let _ = write!(topic_buf, "{}/status", base_topic);
-                    let _ = stream_publish(&mut tx_io, &topic_buf, b"offline", true).await;
-                    let _ = tx_io.write_and_flush(&[0xE0, 0x00]).await;
+                    let _ = embassy_time::with_timeout(Duration::from_millis(500), async {
+                        let _ = stream_publish(&mut tx_io, &topic_buf, b"offline", true).await;
+                        let _ = tx_io.write_and_flush(&[0xE0, 0x00]).await;
+                    })
+                    .await;
                     break 'mqtt;
                 }
                 let cur_gen = get_cfg_gen();
@@ -753,12 +737,12 @@ where
                     let cur_env = {
                         let t = get_tel();
                         if t.env.connected {
-                            (t.env.sensor, t.env.has_lux, t.env.has_power)
+                            (t.env.sensor, t.env.has_tvoc, t.env.has_lux, t.env.has_power)
                         } else {
-                            (crate::env::SensorKind::None, false, false)
+                            (crate::env::SensorKind::None, false, false, false)
                         }
                     };
-                    if (cur_env.0 != crate::env::SensorKind::None || cur_env.1 || cur_env.2)
+                    if (cur_env.0 != crate::env::SensorKind::None || cur_env.1 || cur_env.2 || cur_env.3)
                         && cur_env != published_env
                     {
                         if !publish_ha_env_entities(
@@ -769,6 +753,7 @@ where
                             cur_env.0,
                             cur_env.1,
                             cur_env.2,
+                            cur_env.3,
                             &mut topic_buf,
                             &mut payload_buf,
                         )
@@ -785,7 +770,7 @@ where
                         payload_buf.clear();
                         let mut ok = write!(
                             payload_buf,
-                            "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"pool_luck_pct\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"auto_brightness\":{},\"mining_enabled\":{},\"brightness\":{}",
+                            "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"pool_luck_pct\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"night_clock\":{},\"auto_brightness\":{},\"mining_enabled\":{},\"brightness\":{}",
                             tel.total_khs,
                             tel.shares_ok,
                             tel.shares_rej,
@@ -803,6 +788,7 @@ where
                             tel.pool_connected,
                             tel.screen_on,
                             tel.night_dim_cfg,
+                            tel.night_clock_cfg,
                             tel.auto_brightness,
                             tel.mining_enabled,
                             tel.brightness
@@ -841,8 +827,11 @@ where
                                 )
                                 .is_ok();
                             }
-                            if ok && tel.env.sensor.has_co2() {
+                            if ok && tel.env.has_co2_reading() {
                                 ok = write!(payload_buf, ",\"env_co2_ppm\":{}", tel.env.co2_ppm).is_ok();
+                            }
+                            if ok && tel.env.has_tvoc {
+                                ok = write!(payload_buf, ",\"env_tvoc_ppb\":{}", tel.env.tvoc_ppb).is_ok();
                             }
                             if ok && tel.env.has_lux {
                                 ok = write!(payload_buf, ",\"env_lux\":{:.1}", tel.env.lux).is_ok();
@@ -905,9 +894,10 @@ where
                     .max(Duration::from_millis(50));
 
                 match embassy_futures::select::select(
-                    embassy_futures::select::select3(
+                    embassy_futures::select::select4(
                         MQTT_GOODBYE_SIG.wait(),
                         MQTT_EVENT_QUEUE.receive(),
+                        ota_pause_sig.wait(),
                         Timer::after(wait_for),
                     ),
                     &mut read_fut,
@@ -915,16 +905,19 @@ where
                 .await
                 {
                     embassy_futures::select::Either::First(
-                        embassy_futures::select::Either3::First(()),
+                        embassy_futures::select::Either4::First(()),
                     ) => {
                         topic_buf.clear();
                         let _ = write!(topic_buf, "{}/status", base_topic);
-                        let _ = stream_publish(&mut tx_io, &topic_buf, b"offline", true).await;
-                        let _ = tx_io.write_and_flush(&[0xE0, 0x00]).await;
+                        let _ = embassy_time::with_timeout(Duration::from_millis(500), async {
+                            let _ = stream_publish(&mut tx_io, &topic_buf, b"offline", true).await;
+                            let _ = tx_io.write_and_flush(&[0xE0, 0x00]).await;
+                        })
+                        .await;
                         break 'mqtt;
                     }
                     embassy_futures::select::Either::First(
-                        embassy_futures::select::Either3::Second(item),
+                        embassy_futures::select::Either4::Second(item),
                     ) => {
                         let (ev, detail) = *item;
                         if !publish_mqtt_event(
@@ -941,7 +934,10 @@ where
                         }
                     }
                     embassy_futures::select::Either::First(
-                        embassy_futures::select::Either3::Third(()),
+                        embassy_futures::select::Either4::Third(()),
+                    )
+                    | embassy_futures::select::Either::First(
+                        embassy_futures::select::Either4::Fourth(()),
                     ) => {}
                     embassy_futures::select::Either::Second(res) => break res,
                 }
@@ -953,13 +949,16 @@ where
             Ok(mut n) => {
                 last_rx = Instant::now();
                 let mut src_off = 0usize;
-                if drain_rem > 0 {
-                    let skip = drain_rem.min(n);
-                    drain_rem -= skip;
-                    src_off = skip;
-                    n -= skip;
-                }
                 while n > 0 {
+                    if drain_rem > 0 {
+                        let skip = drain_rem.min(n);
+                        drain_rem -= skip;
+                        src_off += skip;
+                        n -= skip;
+                        if n == 0 {
+                            break;
+                        }
+                    }
                     let space = rx_stream.len().saturating_sub(rx_len);
                     let take = n.min(space);
                     if take == 0 {
@@ -1046,6 +1045,15 @@ where
                                         {
                                             on_cmd(MqttCmd::NightDim(b));
                                         } else if let Some(val) =
+                                            crate::strip_prefix_ascii_case(cmd, "night_clock:")
+                                            && let Some(b) = crate::parse_bool_flag(val)
+                                        {
+                                            on_cmd(MqttCmd::NightClock(b));
+                                        } else if cmd.eq_ignore_ascii_case("pool:primary") {
+                                            on_cmd(MqttCmd::PoolPrimary);
+                                        } else if cmd.eq_ignore_ascii_case("pool:backup") {
+                                            on_cmd(MqttCmd::PoolBackup);
+                                        } else if let Some(val) =
                                             crate::strip_prefix_ascii_case(cmd, "auto_brightness:")
                                             && let Some(b) = crate::parse_bool_flag(val)
                                         {
@@ -1089,7 +1097,7 @@ where
                         {
                             break 'mqtt;
                         }
-                        published_env = (crate::env::SensorKind::None, false, false);
+                        published_env = (crate::env::SensorKind::None, false, false, false);
                         last_pub = None;
                     }
                 }

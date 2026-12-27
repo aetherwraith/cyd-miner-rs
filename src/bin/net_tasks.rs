@@ -4,7 +4,9 @@ use core::sync::atomic::Ordering;
 use cyd_miner_rs::chain::{ChainStats, run_chain_task};
 use cyd_miner_rs::dns::{run_ap_dhcp_server, run_captive_dns};
 use cyd_miner_rs::env::run_env_sensor_task;
+use cyd_miner_rs::https::{TransportRx, TransportTx};
 use cyd_miner_rs::hw::set_force_ap;
+use cyd_miner_rs::logs::record_incident;
 use cyd_miner_rs::mdns::{MdnsMeta, run_mdns_responder};
 use cyd_miner_rs::mqtt::run_mqtt_client;
 use cyd_miner_rs::ota::{rollback_ota_slot, stream_ota_from_url, stream_ota_upload};
@@ -21,8 +23,6 @@ use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{Runner, Stack};
 use embassy_time::{Duration, Instant, Timer};
-use embedded_io_async::{Read as AsyncRead, Write as AsyncWrite};
-use embedded_tls::{Aes128GcmSha256, TlsReader, TlsWriter};
 use esp_hal::gpio::AnyPin;
 use esp_hal::peripherals::{GPIO5, GPIO18, GPIO19, GPIO23, I2C0, SPI3};
 use esp_hal::rng::Rng;
@@ -40,6 +40,7 @@ pub async fn net_runner_task(mut runner: Runner<'static, Interface>) {
     runner.run().await
 }
 
+#[allow(clippy::large_stack_frames)]
 async fn update_wifi_scan(controller: &mut WifiController<'static>) {
     let _gate = cyd_miner_rs::TLS_GATE.lock().await;
     if let Ok(aps) = controller.scan_async(&ScanConfig::default()).await {
@@ -54,7 +55,7 @@ async fn update_wifi_scan(controller: &mut WifiController<'static>) {
             let _ = cyd_miner_rs::write_json_escaped(&mut item, ap.ssid.as_str());
             let _ = write!(item, "\",\"rssi\":{}}}", ap.signal_strength);
             let need_comma = js.len() > 1;
-            if js.len() + usize::from(need_comma) + item.len() + 1 <= js.capacity() {
+            if js.len() + usize::from(need_comma) + item.len() < js.capacity() {
                 if need_comma {
                     let _ = js.push(',');
                 }
@@ -70,6 +71,7 @@ async fn update_wifi_scan(controller: &mut WifiController<'static>) {
     }
 }
 
+#[allow(clippy::large_stack_frames)]
 #[embassy_executor::task]
 pub async fn wifi_task(mut controller: WifiController<'static>) {
     let mut ever_connected = false;
@@ -90,12 +92,12 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                 .is_ok()
             {
                 info!("Soft-AP 'cyd-miner-setup' active (192.168.4.1)");
-                update_wifi_scan(&mut controller).await;
+                alloc::boxed::Box::pin(update_wifi_scan(&mut controller)).await;
             }
             let ap_started = Instant::now();
             while !WIFI_RECONNECT.load(Ordering::Relaxed) {
                 if WIFI_SCAN_REQ.swap(false, Ordering::AcqRel) {
-                    update_wifi_scan(&mut controller).await;
+                    alloc::boxed::Box::pin(update_wifi_scan(&mut controller)).await;
                     WIFI_SCAN_DONE.fetch_add(1, Ordering::Release);
                 }
                 let now_s = Instant::now().as_secs() as u32;
@@ -105,13 +107,13 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                     && web_idle >= 120
                 {
                     info!("AP fallback idle 10m; retrying STA Wi-Fi...");
-                    REBOOT_REQ.store(true, Ordering::Relaxed);
+                    set_evt(EVT_REBOOT);
                     break;
                 }
                 Timer::after(Duration::from_millis(250)).await;
             }
             WIFI_RECONNECT.store(false, Ordering::Relaxed);
-            REBOOT_REQ.store(true, Ordering::Relaxed);
+            set_evt(EVT_REBOOT);
             Timer::after(Duration::from_secs(5)).await;
             continue;
         }
@@ -136,7 +138,7 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                 if boot_sta_fails >= 6 {
                     warn!("STA set_config failed 6 times; entering Soft-AP setup portal");
                     set_force_ap();
-                    REBOOT_REQ.store(true, Ordering::Relaxed);
+                    set_evt(EVT_REBOOT);
                     Timer::after(Duration::from_secs(5)).await;
                 }
             }
@@ -212,7 +214,7 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                         }
                     }
                     if WIFI_SCAN_REQ.swap(false, Ordering::AcqRel) {
-                        update_wifi_scan(&mut controller).await;
+                        alloc::boxed::Box::pin(update_wifi_scan(&mut controller)).await;
                         WIFI_SCAN_DONE.fetch_add(1, Ordering::Release);
                         if !controller.is_connected() {
                             break;
@@ -229,6 +231,7 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                 WIFI_CONNECTED.store(false, Ordering::Relaxed);
                 POOL_CONNECTED.store(false, Ordering::Relaxed);
                 WIFI_RECONNECTS.fetch_add(1, Ordering::Relaxed);
+                record_incident(Instant::now().as_secs() as u32, "wifi_drop");
                 let _ = controller.disconnect_async().await;
             }
             Err(e) => {
@@ -239,7 +242,7 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                     if boot_sta_fails >= 6 {
                         warn!("STA connection failed 6 times; entering Soft-AP setup portal");
                         set_force_ap();
-                        REBOOT_REQ.store(true, Ordering::Relaxed);
+                        set_evt(EVT_REBOOT);
                         Timer::after(Duration::from_secs(5)).await;
                     }
                 }
@@ -273,9 +276,7 @@ pub async fn sd_task(
             }
         },
         || {
-            OTA_ACTIVE.load(Ordering::Acquire)
-                || REBOOT_REQ.load(Ordering::Acquire)
-                || FACTORY_RESET_REQ.load(Ordering::Acquire)
+            OTA_ACTIVE.load(Ordering::Acquire) || has_evt(EVT_REBOOT | EVT_FACTORY_RESET)
         },
     )
     .await
@@ -326,22 +327,20 @@ pub async fn env_task(
             Some((day, (tod / 3600) as u8, ((tod % 3600) / 60) as u8))
         },
         || {
-            OTA_ACTIVE.load(Ordering::Acquire)
-                || REBOOT_REQ.load(Ordering::Acquire)
-                || FACTORY_RESET_REQ.load(Ordering::Acquire)
+            OTA_ACTIVE.load(Ordering::Acquire) || has_evt(EVT_REBOOT | EVT_FACTORY_RESET)
         },
         || ENV_QNH_SYNC_REQ.swap(false, Ordering::AcqRel),
         || ENV_RESET_EXT_REQ.swap(false, Ordering::AcqRel),
         |snap, hist| {
-            let need_box = critical_section::with(|cs| SHARED_ENV_HIST.borrow(cs).borrow().is_none());
+            let need_box = SHARED_ENV_HIST.lock(|c| c.borrow().is_none());
             let new_box = if need_box {
                 Some(alloc::boxed::Box::new(hist))
             } else {
                 None
             };
-            critical_section::with(|cs| {
-                *SHARED_ENV.borrow(cs).borrow_mut() = snap;
-                let mut h_slot = SHARED_ENV_HIST.borrow(cs).borrow_mut();
+            SHARED_ENV.lock(|c| *c.borrow_mut() = snap);
+            SHARED_ENV_HIST.lock(|c| {
+                let mut h_slot = c.borrow_mut();
                 match *h_slot {
                     Some(ref mut b) => **b = hist,
                     None => *h_slot = new_box,
@@ -356,8 +355,8 @@ pub async fn env_task(
 pub async fn mdns_task(stack: Stack<'static>) {
     run_mdns_responder(stack, || {
         let bkup = USING_BACKUP.load(Ordering::Relaxed);
-        let env_sensor = critical_section::with(|cs| {
-            let e = SHARED_ENV.borrow(cs).borrow();
+        let env_sensor = SHARED_ENV.lock(|c| {
+            let e = c.borrow();
             if e.connected { e.sensor.as_str() } else { "none" }
         });
         with_config(|c| MdnsMeta {
@@ -381,6 +380,7 @@ pub async fn mqtt_task(stack: Stack<'static>) {
             let _ = PENDING_MQTT_CMD.try_send(cmd);
         },
         || OTA_ACTIVE.load(Ordering::Acquire),
+        &OTA_PAUSE_SIG,
     )
     .await
 }
@@ -413,6 +413,7 @@ pub async fn udp_celebration_task(stack: Stack<'static>) {
     alloc::boxed::Box::pin(udp_celebration_inner(stack)).await
 }
 
+#[allow(clippy::large_stack_frames)]
 async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
     let mut rx_meta = [PacketMetadata::EMPTY; 2];
     let mut rx_buf = [0u8; 128];
@@ -441,14 +442,16 @@ async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
             if last_hb.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                 last_hb = Some(Instant::now());
                 let host = with_config(|c| c.resolved_hostname());
-                let len = {
+                let (len, ok) = {
                     let mut sw = cyd_miner_rs::SliceWriter::new(&mut pkt);
                     let _ = sw.write_str("{\"event\":\"hb\",\"host\":");
                     let _ = cyd_miner_rs::write_json_str(&mut sw, &host);
                     let _ = sw.write_char('}');
-                    sw.len
+                    (sw.len, !sw.overflowed)
                 };
-                let _ = sock.send_to(&pkt[..len], (Ipv4Addr::BROADCAST, 33339)).await;
+                if ok {
+                    let _ = sock.send_to(&pkt[..len], (Ipv4Addr::BROADCAST, 33339)).await;
+                }
             }
             match embassy_futures::select::select3(
                 Timer::after(Duration::from_secs(5)),
@@ -462,7 +465,7 @@ async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
                     let is_block = UDP_CELEBRATE_BLOCK.swap(false, Ordering::AcqRel);
                     let host = with_config(|c| c.resolved_hostname());
                     let best = critical_section::with(|cs| SESSION_BEST.borrow(cs).get());
-                    let len = {
+                    let (len, ok) = {
                         let mut sw = cyd_miner_rs::SliceWriter::new(&mut pkt);
                         let _ = sw.write_str(if is_block {
                             "{\"event\":\"block\",\"host\":"
@@ -471,9 +474,11 @@ async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
                         });
                         let _ = cyd_miner_rs::write_json_str(&mut sw, &host);
                         let _ = write!(sw, ",\"best\":{:.2}}}", best);
-                        sw.len
+                        (sw.len, !sw.overflowed)
                     };
-                    let _ = sock.send_to(&pkt[..len], (Ipv4Addr::BROADCAST, 33339)).await;
+                    if ok {
+                        let _ = sock.send_to(&pkt[..len], (Ipv4Addr::BROADCAST, 33339)).await;
+                    }
                 }
                 embassy_futures::select::Either3::Third(Ok((n, ep))) if n > 0 => {
                     let local_ip = stack.config_v4().map(|c| embassy_net::IpAddress::Ipv4(c.address.address()));
@@ -493,10 +498,10 @@ async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
                                 Some("block") => {
                                     let name = if sender.is_empty() { "peer" } else { sender };
                                     info!("Fleet block celebration received from {}", name);
-                                    BLOCK_FOUND_FLASH.store(true, Ordering::Relaxed);
+                                    set_evt(EVT_BLOCK_FLASH);
                                 }
                                 Some("share") => {
-                                    SHARE_FLASH.store(true, Ordering::Relaxed);
+                                    set_evt(EVT_SHARE_FLASH);
                                 }
                                 _ => {}
                             }
@@ -536,6 +541,7 @@ fn on_ota_progress(pct: u8) {
     OTA_PROGRESS_PCT.store(pct as u32, Ordering::Release);
 }
 
+#[allow(clippy::large_stack_frames)]
 async fn run_ota_job(
     job: OtaJob<'_, '_>,
     sha_opt: Option<[u8; 32]>,
@@ -555,6 +561,9 @@ async fn run_ota_job(
         return Err("ota already in progress");
     }
     let _ota_guard = OtaActiveGuard;
+    // Wake Stratum TLS / mqtts:// so they immediately release their 17.6 KB TLS buffers.
+    OTA_PAUSE_SIG.signal(());
+    Timer::after(Duration::from_millis(150)).await;
     let _gate = cyd_miner_rs::TLS_GATE.lock().await;
     let _tls_active = cyd_miner_rs::TlsActiveGuard::enter();
     cyd_miner_rs::hw::record_phase(
@@ -594,14 +603,40 @@ async fn run_ota_job(
     };
     if res.is_err() {
         OTA_PROGRESS_PCT.store(255, Ordering::Release);
-        critical_section::with(|cs| {
-            let mut m = ALT_OTA_META.borrow(cs).borrow_mut();
+        ALT_OTA_META.lock(|c| {
+            let mut m = c.borrow_mut();
             m.valid = false;
             m.version.clear();
             m.build_date.clear();
         });
     }
     res
+}
+
+/// Background worker for async `POST /api/ota_url` (`202 Accepted`): frees the HTTP socket immediately
+/// and tracks progress via `OTA_PROGRESS_PCT` (`GET /api/system/update`).
+#[allow(clippy::large_stack_frames)]
+#[embassy_executor::task]
+pub async fn ota_url_worker_task(stack: Stack<'static>) {
+    loop {
+        let req = OTA_URL_REQ.receive().await;
+        let (url, sha_hex, sig_hex) = *req;
+        let sha_opt = sha_hex.as_deref().and_then(cyd_miner_rs::ota::parse_sha256_hex);
+        let sig_opt = sig_hex.as_deref().and_then(cyd_miner_rs::ota::parse_sha256_hex);
+        info!("Async URL OTA starting: {}", url);
+        match alloc::boxed::Box::pin(run_ota_job(OtaJob::Url(stack, &url), sha_opt, sig_opt)).await
+        {
+            Ok(n) => {
+                info!("Async URL OTA complete ({} bytes), scheduling reboot", n);
+                Timer::after(Duration::from_millis(500)).await;
+                set_evt(EVT_REBOOT);
+            }
+            Err(e) => {
+                warn!("Async URL OTA failed: {}", e);
+                record_incident(Instant::now().as_secs() as u32, e);
+            }
+        }
+    }
 }
 
 async fn run_ota_rollback() -> Result<&'static str, &'static str> {
@@ -648,18 +683,18 @@ pub async fn http_task(stack: Stack<'static>) {
                 .then(|| OTA_PROGRESS_PCT.load(Ordering::Acquire).min(100) as u8)
         },
         |action| match action {
-            WebAction::UpdateConfig(patch) => PENDING_WEB_PATCH.try_send(patch).is_ok(),
+            WebAction::UpdateConfig(json_patch) => PENDING_WEB_PATCH.try_send(json_patch).is_ok(),
             WebAction::Preview(p) => PENDING_PREVIEW.try_send(p).is_ok(),
             WebAction::SetScreen(on) => {
                 SCREEN_CMD.store(if on { 1 } else { 2 }, Ordering::Relaxed);
                 true
             }
             WebAction::Identify => {
-                IDENTIFY_REQ.store(true, Ordering::Relaxed);
+                set_evt(EVT_IDENTIFY);
                 true
             }
             WebAction::CalibrateTouch => {
-                TOUCH_CAL_REQ.store(true, Ordering::Relaxed);
+                set_evt(EVT_TOUCH_CAL);
                 true
             }
             WebAction::SyncQnh => {
@@ -671,7 +706,12 @@ pub async fn http_task(stack: Stack<'static>) {
                 true
             }
             WebAction::ResetStats => {
-                STATS_RESET_REQ.store(true, Ordering::Release);
+                set_evt(EVT_STATS_RESET);
+                true
+            }
+            WebAction::SwitchPool(target) => {
+                POOL_SWITCH_CMD.store(target as u32, Ordering::Release);
+                POOL_RECONNECT.store(true, Ordering::Release);
                 true
             }
             WebAction::TestAlert => {
@@ -691,11 +731,11 @@ pub async fn http_task(stack: Stack<'static>) {
                     .is_ok()
             }
             WebAction::Reboot => {
-                REBOOT_REQ.store(true, Ordering::Relaxed);
+                set_evt(EVT_REBOOT);
                 true
             }
             WebAction::FactoryReset => {
-                FACTORY_RESET_REQ.store(true, Ordering::Relaxed);
+                set_evt(EVT_FACTORY_RESET);
                 true
             }
         },
@@ -707,8 +747,18 @@ pub async fn http_task(stack: Stack<'static>) {
             ))
             .await
         },
-        async |url, sha_opt, sig_opt| {
-            alloc::boxed::Box::pin(run_ota_job(OtaJob::Url(stack, url), sha_opt, sig_opt)).await
+        #[allow(clippy::large_stack_frames)]
+        |url, sha_hex, sig_hex| {
+            if OTA_ACTIVE.load(Ordering::Acquire) {
+                return Err("ota already in progress");
+            }
+            let hmac_req = with_config(|c| c.active_ota_hmac_key().is_some());
+            if hmac_req && sig_hex.is_none() {
+                return Err("firmware hmac signature required");
+            }
+            OTA_URL_REQ
+                .try_send(alloc::boxed::Box::new((url, sha_hex, sig_hex)))
+                .map_err(|_| "ota already queued")
         },
         async || alloc::boxed::Box::pin(run_ota_rollback()).await,
     )
@@ -720,10 +770,11 @@ pub async fn sntp_task(stack: Stack<'static>) {
     alloc::boxed::Box::pin(sntp_task_inner(stack)).await
 }
 
+#[allow(clippy::large_stack_frames)]
 async fn sntp_task_inner(stack: Stack<'static>) -> ! {
     const NTP_SERVERS: [&str; 3] = ["pool.ntp.org", "time.cloudflare.com", "time.google.com"];
     let mut rx_meta = [PacketMetadata::EMPTY; 1];
-    let mut rx_buf = [0u8; 64];
+    let mut rx_buf = [0u8; 96];
     let mut tx_meta = [PacketMetadata::EMPTY; 1];
     let mut tx_buf = [0u8; 64];
     let mut srv_idx = 0usize;
@@ -811,6 +862,7 @@ async fn sntp_task_inner(stack: Stack<'static>) -> ! {
     }
 }
 
+#[allow(clippy::large_stack_frames)]
 fn publish_stratum_job(
     job: &StratumJob,
     sub: &SubscribeInfo,
@@ -843,8 +895,8 @@ fn publish_stratum_job(
         version_bits: vbits,
         version_mask,
     };
+    NET_DIFF.set(ndiff);
     critical_section::with(|cs| {
-        NET_DIFF.borrow(cs).set(ndiff);
         if clear_stale && job.clean_jobs {
             let mut q = SHARE_QUEUE.borrow(cs).borrow_mut();
             if !q.is_empty() {
@@ -888,6 +940,7 @@ async fn probe_primary_reachable(stack: Stack<'static>, host: String<64>, port: 
     }
 }
 
+#[allow(clippy::large_stack_frames)]
 fn record_primary_fail(
     has_backup: bool,
     use_backup: &mut bool,
@@ -906,9 +959,8 @@ fn record_primary_fail(
             *use_backup = true;
             *backup_started_at = Instant::now();
             FAILOVER_RETRY_S.store(600, Ordering::Relaxed);
-            critical_section::with(|cs| {
-                *FAILOVER_REASON.borrow(cs).borrow_mut() = cyd_miner_rs::hstr(reason);
-            });
+            FAILOVER_REASON.lock(|c| *c.borrow_mut() = cyd_miner_rs::hstr(reason));
+            record_incident(Instant::now().as_secs() as u32, reason);
             let (host_name, b_host, b_port, has_alert) = with_config(|cfg| {
                 (
                     cfg.resolved_hostname(),
@@ -946,53 +998,16 @@ fn next_backoff(backoff: &mut u64, ok: bool) -> u64 {
     }
 }
 
-async fn wait_pool_backoff(secs: u64, honor_reconnect_wait: bool) {
+async fn wait_pool_backoff(secs: u64, honor_reconnect_wait: bool, has_reconnect_target: bool) {
     for _ in 0..(secs * 2) {
         if POOL_RECONNECT.load(Ordering::Relaxed)
             || !WIFI_CONNECTED.load(Ordering::Relaxed)
             || !MINING_ENABLED.load(Ordering::Relaxed)
-            || (!honor_reconnect_wait && RECONNECT_TARGET.lock().await.is_some())
+            || (!honor_reconnect_wait && has_reconnect_target)
         {
             break;
         }
         Timer::after(Duration::from_millis(500)).await;
-    }
-}
-
-enum StratumRx<'t, 's, 'a> {
-    Tcp(&'t core::cell::RefCell<embassy_net::tcp::TcpReader<'a>>),
-    Tls(TlsReader<'t, cyd_miner_rs::https::SplitTcp<'s, 'a>, Aes128GcmSha256>),
-}
-
-enum StratumTx<'t, 's, 'a> {
-    Tcp(&'t core::cell::RefCell<embassy_net::tcp::TcpWriter<'a>>),
-    Tls(TlsWriter<'t, cyd_miner_rs::https::SplitTcp<'s, 'a>, Aes128GcmSha256>),
-}
-
-impl<'t, 's: 't, 'a: 's> StratumRx<'t, 's, 'a> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
-        match self {
-            Self::Tcp(r) => {
-                let mut rx = r.borrow_mut();
-                rx.read(buf).await.map_err(|_| ())
-            }
-            Self::Tls(t) => t.read(buf).await.map_err(|_| ()),
-        }
-    }
-}
-
-impl<'t, 's: 't, 'a: 's> StratumTx<'t, 's, 'a> {
-    async fn write_all(&mut self, buf: &[u8]) -> Result<(), ()> {
-        match self {
-            Self::Tcp(w) => {
-                let mut tx = w.borrow_mut();
-                tx.write_all(buf).await.map_err(|_| ())
-            }
-            Self::Tls(t) => {
-                t.write_all(buf).await.map_err(|_| ())?;
-                t.flush().await.map_err(|_| ())
-            }
-        }
     }
 }
 
@@ -1001,6 +1016,7 @@ pub async fn stratum_task(stack: Stack<'static>) {
     alloc::boxed::Box::pin(stratum_task_inner(stack)).await
 }
 
+#[allow(clippy::large_stack_frames)]
 async fn stratum_task_inner(stack: Stack<'static>) -> ! {
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 512];
@@ -1010,9 +1026,11 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
     let mut en2_counter = Rng::new().random().max(1);
     let mut primary_fails = 0u8;
     let mut use_backup = false;
+    let mut manual_backup = false;
     let mut backup_started_at = Instant::now();
     let mut reconnect_backoff_s: u64 = 3;
     let mut ever_connected_pool = false;
+    let mut reconnect_target: Option<(String<64>, u16)> = None;
 
     loop {
         if !WIFI_CONNECTED.load(Ordering::Relaxed)
@@ -1028,26 +1046,36 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
         }
         stack.wait_config_up().await;
 
-        if POOL_RECONNECT.swap(false, Ordering::AcqRel) {
-            use_backup = false;
-            primary_fails = 0;
+        let switch_cmd = POOL_SWITCH_CMD.swap(0, Ordering::AcqRel);
+        if POOL_RECONNECT.swap(false, Ordering::AcqRel) || switch_cmd != 0 {
+            let has_bk = with_config(|cfg| !cfg.backup_pool_host.trim_ascii().is_empty());
+            match switch_cmd {
+                2 if has_bk => {
+                    use_backup = true;
+                    manual_backup = true;
+                    FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
+                    FAILOVER_REASON.lock(|c| *c.borrow_mut() = cyd_miner_rs::hstr("manual"));
+                }
+                _ => {
+                    use_backup = false;
+                    manual_backup = false;
+                    primary_fails = 0;
+                    FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
+                    FAILOVER_REASON.lock(|c| c.borrow_mut().clear());
+                }
+            }
             reconnect_backoff_s = 3;
-            let _ = RECONNECT_TARGET.lock().await.take();
-            critical_section::with(|cs| {
-                FAILOVER_REASON.borrow(cs).borrow_mut().clear();
-            });
+            reconnect_target = None;
         }
 
-        if use_backup {
+        if use_backup && !manual_backup {
             let el = backup_started_at.elapsed().as_secs() as u32;
             if el >= 600 {
                 use_backup = false;
                 primary_fails = 0;
                 FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
-                let _ = RECONNECT_TARGET.lock().await.take();
-                critical_section::with(|cs| {
-                    FAILOVER_REASON.borrow(cs).borrow_mut().clear();
-                });
+                reconnect_target = None;
+                FAILOVER_REASON.lock(|c| c.borrow_mut().clear());
             } else {
                 FAILOVER_RETRY_S.store(600 - el, Ordering::Relaxed);
             }
@@ -1056,25 +1084,21 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
         }
 
         let (has_backup, mut p) = with_config(|cfg| {
-            let hb = !cfg.backup_pool_host.trim().is_empty();
+            let hb = !cfg.backup_pool_host.trim_ascii().is_empty();
             let ub = use_backup && hb;
             (hb, cfg.pool_params(ub))
         });
         if !has_backup {
             use_backup = false;
+            manual_backup = false;
             FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
         }
         let orig_use_tls = parse_stratum_host(p.host.as_str()).1;
-        if let Some((rh, rp)) = RECONNECT_TARGET.lock().await.take() {
+        let mut preserve_tls = false;
+        if let Some((rh, rp)) = reconnect_target.take() {
             if !rh.is_empty() {
-                if orig_use_tls && !rh.contains("://") {
-                    let mut prefixed: String<64> = String::new();
-                    let _ = prefixed.push_str("stratum+ssl://");
-                    let _ = prefixed.push_str(&rh);
-                    p.host = prefixed;
-                } else {
-                    p.host = rh;
-                }
+                preserve_tls = orig_use_tls && !rh.contains("://");
+                p.host = rh;
             }
             if rp > 0 {
                 p.port = rp;
@@ -1082,7 +1106,13 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
         }
         USING_BACKUP.store(use_backup && has_backup, Ordering::Relaxed);
 
-        let (dial_host, use_tls) = parse_stratum_host(p.host.as_str());
+        let (dial_host, parsed_tls) = parse_stratum_host(p.host.as_str());
+        let use_tls = parsed_tls || preserve_tls;
+        if use_tls && OTA_ACTIVE.load(Ordering::Acquire) {
+            // Defer TLS Stratum reconnect while OTA is running so 17.6 KB TLS RAM stays free.
+            Timer::after(Duration::from_millis(500)).await;
+            continue;
+        }
         let Ok(Some(remote_ip)) = embassy_time::with_timeout(
             Duration::from_secs(5),
             cyd_miner_rs::resolve_host(stack, dial_host),
@@ -1098,7 +1128,7 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                 "dns",
                 false,
             );
-            wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false).await;
+            wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false, reconnect_target.is_some()).await;
             continue;
         };
 
@@ -1112,18 +1142,54 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
         let mut skip_cleanup = false;
 
         {
+            // Acquire TLS_GATE BEFORE heap floor check, TLS alloc, and TCP connect when use_tls!
+            let tls_gate = if use_tls {
+                let g = cyd_miner_rs::TLS_GATE.lock().await;
+                if OTA_ACTIVE.load(Ordering::Acquire) {
+                    skip_cleanup = true;
+                    None
+                } else {
+                    Some(g)
+                }
+            } else {
+                None
+            };
+            let mut tls_bufs = if use_tls && !skip_cleanup {
+                if esp_alloc::HEAP.free() < 44_000 {
+                    warn!("Stratum TLS: heap below 44 KB safety floor");
+                    skip_cleanup = true;
+                    None
+                } else {
+                    match cyd_miner_rs::https::alloc_tls_bufs() {
+                        Some(b) => Some(b),
+                        None => {
+                            warn!("Stratum TLS: low heap for TLS buffers");
+                            skip_cleanup = true;
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
             let mut raw_sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
             raw_sock.set_timeout(Some(Duration::from_secs(10)));
             raw_sock.set_keep_alive(Some(Duration::from_secs(30)));
-            let tcp_ok = matches!(
-                embassy_time::with_timeout(
-                    Duration::from_secs(8),
-                    raw_sock.connect((remote_ip, p.port)),
+            let tcp_ok = if skip_cleanup {
+                false
+            } else {
+                matches!(
+                    embassy_time::with_timeout(
+                        Duration::from_secs(8),
+                        raw_sock.connect((remote_ip, p.port)),
+                    )
+                    .await,
+                    Ok(Ok(()))
                 )
-                .await,
-                Ok(Ok(()))
-            );
-            if !tcp_ok {
+            };
+            if !tcp_ok && !skip_cleanup {
+                drop(tls_gate);
                 warn!("Stratum TCP connect failed/timeout ({}:{})", dial_host, p.port);
                 record_primary_fail(
                     has_backup,
@@ -1134,38 +1200,19 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                     false,
                 );
                 skip_cleanup = true;
-            } else {
+            } else if !skip_cleanup {
                 raw_sock.set_timeout(Some(Duration::from_secs(190)));
                 let (tcp_rx_raw, tcp_tx_raw) = raw_sock.split();
                 let tcp_rx_cell = core::cell::RefCell::new(tcp_rx_raw);
                 let tcp_tx_cell = core::cell::RefCell::new(tcp_tx_raw);
 
-                let mut tls_bufs = if use_tls {
-                    if esp_alloc::HEAP.free() < 44_000 {
-                        warn!("Stratum TLS: heap below 44 KB safety floor");
-                        skip_cleanup = true;
-                        None
-                    } else {
-                        match cyd_miner_rs::https::alloc_tls_bufs() {
-                            Some(b) => Some(b),
-                            None => {
-                                warn!("Stratum TLS: low heap for TLS buffers");
-                                skip_cleanup = true;
-                                None
-                            }
-                        }
-                    }
-                } else {
-                    None
-                };
-
                 let mut tls_conn = if let Some((ref mut tls_rx, ref mut tls_tx)) = tls_bufs {
                     let split_io = cyd_miner_rs::https::SplitTcp::new(&tcp_rx_cell, &tcp_tx_cell);
                     let tls_res = {
-                        let _gate = cyd_miner_rs::TLS_GATE.lock().await;
                         let _tls_act = cyd_miner_rs::TlsActiveGuard::enter();
                         cyd_miner_rs::https::open_tls_io(split_io, dial_host, tls_rx, tls_tx, 8).await
                     };
+                    drop(tls_gate);
                     match tls_res {
                         Ok(t) => Some(t),
                         Err(e) => {
@@ -1183,6 +1230,7 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                         }
                     }
                 } else {
+                    drop(tls_gate);
                     None
                 };
 
@@ -1190,9 +1238,9 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                     let (mut rx_io, mut tx_io) = match tls_conn.as_mut() {
                         Some(t) => {
                             let (r, w) = t.split();
-                            (StratumRx::Tls(r), StratumTx::Tls(w))
+                            (TransportRx::Tls(r), TransportTx::Tls(w))
                         }
-                        None => (StratumRx::Tcp(&tcp_rx_cell), StratumTx::Tcp(&tcp_tx_cell)),
+                        None => (TransportRx::Tcp(&tcp_rx_cell), TransportTx::Tcp(&tcp_tx_cell)),
                     };
 
                     info!(
@@ -1215,16 +1263,16 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                     let auth_id = msg_id;
                     msg_id += 1;
                     let mut handshake_ok =
-                        tx_msg.ends_with('\n') && tx_io.write_all(tx_msg.as_bytes()).await.is_ok();
+                        tx_msg.ends_with('\n') && tx_io.write_and_flush(tx_msg.as_bytes()).await.is_ok();
                     if handshake_ok {
                         format_subscribe(sub_id, &mut tx_msg);
-                        handshake_ok =
-                            tx_msg.ends_with('\n') && tx_io.write_all(tx_msg.as_bytes()).await.is_ok();
+                        handshake_ok = tx_msg.ends_with('\n')
+                            && tx_io.write_and_flush(tx_msg.as_bytes()).await.is_ok();
                     }
                     if handshake_ok {
                         format_authorize(auth_id, &p.user, &p.pass, &mut tx_msg);
-                        handshake_ok =
-                            tx_msg.ends_with('\n') && tx_io.write_all(tx_msg.as_bytes()).await.is_ok();
+                        handshake_ok = tx_msg.ends_with('\n')
+                            && tx_io.write_and_flush(tx_msg.as_bytes()).await.is_ok();
                     }
                     if !handshake_ok {
                         record_primary_fail(
@@ -1239,12 +1287,12 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                     } else {
                         if p.extranonce_sub {
                             format_extranonce_subscribe(msg_id, &mut tx_msg);
-                            let _ = tx_io.write_all(tx_msg.as_bytes()).await;
+                            let _ = tx_io.write_and_flush(tx_msg.as_bytes()).await;
                             msg_id += 1;
                         }
                         if p.suggest_diff > 0 {
                             format_suggest_difficulty(msg_id, p.suggest_diff, &mut tx_msg);
-                            let _ = tx_io.write_all(tx_msg.as_bytes()).await;
+                            let _ = tx_io.write_and_flush(tx_msg.as_bytes()).await;
                             msg_id += 1;
                         }
                         let first_submit_id = msg_id;
@@ -1271,11 +1319,12 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                         || WIFI_RECONNECT.load(Ordering::Relaxed)
                                         || POOL_RECONNECT.load(Ordering::Relaxed)
                                         || !MINING_ENABLED.load(Ordering::Relaxed)
+                                        || (use_tls && OTA_ACTIVE.load(Ordering::Acquire))
                                     {
                                         intentional_break = true;
                                         break 'session;
                                     }
-                                    if use_backup {
+                                    if use_backup && !manual_backup {
                                         let el = backup_started_at.elapsed().as_secs() as u32;
                                         if el >= 600 {
                                             let (prim_host, prim_port) =
@@ -1288,10 +1337,8 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                                 use_backup = false;
                                                 primary_fails = 0;
                                                 FAILOVER_RETRY_S.store(0, Ordering::Relaxed);
-                                                let _ = RECONNECT_TARGET.lock().await.take();
-                                                critical_section::with(|cs| {
-                                                    FAILOVER_REASON.borrow(cs).borrow_mut().clear();
-                                                });
+                                                reconnect_target = None;
+                                                FAILOVER_REASON.lock(|c| c.borrow_mut().clear());
                                                 info!(
                                                     "Primary pool reachable after 600s; switching back"
                                                 );
@@ -1336,9 +1383,7 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                         && session_started.elapsed() >= Duration::from_secs(200)
                                     {
                                         primary_fails = 0;
-                                        critical_section::with(|cs| {
-                                            FAILOVER_REASON.borrow(cs).borrow_mut().clear();
-                                        });
+                                        FAILOVER_REASON.lock(|c| c.borrow_mut().clear());
                                     }
                                     // Flush queued shares via `tx_io` without touching pinned `read_fut`
                                     while let Some(sh) = critical_section::with(|cs| {
@@ -1364,22 +1409,24 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                         );
                                         msg_id += 1;
                                         if tx_msg.ends_with('\n')
-                                            && tx_io.write_all(tx_msg.as_bytes()).await.is_err()
+                                            && tx_io.write_and_flush(tx_msg.as_bytes()).await.is_err()
                                         {
                                             break 'session;
                                         }
                                     }
 
-                                    match embassy_futures::select::select3(
+                                    match embassy_futures::select::select4(
                                         Timer::after(Duration::from_secs(1)),
                                         SHARE_SIGNAL.wait(),
+                                        OTA_PAUSE_SIG.wait(),
                                         &mut read_fut,
                                     )
                                     .await
                                     {
-                                        embassy_futures::select::Either3::First(())
-                                        | embassy_futures::select::Either3::Second(()) => {}
-                                        embassy_futures::select::Either3::Third(res) => break res,
+                                        embassy_futures::select::Either4::First(())
+                                        | embassy_futures::select::Either4::Second(())
+                                        | embassy_futures::select::Either4::Third(()) => {}
+                                        embassy_futures::select::Either4::Fourth(res) => break res,
                                     }
                                 }
                             };
@@ -1480,7 +1527,7 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                             }
                                             StratumEvent::Ping { id } => {
                                                 format_pong(id, &mut tx_msg);
-                                                if tx_io.write_all(tx_msg.as_bytes()).await.is_err() {
+                                                if tx_io.write_and_flush(tx_msg.as_bytes()).await.is_err() {
                                                     break 'session;
                                                 }
                                             }
@@ -1490,7 +1537,7 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                                     wait_s
                                                 );
                                                 if host.is_some() || port.is_some() {
-                                                    *RECONNECT_TARGET.lock().await = Some((
+                                                    reconnect_target = Some((
                                                         host.unwrap_or_default(),
                                                         port.unwrap_or(p.port),
                                                     ));
@@ -1501,9 +1548,7 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                             }
                                             StratumEvent::SetDifficulty(d) => {
                                                 pool_diff = d;
-                                                critical_section::with(|cs| {
-                                                    POOL_DIFF.borrow(cs).set(d);
-                                                });
+                                                POOL_DIFF.set(d);
                                                 info!("Stratum difficulty: {}", d);
                                             }
                                             StratumEvent::Notify(job) => {
@@ -1562,10 +1607,8 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                                         accepted,
                                                     };
                                                     if !stale || accepted {
-                                                        critical_section::with(|cs| {
-                                                            let mut h = SHARED_HISTORY
-                                                                .borrow(cs)
-                                                                .borrow_mut();
+                                                        SHARED_HISTORY.lock(|c| {
+                                                            let mut h = c.borrow_mut();
                                                             let n = (h.notable_len as usize)
                                                                 .min(h.notable.len());
                                                             if n < h.notable.len() {
@@ -1581,26 +1624,15 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                                         consec_rej = 0;
                                                         if !use_backup && primary_fails > 0 {
                                                             primary_fails = 0;
-                                                            critical_section::with(|cs| {
-                                                                FAILOVER_REASON
-                                                                    .borrow(cs)
-                                                                    .borrow_mut()
-                                                                    .clear();
-                                                            });
+                                                            FAILOVER_REASON
+                                                                .lock(|c| c.borrow_mut().clear());
                                                         }
                                                         SHARES_OK.fetch_add(1, Ordering::Relaxed);
-                                                        critical_section::with(|cs| {
-                                                            let cell = OK_WORK_DIFF.borrow(cs);
-                                                            cell.set(cell.get() + s_pdiff);
-                                                        });
-                                                        SHARE_FLASH.store(true, Ordering::Relaxed);
+                                                        OK_WORK_DIFF.set(OK_WORK_DIFF.get() + s_pdiff);
+                                                        set_evt(EVT_SHARE_FLASH);
                                                         UDP_CELEBRATE_SIG.signal(());
-                                                        critical_section::with(|cs| {
-                                                            LAST_SHARE_ERR
-                                                                .borrow(cs)
-                                                                .borrow_mut()
-                                                                .clear();
-                                                        });
+                                                        LAST_SHARE_ERR
+                                                            .lock(|c| c.borrow_mut().clear());
                                                         info!("Share #{} ACCEPTED!", id);
                                                     } else {
                                                         let err_s = error.unwrap_or_else(|| {
@@ -1610,11 +1642,8 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                                                 "rejected"
                                                             })
                                                         });
-                                                        critical_section::with(|cs| {
-                                                            *LAST_SHARE_ERR
-                                                                .borrow(cs)
-                                                                .borrow_mut() = err_s.clone();
-                                                        });
+                                                        LAST_SHARE_ERR
+                                                            .lock(|c| *c.borrow_mut() = err_s.clone());
                                                         if stale {
                                                             SHARES_STALE
                                                                 .fetch_add(1, Ordering::Relaxed);
@@ -1633,6 +1662,10 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                                             );
                                                             if consec_rej >= 10 {
                                                                 fail_tag = "rej_10x";
+                                                                record_incident(
+                                                                    Instant::now().as_secs() as u32,
+                                                                    "rej_10x",
+                                                                );
                                                                 warn!(
                                                                     "10x consecutive share rejections; reconnecting/failing over"
                                                                 );
@@ -1662,7 +1695,7 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
         }
 
         if skip_cleanup {
-            wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false).await;
+            wait_pool_backoff(next_backoff(&mut reconnect_backoff_s, false), false, reconnect_target.is_some()).await;
             continue;
         }
 
@@ -1678,10 +1711,10 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
         }
         POOL_CONNECTED.store(false, Ordering::Relaxed);
         ROLL_EN2_REQ.store(false, Ordering::Relaxed);
+        POOL_DIFF.set(1.0);
         critical_section::with(|cs| {
             *CURRENT_WORK.borrow(cs).borrow_mut() = None;
             SHARE_QUEUE.borrow(cs).borrow_mut().clear();
-            POOL_DIFF.borrow(cs).set(1.0);
         });
         WORK_GEN.fetch_add(1, Ordering::Release);
         abort_hw_mining();
@@ -1697,7 +1730,7 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
         };
         warn!("Stratum disconnected; reconnecting in {}s...", wait_s);
         if wait_s > 0 {
-            wait_pool_backoff(wait_s, reconnect_wait_s.is_some()).await;
+            wait_pool_backoff(wait_s, reconnect_wait_s.is_some(), reconnect_target.is_some()).await;
         }
     }
 }

@@ -133,10 +133,14 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
     let is_discord = is_discord_host(u.host);
     let mut payload: String<256> = String::new();
     if is_discord {
+        let mut esc_title: String<64> = String::new();
+        let _ = crate::write_json_escaped(&mut esc_title, title);
+        let mut esc_body: String<160> = String::new();
+        let _ = crate::write_json_escaped(&mut esc_body, body);
         let _ = payload.push_str("{\"content\":\"**");
-        let _ = crate::write_json_escaped(&mut payload, title);
+        let _ = payload.push_str(&esc_title);
         let _ = payload.push_str("**\\n");
-        let _ = crate::write_json_escaped(&mut payload, body);
+        let _ = payload.push_str(&esc_body);
         let _ = payload.push_str("\"}");
     } else {
         let _ = payload.push_str(body);
@@ -189,10 +193,12 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
             if req.push_str("Priority: high\r\nTags: warning\r\n").is_err() {
                 return false;
             }
-        } else if is_test {
-            if req.push_str("Priority: default\r\nTags: white_check_mark\r\n").is_err() {
-                return false;
-            }
+        } else if is_test
+            && req
+                .push_str("Priority: default\r\nTags: white_check_mark\r\n")
+                .is_err()
+        {
+            return false;
         }
     }
     if write!(
@@ -252,68 +258,64 @@ async fn poll_chain_once<P: Fn() -> bool>(
     let mut got_fee = false;
 
     // Optional self-hosted plain-HTTP mempool/esplora endpoint override (zero TLS RAM).
-    if coin != "bch" && !chain_url.is_empty() {
-        if let Ok(u) = parse_http_url(chain_url)
-            && u.is_tls
-        {
-            warn!("chain_api_url must use http:// (ignoring https:// override)");
-        }
-    }
     if coin != "bch"
         && !chain_url.is_empty()
         && let Ok(u) = parse_http_url(chain_url)
-        && !u.is_tls
     {
-        let raw_base = u.path.split('?').next().unwrap_or("").trim_end_matches('/');
-        let base = raw_base.strip_suffix("/api").unwrap_or(raw_base);
-        let mut p_h: String<96> = String::new();
-        let mut p_f: String<96> = String::new();
-        let mut p_e: String<96> = String::new();
-        if write!(p_h, "{}/api/blocks/tip/height", base).is_ok()
-            && write!(p_f, "{}/api/v1/fees/recommended", base).is_ok()
-            && write!(p_e, "{}/api/fee-estimates", base).is_ok()
-        {
-            let hdr_host = u.header_host();
-            http_get_many(
-                stack,
-                u.host,
-                u.port,
-                hdr_host,
-                &[p_h.as_str(), p_f.as_str()],
-                &mut resp_buf,
-                &mut |idx, body| {
-                    if idx == 0 {
-                        if let Ok(h) = body.trim_ascii().parse::<u32>() {
-                            stats.block_height = h;
-                            got_h = true;
-                            round_ok = true;
-                        }
-                    } else if let Some(f) = parse_u32_field(body, "fastestFee")
-                        .or_else(|| parse_u32_field(body, "1"))
-                    {
-                        stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
-                        got_fee = true;
-                    }
-                },
-            )
-            .await;
-            // Self-hosted Esplora/Electrs serves fees at /api/fee-estimates rather than /api/v1/fees/recommended
-            if got_h && !got_fee {
+        if u.is_tls {
+            warn!("chain_api_url must use http:// (ignoring https:// override)");
+        } else {
+            let raw_base = u.path.split('?').next().unwrap_or("").trim_end_matches('/');
+            let base = raw_base.strip_suffix("/api").unwrap_or(raw_base);
+            let mut p_h: String<96> = String::new();
+            let mut p_f: String<96> = String::new();
+            let mut p_e: String<96> = String::new();
+            if write!(p_h, "{}/api/blocks/tip/height", base).is_ok()
+                && write!(p_f, "{}/api/v1/fees/recommended", base).is_ok()
+                && write!(p_e, "{}/api/fee-estimates", base).is_ok()
+            {
+                let hdr_host = u.header_host();
                 http_get_many(
                     stack,
                     u.host,
                     u.port,
                     hdr_host,
-                    &[p_e.as_str()],
+                    &[p_h.as_str(), p_f.as_str()],
                     &mut resp_buf,
-                    &mut |_, body| {
-                        if let Some(f) = parse_u32_field(body, "1") {
+                    &mut |idx, body| {
+                        if idx == 0 {
+                            if let Ok(h) = body.trim_ascii().parse::<u32>() {
+                                stats.block_height = h;
+                                got_h = true;
+                                round_ok = true;
+                            }
+                        } else if let Some(f) = parse_u32_field(body, "fastestFee")
+                            .or_else(|| parse_u32_field(body, "1"))
+                        {
                             stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
                             got_fee = true;
                         }
                     },
                 )
                 .await;
+                // Self-hosted Esplora/Electrs serves fees at /api/fee-estimates rather than /api/v1/fees/recommended
+                if got_h && !got_fee {
+                    http_get_many(
+                        stack,
+                        u.host,
+                        u.port,
+                        hdr_host,
+                        &[p_e.as_str()],
+                        &mut resp_buf,
+                        &mut |_, body| {
+                            if let Some(f) = parse_u32_field(body, "1") {
+                                stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
+                                got_fee = true;
+                            }
+                        },
+                    )
+                    .await;
+                }
             }
         }
     }

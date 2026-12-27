@@ -2,6 +2,39 @@
 
 use core::net::Ipv4Addr;
 
+/// Validate a clean `http://` (and optionally `https://`) URL with printable ASCII, non-empty host,
+/// and valid optional port (`1..=65535`).
+pub fn is_valid_http_url(url: &str, allow_https: bool) -> bool {
+    let s = url.trim_ascii();
+    if s.is_empty() || s.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+        return false;
+    }
+    let rest = if let Some(r) = strip_prefix_ascii_case(s, "http://") {
+        r
+    } else if allow_https && let Some(r) = strip_prefix_ascii_case(s, "https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(ps) = port_opt
+        && !ps.parse::<u16>().is_ok_and(|p| p > 0)
+    {
+        return false;
+    }
+    true
+}
+
 /// Find the end offset (`+ 4`) of HTTP headers (`\r\n\r\n`).
 pub fn find_http_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
@@ -48,7 +81,7 @@ pub fn parse_bool_flag(s: &str) -> Option<bool> {
 
 /// Parse prefix length (`"/24"`, `"24"`) or dotted IPv4 netmask (`"255.255.255.0"`), rejecting non-contiguous/`0.0.0.0`.
 pub fn mask_to_prefix(mask: &str) -> Option<u8> {
-    let t = mask.trim();
+    let t = mask.trim_ascii();
     if t.is_empty() {
         return None;
     }
@@ -70,7 +103,7 @@ pub fn mask_to_prefix(mask: &str) -> Option<u8> {
 
 /// Check that `s` is a valid unicast host IPv4 address (rejecting `0.0.0.0`, multicast, and broadcast).
 pub fn is_valid_ipv4(s: &str) -> bool {
-    s.trim()
+    s.trim_ascii()
         .parse::<Ipv4Addr>()
         .is_ok_and(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
 }
@@ -105,7 +138,7 @@ pub fn decode_base64(input: &str, out: &mut [u8]) -> Option<usize> {
     let mut out_len = 0usize;
     let mut pad_count = 0usize;
     let mut chars = 0usize;
-    for &b in input.trim().as_bytes() {
+    for &b in input.trim_ascii().as_bytes() {
         if b.is_ascii_whitespace() {
             continue;
         }
@@ -184,9 +217,9 @@ pub(crate) fn find_json_val_depth<'a>(
                 }
                 let depth_ok = target_depth.is_none_or(|td| depth == td);
                 if depth_ok && &b[start..end] == kb {
-                    let after_q = body[end + 1..].trim_start();
+                    let after_q = body[end + 1..].trim_ascii_start();
                     if let Some(val) = after_q.strip_prefix(':') {
-                        return Some(val.trim_start());
+                        return Some(val.trim_ascii_start());
                     }
                 }
                 i = end + 1;
@@ -731,7 +764,7 @@ pub const fn step_version_mask(cur_bits: u32, mask: u32) -> u32 {
 
 /// Parse next CLI token (`"quoted string"` or whitespace-delimited token), returning `(token, rest)`.
 pub fn next_cli_arg(input: &str) -> Option<(&str, &str)> {
-    let s = input.trim_start();
+    let s = input.trim_ascii_start();
     if s.is_empty() {
         return None;
     }
@@ -741,7 +774,7 @@ pub fn next_cli_arg(input: &str) -> Option<(&str, &str)> {
         }
         return Some((after_q, ""));
     }
-    match s.find(char::is_whitespace) {
+    match s.find(|c: char| c.is_ascii_whitespace()) {
         Some(idx) => Some((&s[..idx], &s[idx..])),
         None => Some((s, "")),
     }
@@ -762,11 +795,11 @@ pub fn check_http_auth(hdr_bytes: &[u8], expected_pass: &str) -> bool {
         return false;
     };
     if let Some(rest) = strip_prefix_ascii_case(auth, "bearer ") {
-        return ct_eq(rest.trim().as_bytes(), expected_pass.as_bytes());
+        return ct_eq(rest.trim_ascii().as_bytes(), expected_pass.as_bytes());
     }
     if let Some(rest) = strip_prefix_ascii_case(auth, "basic ") {
         let mut raw = [0u8; 160];
-        if let Some(n) = decode_base64(rest.trim(), &mut raw)
+        if let Some(n) = decode_base64(rest.trim_ascii(), &mut raw)
             && let Ok(decoded) = core::str::from_utf8(&raw[..n])
         {
             let pw = decoded.split_once(':').map(|(_, p)| p).unwrap_or(decoded);

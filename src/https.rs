@@ -218,6 +218,8 @@ impl embedded_io_async::ErrorType for SplitTcp<'_, '_> {
 }
 
 impl embedded_io_async::Read for SplitTcp<'_, '_> {
+    // SAFETY/INVARIANT: `rx` is a dedicated RefCell borrowed exclusively by this single `&mut self` read half.
+    #[allow(clippy::await_holding_refcell_ref)]
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         let mut rx = self.rx.borrow_mut();
         rx.read(buf).await
@@ -225,18 +227,112 @@ impl embedded_io_async::Read for SplitTcp<'_, '_> {
 }
 
 impl embedded_io_async::Write for SplitTcp<'_, '_> {
+    // SAFETY/INVARIANT: `tx` is a dedicated RefCell borrowed exclusively by this single `&mut self` write half.
+    #[allow(clippy::await_holding_refcell_ref)]
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
         let mut tx = self.tx.borrow_mut();
         tx.write(buf).await
     }
 
+    #[allow(clippy::await_holding_refcell_ref)]
     async fn flush(&mut self) -> Result<(), Self::Error> {
         let mut tx = self.tx.borrow_mut();
         tx.flush().await
     }
 }
 
+/// Wrapper around `TlsConnection` converting clean peer `CloseNotify` (`TlsError::ConnectionClosed`)
+/// into `Ok(0)` EOF so close-delimited HTTPS/OTA reads never treat graceful TLS shutdown as an error.
+pub struct CleanTls<'a, S: AsyncRead + AsyncWrite>(pub TlsConnection<'a, S, Aes128GcmSha256>);
+
+impl<S: AsyncRead + AsyncWrite> embedded_io_async::ErrorType for CleanTls<'_, S> {
+    type Error = embedded_tls::TlsError;
+}
+
+impl<S: AsyncRead + AsyncWrite> AsyncRead for CleanTls<'_, S> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        match self.0.read(buf).await {
+            Err(embedded_tls::TlsError::ConnectionClosed) => Ok(0),
+            other => other,
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite> AsyncWrite for CleanTls<'_, S> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.0.write(buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        self.0.flush().await
+    }
+}
+
+/// Unified split-I/O read half shared by TLS Stratum (`net_tasks.rs`) and `mqtts://` (`mqtt.rs`).
+pub enum TransportRx<'t, 's: 't, 'a: 's> {
+    Tcp(&'t core::cell::RefCell<embassy_net::tcp::TcpReader<'a>>),
+    Tls(embedded_tls::TlsReader<'t, SplitTcp<'s, 'a>, Aes128GcmSha256>),
+}
+
+/// Unified split-I/O write half shared by TLS Stratum (`net_tasks.rs`) and `mqtts://` (`mqtt.rs`).
+pub enum TransportTx<'t, 's: 't, 'a: 's> {
+    Tcp(&'t core::cell::RefCell<embassy_net::tcp::TcpWriter<'a>>),
+    Tls(embedded_tls::TlsWriter<'t, SplitTcp<'s, 'a>, Aes128GcmSha256>),
+}
+
+impl<'t, 's: 't, 'a: 's> TransportRx<'t, 's, 'a> {
+    // SAFETY/INVARIANT: `Tcp(r)` points to the dedicated rx RefCell owned exclusively by this `TransportRx`.
+    #[allow(clippy::await_holding_refcell_ref, clippy::result_unit_err)]
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        match self {
+            Self::Tcp(r) => {
+                let mut rx = r.borrow_mut();
+                rx.read(buf).await.map_err(|_| ())
+            }
+            Self::Tls(t) => match t.read(buf).await {
+                Ok(n) => Ok(n),
+                Err(embedded_tls::TlsError::ConnectionClosed) => Ok(0),
+                Err(_) => Err(()),
+            },
+        }
+    }
+}
+
+#[allow(clippy::await_holding_refcell_ref, clippy::result_unit_err)]
+impl<'t, 's: 't, 'a: 's> TransportTx<'t, 's, 'a> {
+    pub async fn write_raw(&mut self, buf: &[u8]) -> Result<(), ()> {
+        match self {
+            Self::Tcp(w) => {
+                let mut tx = w.borrow_mut();
+                tx.write_all(buf).await.map_err(|_| ())
+            }
+            Self::Tls(t) => t.write_all(buf).await.map_err(|_| ()),
+        }
+    }
+
+    pub async fn flush(&mut self) -> Result<(), ()> {
+        match self {
+            Self::Tcp(w) => {
+                let mut tx = w.borrow_mut();
+                tx.flush().await.map_err(|_| ())
+            }
+            Self::Tls(t) => t.flush().await.map_err(|_| ()),
+        }
+    }
+
+    pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), ()> {
+        self.write_raw(buf).await?;
+        self.flush().await
+    }
+
+    pub async fn write_and_flush(&mut self, buf: &[u8]) -> Result<(), ()> {
+        self.write_all(buf).await
+    }
+}
+
 /// Open an unpinned `embedded-tls` session over any async `Read + Write` transport.
+/// Boxes the handshake future (`tls.open`) so X25519/transcript state (~2–4 KB) drops immediately
+/// after handshake instead of bloating long-lived Stratum/MQTT futures.
 /// Skips RFC 6066 SNI when `host` is a literal IP address.
 pub async fn open_tls_io<'a, S: AsyncRead + AsyncWrite + 'a>(
     sock: S,
@@ -253,16 +349,14 @@ pub async fn open_tls_io<'a, S: AsyncRead + AsyncWrite + 'a>(
     let mut tls: TlsConnection<'a, S, Aes128GcmSha256> =
         TlsConnection::new(sock, tls_rx, tls_tx);
     let mut rng = HalRng(Rng::new());
-    embassy_time::with_timeout(
-        Duration::from_secs(timeout_s),
-        tls.open(TlsContext::new(
-            &cfg,
-            UnsecureProvider::new::<Aes128GcmSha256>(&mut rng),
-        )),
-    )
-    .await
-    .map_err(|_| "tls handshake timeout")?
-    .map_err(|_| "tls handshake failed")?;
+    let open_fut = alloc::boxed::Box::pin(tls.open(TlsContext::new(
+        &cfg,
+        UnsecureProvider::new::<Aes128GcmSha256>(&mut rng),
+    )));
+    embassy_time::with_timeout(Duration::from_secs(timeout_s), open_fut)
+        .await
+        .map_err(|_| "tls handshake timeout")?
+        .map_err(|_| "tls handshake failed")?;
     Ok(tls)
 }
 
@@ -273,8 +367,10 @@ pub async fn open_tls<'a>(
     tls_rx: &'a mut [u8],
     tls_tx: &'a mut [u8],
     timeout_s: u64,
-) -> Result<TlsConnection<'a, TcpSocket<'a>, Aes128GcmSha256>, &'static str> {
-    open_tls_io(sock, host, tls_rx, tls_tx, timeout_s).await
+) -> Result<CleanTls<'a, TcpSocket<'a>>, &'static str> {
+    open_tls_io(sock, host, tls_rx, tls_tx, timeout_s)
+        .await
+        .map(CleanTls)
 }
 
 pub struct BufferedStream<'a, R> {
@@ -479,10 +575,9 @@ pub async fn read_http_head<R: AsyncRead>(
         } else if is_loc_hdr {
             if let Some(loc) = loc_out.as_deref_mut()
                 && !(loc.is_empty() && (b == b' ' || b == b'\t'))
+                && (!b.is_ascii() || loc.push(b as char).is_err())
             {
-                if !b.is_ascii() || loc.push(b as char).is_err() {
-                    head.location_overflow = true;
-                }
+                head.location_overflow = true;
             }
         } else if val_len < line_val.len() {
             line_val[val_len] = b;
@@ -490,7 +585,7 @@ pub async fn read_http_head<R: AsyncRead>(
         }
     }
 
-    if let Some(loc) = loc_out.as_deref_mut() {
+    if let Some(loc) = loc_out {
         while loc.ends_with([' ', '\t']) {
             loc.pop();
         }

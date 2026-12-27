@@ -23,6 +23,7 @@ Arguments containing spaces may be wrapped in double quotes (e.g. `set wifi "My 
 | `env` | Print detailed readings from the attached I²C environmental sensor(s) |
 | `env qnh` | Trigger an immediate Open-Meteo QNH barometric sync |
 | `env reset` | Reset daily min/max environmental extremes |
+| `pool primary\|backup` | Immediately switch active Stratum pool between primary and backup profiles |
 | `alert test` | Send a test alert to the configured `alert_url` webhook |
 | `calibrate` | Launch interactive 2-point `XPT2046` touch calibration on screen |
 | `save` | Write current configuration to ping-pong flash (`0x3F0000`/`0x3F1000`) |
@@ -71,6 +72,9 @@ Arguments containing spaces may be wrapped in double quotes (e.g. `set wifi "My 
 | `set flip <on\|off>` | Rotate display and touch 180° |
 | `set invert <on\|off>` | Toggle ILI9341/ST7789 colour inversion |
 | `set st7789 <on\|off>` | Select ST7789 panel driver (40 MHz SPI2 for dual-USB CYDs; reboot to apply) |
+| `set bgr <on\|off>` | Swap RGB/BGR panel colour order (`ColorOrder::Bgr`; reboot to apply) |
+| `set clock12h <on\|off>` | Toggle `12h` (AM/PM) vs `24h` clock formatting across header, `[ENV]`, and Night Clock |
+| `set nccolor <0-3>` | Select Night Clock colour tint (`0`=Amber, `1`=Red, `2`=Cyan, `3`=Green) |
 | `set timeout <mins>` | Screen idle sleep timeout in minutes (`0` = always on) |
 | `set tz <IANA\|POSIX\|hours>` | Set timezone (e.g. `Europe/London`, `GMT0BST,M3.5.0/1,M10.5.0`, or `-5`) |
 | `set city <name>` | Apply a built-in city preset (sets lat/lon/timezone, e.g. `Belfast`, `London`, `New York`) |
@@ -94,6 +98,8 @@ Arguments containing spaces may be wrapped in double quotes (e.g. `set wifi "My 
 | `set unit <c\|f>` | Switch environmental temperature display between °C and °F |
 | `set cycle <on\|off> [secs]` | Toggle `[DASH]` ↔ `[ENV]` sub-page auto-cycle and dwell seconds |
 | `set inashunt <1..5000>` | Set `INA219`/`INA226` shunt resistance in milliohms (default `100` mΩ) |
+| `set co2alert <0\|400..5000>` | Set CO₂/eCO₂ ventilation alert threshold in ppm (`0` = disabled) |
+| `set moldalert <on\|off>` | Toggle high-humidity / mold-risk alerts (webhook, MQTT `/event`, DAC2 chime, `[ENV]` badge) |
 
 ---
 
@@ -107,3 +113,30 @@ Arguments containing spaces may be wrapped in double quotes (e.g. `set wifi "My 
 | `set auth <pass\|on\|off>` | Set local web API password or toggle `auth_enabled` |
 | `set otasha <on\|off>` | Require `X-Firmware-Sha256` header on every OTA upload |
 | `set otahmac <key\|off>` | Set `ota_hmac_key` to require `X-Firmware-Sig` (HMAC-SHA256) on every OTA (`off` disables) |
+
+---
+
+## Headless Fleet CLI (`tools/fleet.py`)
+
+For terminal fleet management without opening a browser, use the zero-dependency Python 3 script at [`tools/fleet.py`](../tools/fleet.py):
+
+```bash
+# Discover & print live status table across a LAN /24 subnet
+python3 tools/fleet.py status --subnet 192.168.4.
+
+# Compare configuration differences across all fleet rigs against a reference IP
+python3 tools/fleet.py diff 192.168.4.60 --subnet 192.168.4.
+
+# Sync selected config categories (pool,loc,disp,sec) from a reference IP
+python3 tools/fleet.py sync 192.168.4.60 --cats pool,loc,disp --subnet 192.168.4.
+
+# Switch active pool profile across specific hosts (or whole subnet)
+python3 tools/fleet.py pool backup --hosts 192.168.4.60
+
+# Backup and restore all rig configs to/from a JSON file
+python3 tools/fleet.py backup fleet_backup.json --subnet 192.168.4.
+python3 tools/fleet.py restore fleet_backup.json --subnet 192.168.4.
+
+# Rolling SHA-256 (and optional --hmac-key / --canary) OTA upgrade across the fleet
+python3 tools/fleet.py ota /tmp/cyd-v140.bin --subnet 192.168.4. --canary --token "$CYD_TOKEN"
+```

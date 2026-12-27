@@ -28,8 +28,8 @@ pub mod sha256_miner {
     ];
     fn compress(state: &mut [u32; 8], block: &[u8]) {
         let mut w = [0u32; 64];
-        for (j, ch) in block[..64].chunks_exact(4).enumerate() {
-            w[j] = u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        for (j, ch) in block[..64].as_chunks::<4>().0.iter().enumerate() {
+            w[j] = u32::from_be_bytes(*ch);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -100,6 +100,11 @@ pub mod sha256_miner {
                 out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
             }
             out
+        }
+    }
+    impl Default for Sha256State {
+        fn default() -> Self {
+            Self::new()
         }
     }
     pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -228,6 +233,7 @@ impl core::fmt::Write for SliceWriter<'_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod roundtrip_tests {
     use super::config::MinerConfig;
     use core::fmt::Write;
@@ -267,6 +273,11 @@ mod roundtrip_tests {
         cfg.local_only_chain = true;
         cfg.night_clock = true;
         cfg.st7789 = true;
+        cfg.bgr_display = true;
+        cfg.clock_12h = true;
+        cfg.night_clock_color = 2;
+        cfg.co2_alert_ppm = 1400;
+        cfg.mold_alert = true;
         cfg.ina_shunt_mohm = 50;
         let mut buf: heapless::String<3584> = heapless::String::new();
         cfg.write_json(false, &mut buf).unwrap();
@@ -302,6 +313,11 @@ mod roundtrip_tests {
         assert!(parsed.local_only_chain);
         assert!(parsed.night_clock);
         assert!(parsed.st7789);
+        assert!(parsed.bgr_display);
+        assert!(parsed.clock_12h);
+        assert_eq!(parsed.night_clock_color, 2);
+        assert_eq!(parsed.co2_alert_ppm, 1400);
+        assert!(parsed.mold_alert);
         assert_eq!(parsed.ina_shunt_mohm, 50);
         // Verify ota_hmac_key is masked when mask_secrets = true
         let mut masked: heapless::String<3584> = heapless::String::new();
@@ -354,6 +370,11 @@ mod roundtrip_tests {
         cfg.local_only_chain = true;
         cfg.night_clock = true;
         cfg.st7789 = true;
+        cfg.bgr_display = true;
+        cfg.clock_12h = true;
+        cfg.night_clock_color = 3;
+        cfg.co2_alert_ppm = 5000;
+        cfg.mold_alert = true;
         cfg.ina_shunt_mohm = 5000;
         cfg.best_diff = 1.23e18;
         cfg.shares_ok_total = u32::MAX;
@@ -366,11 +387,11 @@ mod roundtrip_tests {
         assert!(!sw.overflowed);
         assert!(sw.len < 3450, "unexpectedly huge config JSON: {} B", sw.len);
 
-        // Masked /api/config must also fit in web.rs's 2688 B io_buf
-        let mut web_raw = [0u8; 2688];
+        // Masked AND unmasked /api/config must fit comfortably in web.rs's 3200 B lazy io_buf
+        let mut web_raw = [0u8; 3200];
         let mut wsw = crate::SliceWriter::new(&mut web_raw);
         cfg.write_json(true, &mut wsw)
-            .expect("worst-case masked MinerConfig must fit in 2688 B web io_buf");
+            .expect("worst-case masked MinerConfig must fit in 3200 B web io_buf");
         assert!(!wsw.overflowed);
     }
 
@@ -761,7 +782,7 @@ mod roundtrip_tests {
         assert!((rh - 56.5).abs() < 0.1);
 
         // BH1750 high-res conversion: raw / 1.2 lux
-        let lux = (1200u16 as f32) / 1.2;
+        let lux = 1200_f32 / 1.2;
         assert!((lux - 1000.0).abs() < 0.01);
     }
 
@@ -819,14 +840,52 @@ mod roundtrip_tests {
         assert_eq!(parse_mqtt_host("mqtt://homeassistant.local/"), ("homeassistant.local", false));
         assert_eq!(parse_mqtt_host("  192.168.4.5/ "), ("192.168.4.5", false));
 
-        // GET /api/sd/csv header must fit comfortably in String<320>
-        let mut hdr: heapless::String<320> = heapless::String::new();
+        // GET /api/sd/csv header must fit comfortably in String<384>
+        let mut hdr: heapless::String<384> = heapless::String::new();
         write!(
             hdr,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"cydlog.csv\"\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"cydlog.csv\"\r\nCache-Control: no-store\r\nContent-Length: {}\r\nVary: Origin\r\nAccess-Control-Allow-Origin: http://192.168.4.60\r\nConnection: close\r\n\r\n",
             16_777_216u32
         )
-        .expect("SD CSV header must fit in String<320>");
+        .expect("SD CSV header must fit in String<384>");
         assert!(hdr.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn v140_apply_json_validate_urls_and_sensors() {
+        let mut cfg = MinerConfig::default();
+        let ap = cfg
+            .apply_json(
+                r#"{"bgr_display":true,"clock_12h":true,"night_clock_color":2,"co2_alert_ppm":1500,"mold_alert":true,"wifi_pw":"********","pool_host":"solo.ckpool.org","pool_port":3333}"#,
+                true,
+            )
+            .expect("valid v1.4.0 patch");
+        assert!(ap.any && ap.pool && !ap.wifi && !ap.ip);
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.bgr_display && cfg.clock_12h && cfg.mold_alert);
+        assert_eq!(cfg.night_clock_color, 2);
+        assert_eq!(cfg.co2_alert_ppm, 1500);
+
+        // Validation rejects port 0, short wifi_pw, and https chain_api_url
+        let mut bad = MinerConfig::default();
+        bad.apply_json(r#"{"pool_port":0}"#, true).unwrap();
+        assert!(bad.validate().is_err());
+
+        let mut bad2 = MinerConfig::default();
+        bad2.apply_json(r#"{"chain_api_url":"https://mempool.space"}"#, true).unwrap();
+        assert!(bad2.validate().is_err());
+
+        // URL validator (shared across config/cli/web)
+        assert!(crate::is_valid_http_url("http://192.168.4.10:3006/api", false));
+        assert!(!crate::is_valid_http_url("https://mempool.space", false));
+        assert!(crate::is_valid_http_url("https://ntfy.sh/test", true));
+        assert!(!crate::is_valid_http_url("http://bad host/a", true));
+        assert!(!crate::is_valid_http_url("http://192.168.1.1:0/a", true));
+
+        // SHT3x & ENS160 math checks
+        let sht3_t = -45.0f32 + 175.0 * (0x6666u16 as f32) / 65535.0;
+        let sht3_rh = (100.0f32 * (0x8000u16 as f32) / 65535.0).clamp(0.0, 100.0);
+        assert!((sht3_t - 25.0).abs() < 0.05);
+        assert!((sht3_rh - 50.0).abs() < 0.05);
     }
 }

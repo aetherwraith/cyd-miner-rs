@@ -195,3 +195,25 @@ test("v1.3.0 UI controls, SD export, power card, Night Clock, ST7789, mqtts & Fl
     assert.ok(indexHtml.includes(needle), `index.html missing ${needle}`);
   }
 });
+
+test("v1.4.0 UI controls, Fleet Aggregator, Config Diff, Pool Switch & async 202 OTA", () => {
+  for (const needle of [
+    "f_bgr",
+    "f_12h",
+    "f_ncc",
+    "f_co2a",
+    "f_mold",
+    "switchPool",
+    "/api/pool/switch",
+    "fl_agg",
+    "fl_spk",
+    "fleetDiffNode",
+    "fl_diff",
+    "incidents",
+    "ENS160",
+    "tvoc_ppb",
+  ]) {
+    assert.ok(indexHtml.includes(needle), `index.html missing ${needle}`);
+  }
+  assert.ok(updateHtml.includes("202"), "update.html must handle 202 Accepted async URL OTA");
+});

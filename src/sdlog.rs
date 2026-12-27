@@ -34,19 +34,23 @@ pub static SD_OP_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
 enum SdCmd {
-    Stat,
-    ReadChunk { offset: u32 },
-    Clear,
+    Stat { seq: u32 },
+    ReadChunk { seq: u32, offset: u32 },
+    Clear { seq: u32 },
 }
 
 #[derive(Clone, Copy)]
 enum SdResp {
-    Stat(u32),
-    Chunk(usize),
-    Cleared(bool),
-    Err,
+    Stat { seq: u32, size: u32 },
+    Chunk { seq: u32, n: usize },
+    Cleared { seq: u32, ok: bool },
+    Paused { seq: u32 },
+    Err { seq: u32 },
 }
 
+static SD_CMD_SEQ: AtomicU32 = AtomicU32::new(1);
+/// Set while an HTTP CSV download is actively streaming so 16 MiB auto-rotation defers cleanly.
+pub static SD_STREAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SD_CMD_SIG: Signal<CriticalSectionRawMutex, SdCmd> = Signal::new();
 static SD_RESP_SIG: Signal<CriticalSectionRawMutex, SdResp> = Signal::new();
 static SD_XFER_BUF: CsMutex<RefCell<Option<Box<[u8; 512]>>>> = CsMutex::new(RefCell::new(None));
@@ -73,15 +77,26 @@ impl Drop for SdBusyGuard {
 
 /// Query the current exact byte size of `CYDLOG.CSV` on the mounted microSD card.
 /// Caller must hold `SD_OP_LOCK`.
-pub async fn sd_csv_stat() -> Option<u32> {
+pub async fn sd_csv_stat() -> Result<u32, &'static str> {
     if !SD_PRESENT.load(Ordering::Acquire) {
-        return None;
+        return Err("no microSD card");
     }
+    let seq = SD_CMD_SEQ.fetch_add(1, Ordering::Relaxed);
     SD_RESP_SIG.reset();
-    SD_CMD_SIG.signal(SdCmd::Stat);
-    match embassy_time::with_timeout(Duration::from_secs(3), SD_RESP_SIG.wait()).await {
-        Ok(SdResp::Stat(sz)) => Some(sz),
-        _ => None,
+    SD_CMD_SIG.signal(SdCmd::Stat { seq });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.as_ticks() == 0 {
+            return Err("sd read timeout");
+        }
+        match embassy_time::with_timeout(rem, SD_RESP_SIG.wait()).await {
+            Ok(SdResp::Stat { seq: rs, size }) if rs == seq => return Ok(size),
+            Ok(SdResp::Paused { seq: rs }) if rs == seq => return Err("sd paused for ota"),
+            Ok(SdResp::Err { seq: rs }) if rs == seq => return Err("sd stat error"),
+            Ok(_) => continue, // Ignore stale response from an earlier timed-out command
+            Err(_) => return Err("sd read timeout"),
+        }
     }
 }
 
@@ -91,36 +106,63 @@ pub async fn sd_csv_read_chunk(offset: u32, out: &mut [u8]) -> Option<usize> {
     if !SD_PRESENT.load(Ordering::Acquire) {
         return None;
     }
+    let seq = SD_CMD_SEQ.fetch_add(1, Ordering::Relaxed);
     SD_RESP_SIG.reset();
-    SD_CMD_SIG.signal(SdCmd::ReadChunk { offset });
-    match embassy_time::with_timeout(Duration::from_secs(3), SD_RESP_SIG.wait()).await {
-        Ok(SdResp::Chunk(n)) => {
-            let take = n.min(out.len()).min(512);
-            if take > 0 {
-                critical_section::with(|cs| {
-                    if let Some(ref b) = *SD_XFER_BUF.borrow(cs).borrow() {
-                        out[..take].copy_from_slice(&b[..take]);
-                    }
-                });
-            }
-            Some(take)
+    SD_CMD_SIG.signal(SdCmd::ReadChunk { seq, offset });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.as_ticks() == 0 {
+            return None;
         }
-        _ => None,
+        match embassy_time::with_timeout(rem, SD_RESP_SIG.wait()).await {
+            Ok(SdResp::Chunk { seq: rs, n }) if rs == seq => {
+                let take = n.min(out.len()).min(512);
+                if take > 0 {
+                    critical_section::with(|cs| {
+                        if let Some(ref b) = *SD_XFER_BUF.borrow(cs).borrow() {
+                            out[..take].copy_from_slice(&b[..take]);
+                        }
+                    });
+                }
+                return Some(take);
+            }
+            Ok(SdResp::Paused { seq: rs }) | Ok(SdResp::Err { seq: rs }) if rs == seq => {
+                return None;
+            }
+            Ok(_) => continue,
+            Err(_) => return None,
+        }
     }
 }
 
 /// Truncate `CYDLOG.CSV`, free extra FAT32 clusters, and re-write the CSV header.
 /// Caller must hold `SD_OP_LOCK`.
-pub async fn sd_csv_clear() -> bool {
+pub async fn sd_csv_clear() -> Result<(), &'static str> {
     if !SD_PRESENT.load(Ordering::Acquire) {
-        return false;
+        return Err("no microSD card");
     }
+    let seq = SD_CMD_SEQ.fetch_add(1, Ordering::Relaxed);
     SD_RESP_SIG.reset();
-    SD_CMD_SIG.signal(SdCmd::Clear);
-    matches!(
-        embassy_time::with_timeout(Duration::from_secs(5), SD_RESP_SIG.wait()).await,
-        Ok(SdResp::Cleared(true))
-    )
+    SD_CMD_SIG.signal(SdCmd::Clear { seq });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.as_ticks() == 0 {
+            return Err("sd clear timeout");
+        }
+        match embassy_time::with_timeout(rem, SD_RESP_SIG.wait()).await {
+            Ok(SdResp::Cleared { seq: rs, ok: true }) if rs == seq => return Ok(()),
+            Ok(SdResp::Cleared { seq: rs, ok: false }) | Ok(SdResp::Err { seq: rs })
+                if rs == seq =>
+            {
+                return Err("sd clear failed");
+            }
+            Ok(SdResp::Paused { seq: rs }) if rs == seq => return Err("sd paused for ota"),
+            Ok(_) => continue,
+            Err(_) => return Err("sd clear timeout"),
+        }
+    }
 }
 
 struct SdCard<'d> {
@@ -230,9 +272,10 @@ impl<'d> SdCard<'d> {
                 return false;
             }
         }
+        // Bump SPI3 to 12 MHz for fast block I/O (3x faster CSV streaming & shorter Core 0 holds)
         let _ = self.spi.apply_config(
             &SpiConfig::default()
-                .with_frequency(Rate::from_mhz(4))
+                .with_frequency(Rate::from_mhz(12))
                 .with_mode(Mode::_0),
         );
         true
@@ -400,7 +443,9 @@ impl Fat32Log {
     }
 
     /// Free all FAT32 clusters strictly following `keep_clus` and terminate `keep_clus` with EOC.
-    fn truncate_chain_after(
+    /// Batches edits per 512 B FAT sector (up to 128 clusters per write -> 128x less FAT wear!)
+    /// and yields asynchronously between FAT sectors so Core 0 WDT/Wi-Fi/HTTP never stall.
+    async fn truncate_chain_after(
         &mut self,
         sd: &mut SdCard<'_>,
         keep_clus: u32,
@@ -413,19 +458,63 @@ impl Fat32Log {
             return false;
         }
         let mut freed_any = false;
-        for _ in 0..65_536 {
-            if nxt < 2 || nxt >= 0x0FFF_FFF8 || nxt >= self.total_clus + 2 {
+        let mut cur_rel_sec: Option<u32> = None;
+        let mut dirty = false;
+        let flush_fat_sec = |sd: &mut SdCard<'_>, rel: u32, data: &[u8; 512]| -> bool {
+            for f in 0..(self.num_fats as u32).min(2) {
+                let Some(sec) = self
+                    .fat_lba
+                    .checked_add(f.saturating_mul(self.fat_sz))
+                    .and_then(|v| v.checked_add(rel))
+                else {
+                    return false;
+                };
+                if !sd.write_sector(sec, data) {
+                    return false;
+                }
+            }
+            true
+        };
+        for step in 0..65_536u32 {
+            if !(2..0x0FFF_FFF8).contains(&nxt) || nxt >= self.total_clus + 2 {
                 break;
             }
-            let after = self.read_fat(sd, nxt, buf).unwrap_or(0x0FFF_FFFF);
-            if !self.write_fat(sd, nxt, 0, buf) {
-                return false;
+            let rel = nxt / 128;
+            let off = ((nxt % 128) as usize) * 4;
+            if cur_rel_sec != Some(rel) {
+                if dirty
+                    && let Some(prev_rel) = cur_rel_sec
+                    && !flush_fat_sec(sd, prev_rel, buf)
+                {
+                    return false;
+                }
+                let Some(sec) = self.fat_lba.checked_add(rel) else {
+                    return false;
+                };
+                if !sd.read_sector(sec, buf) {
+                    return false;
+                }
+                cur_rel_sec = Some(rel);
+                if step > 0 {
+                    embassy_futures::yield_now().await;
+                }
             }
+            let prev = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            let after = prev & 0x0FFF_FFFF;
+            let cleared = prev & 0xF000_0000;
+            buf[off..off + 4].copy_from_slice(&cleared.to_le_bytes());
+            dirty = true;
             if !freed_any {
                 self.alloc_hint = nxt;
                 freed_any = true;
             }
             nxt = after;
+        }
+        if dirty
+            && let Some(prev_rel) = cur_rel_sec
+            && !flush_fat_sec(sd, prev_rel, buf)
+        {
+            return false;
         }
         if freed_any {
             self.update_fsinfo(sd, buf);
@@ -433,7 +522,7 @@ impl Fat32Log {
         true
     }
 
-    fn open_or_create(sd: &mut SdCard<'_>, buf: &mut [u8; 512]) -> Option<Self> {
+    async fn open_or_create(sd: &mut SdCard<'_>, buf: &mut [u8; 512]) -> Option<Self> {
         if !sd.read_sector(0, buf) || buf[510] != 0x55 || buf[511] != 0xAA {
             return None;
         }
@@ -579,7 +668,7 @@ impl Fat32Log {
                         let mut reached = 0u32;
                         while reached < expected_idx {
                             let nxt = log.read_fat(sd, c, buf)?;
-                            if nxt >= 0x0FFF_FFF8 || nxt < 2 || nxt >= log.total_clus + 2 {
+                            if !(2..0x0FFF_FFF8).contains(&nxt) || nxt >= log.total_clus + 2 {
                                 // Truncated chain vs dir size — clamp file_size to valid chain end
                                 log.file_size = (reached + 1).saturating_mul(clus_bytes);
                                 break;
@@ -587,7 +676,7 @@ impl Fat32Log {
                             c = nxt;
                             reached += 1;
                         }
-                        let _ = log.truncate_chain_after(sd, c, buf);
+                        let _ = log.truncate_chain_after(sd, c, buf).await;
                         log.cur_clus = c;
                         log.stream_clus_idx = 0;
                         log.stream_clus = first_clus;
@@ -599,7 +688,7 @@ impl Fat32Log {
                 }
             }
             let nxt_rc = log.read_fat(sd, rc, buf)?;
-            if nxt_rc >= 0x0FFF_FFF8 || nxt_rc < 2 || nxt_rc >= log.total_clus + 2 {
+            if !(2..0x0FFF_FFF8).contains(&nxt_rc) || nxt_rc >= log.total_clus + 2 {
                 break;
             }
             rc = nxt_rc;
@@ -632,8 +721,8 @@ impl Fat32Log {
         Some(log)
     }
 
-    fn clear(&mut self, sd: &mut SdCard<'_>, buf: &mut [u8; 512]) -> bool {
-        if !self.truncate_chain_after(sd, self.first_clus, buf) {
+    async fn clear(&mut self, sd: &mut SdCard<'_>, buf: &mut [u8; 512]) -> bool {
+        if !self.truncate_chain_after(sd, self.first_clus, buf).await {
             return false;
         }
         self.cur_clus = self.first_clus;
@@ -662,7 +751,7 @@ impl Fat32Log {
         }
         while self.stream_clus_idx < target_idx {
             let nxt = self.read_fat(sd, self.stream_clus, buf)?;
-            if nxt >= 0x0FFF_FFF8 || nxt < 2 || nxt >= self.total_clus + 2 {
+            if !(2..0x0FFF_FFF8).contains(&nxt) || nxt >= self.total_clus + 2 {
                 return None;
             }
             self.stream_clus = nxt;
@@ -774,7 +863,7 @@ async fn run_sd_active_loop<F, T, P>(
     let mut sec = [0u8; 512];
     let Some(mut fat) = ({
         let _busy = SdBusyGuard::enter();
-        Fat32Log::open_or_create(&mut sd, &mut sec)
+        Fat32Log::open_or_create(&mut sd, &mut sec).await
     }) else {
         warn!("SD: card detected but no FAT32 volume found");
         return;
@@ -789,47 +878,82 @@ async fn run_sd_active_loop<F, T, P>(
         fat.file_size, sd.sdhc
     );
 
+    // Batch up to 4 rows (~4 min) in a 768 B RAM buffer before flushing to FAT32 (4x less SD wear!).
+    // Flushes immediately on `Stat` / `ReadChunk` / `is_paused` so downloads and reboots are always fresh.
+    let mut batch_buf = [0u8; 768];
+    let mut batch_len: usize = 0;
+    let mut batch_rows: u32 = 0;
     let mut line = [0u8; 192];
     let mut next_log = Instant::now() + Duration::from_secs(60);
     loop {
         match select(Timer::at(next_log), SD_CMD_SIG.wait()).await {
             Either::Second(cmd) => {
+                let seq = match cmd {
+                    SdCmd::Stat { seq } | SdCmd::ReadChunk { seq, .. } | SdCmd::Clear { seq } => seq,
+                };
                 if is_paused() {
-                    SD_RESP_SIG.signal(SdResp::Err);
+                    SD_RESP_SIG.signal(SdResp::Paused { seq });
                     continue;
                 }
                 let _busy = SdBusyGuard::enter();
-                match cmd {
-                    SdCmd::Stat => {
-                        SD_RESP_SIG.signal(SdResp::Stat(fat.file_size));
+                // Flush any buffered rows before Stat/ReadChunk so downloaded CSV is up-to-the-minute
+                if batch_len > 0 && !matches!(cmd, SdCmd::Clear { .. }) {
+                    if fat.append(&mut sd, &batch_buf[..batch_len], &mut sec) {
+                        SD_ROWS_WRITTEN.fetch_add(batch_rows, Ordering::Relaxed);
+                        SD_FILE_BYTES.store(fat.file_size, Ordering::Relaxed);
                     }
-                    SdCmd::ReadChunk { offset } => match fat.read_chunk(&mut sd, offset, &mut sec) {
-                        Some(n) => {
-                            if n > 0 {
-                                critical_section::with(|cs| {
-                                    if let Some(ref mut b) = *SD_XFER_BUF.borrow(cs).borrow_mut() {
-                                        b[..n].copy_from_slice(&sec[..n]);
-                                    }
-                                });
+                    batch_len = 0;
+                    batch_rows = 0;
+                }
+                match cmd {
+                    SdCmd::Stat { seq } => {
+                        SD_RESP_SIG.signal(SdResp::Stat {
+                            seq,
+                            size: fat.file_size,
+                        });
+                    }
+                    SdCmd::ReadChunk { seq, offset } => {
+                        match fat.read_chunk(&mut sd, offset, &mut sec) {
+                            Some(n) => {
+                                if n > 0 {
+                                    critical_section::with(|cs| {
+                                        if let Some(ref mut b) = *SD_XFER_BUF.borrow(cs).borrow_mut()
+                                        {
+                                            b[..n].copy_from_slice(&sec[..n]);
+                                        }
+                                    });
+                                }
+                                SD_RESP_SIG.signal(SdResp::Chunk { seq, n });
                             }
-                            SD_RESP_SIG.signal(SdResp::Chunk(n));
+                            None => SD_RESP_SIG.signal(SdResp::Err { seq }),
                         }
-                        None => SD_RESP_SIG.signal(SdResp::Err),
-                    },
-                    SdCmd::Clear => {
-                        let ok = fat.clear(&mut sd, &mut sec);
+                    }
+                    SdCmd::Clear { seq } => {
+                        batch_len = 0;
+                        batch_rows = 0;
+                        let ok = fat.clear(&mut sd, &mut sec).await;
                         if ok {
                             SD_ROWS_WRITTEN.store(0, Ordering::Relaxed);
                             SD_FILE_BYTES.store(fat.file_size, Ordering::Relaxed);
                             info!("SD: CYDLOG.CSV cleared");
                         }
-                        SD_RESP_SIG.signal(SdResp::Cleared(ok));
+                        SD_RESP_SIG.signal(SdResp::Cleared { seq, ok });
                     }
                 }
             }
             Either::First(()) => {
                 next_log = Instant::now() + Duration::from_secs(60);
                 if is_paused() {
+                    // Flush buffered rows before OTA/reboot if any are pending
+                    if batch_len > 0 {
+                        let _busy = SdBusyGuard::enter();
+                        if fat.append(&mut sd, &batch_buf[..batch_len], &mut sec) {
+                            SD_ROWS_WRITTEN.fetch_add(batch_rows, Ordering::Relaxed);
+                            SD_FILE_BYTES.store(fat.file_size, Ordering::Relaxed);
+                        }
+                        batch_len = 0;
+                        batch_rows = 0;
+                    }
                     continue;
                 }
                 let n = {
@@ -852,9 +976,9 @@ async fn run_sd_active_loop<F, T, P>(
                     } else {
                         (0.0, 0.0, 0.0)
                     };
-                    let _ = write!(
+                    let _ = writeln!(
                         sw,
-                        "{},{},{:.1},{:.1},{:.1},{},{},{:.3},{:.1},{:.2},{:.1},{:.2},{},{:.1},{:.2},{:.1},{:.2}\n",
+                        "{},{},{:.1},{:.1},{:.1},{},{},{:.3},{:.1},{:.2},{:.1},{:.2},{},{:.1},{:.2},{:.1},{:.2}",
                         t.uptime_secs,
                         utc,
                         t.rate_1m_khs,
@@ -876,23 +1000,45 @@ async fn run_sd_active_loop<F, T, P>(
                     if sw.overflowed { 0 } else { sw.len }
                 };
                 if n > 0 {
-                    let _busy = SdBusyGuard::enter();
-                    if fat.file_size.saturating_add(n as u32) > MAX_CSV_BYTES {
-                        info!("SD: CYDLOG.CSV reached {} B cap; rotating/clearing", MAX_CSV_BYTES);
-                        if !fat.clear(&mut sd, &mut sec) {
-                            warn!("SD: rotate/clear failed");
+                    if batch_len + n > batch_buf.len() || batch_rows >= 3 {
+                        // Flush buffered batch + new row together (or flush existing first if full)
+                        let _busy = SdBusyGuard::enter();
+                        if !SD_STREAM_ACTIVE.load(Ordering::Acquire)
+                            && fat.file_size.saturating_add((batch_len + n) as u32) > MAX_CSV_BYTES
+                        {
+                            info!("SD: CYDLOG.CSV reached {} B cap; rotating/clearing", MAX_CSV_BYTES);
+                            if !fat.clear(&mut sd, &mut sec).await {
+                                warn!("SD: rotate/clear failed");
+                                SD_PRESENT.store(false, Ordering::Release);
+                                break;
+                            }
+                            SD_ROWS_WRITTEN.store(0, Ordering::Relaxed);
+                        }
+                        let mut ok = true;
+                        if batch_len > 0 {
+                            ok = fat.append(&mut sd, &batch_buf[..batch_len], &mut sec);
+                            if ok {
+                                SD_ROWS_WRITTEN.fetch_add(batch_rows, Ordering::Relaxed);
+                            }
+                            batch_len = 0;
+                            batch_rows = 0;
+                        }
+                        if ok {
+                            ok = fat.append(&mut sd, &line[..n], &mut sec);
+                            if ok {
+                                SD_ROWS_WRITTEN.fetch_add(1, Ordering::Relaxed);
+                                SD_FILE_BYTES.store(fat.file_size, Ordering::Relaxed);
+                            }
+                        }
+                        if !ok {
+                            warn!("SD: write failed (card removed?)");
                             SD_PRESENT.store(false, Ordering::Release);
                             break;
                         }
-                        SD_ROWS_WRITTEN.store(0, Ordering::Relaxed);
-                    }
-                    if fat.append(&mut sd, &line[..n], &mut sec) {
-                        SD_ROWS_WRITTEN.fetch_add(1, Ordering::Relaxed);
-                        SD_FILE_BYTES.store(fat.file_size, Ordering::Relaxed);
                     } else {
-                        warn!("SD: write failed (card removed?)");
-                        SD_PRESENT.store(false, Ordering::Release);
-                        break;
+                        batch_buf[batch_len..batch_len + n].copy_from_slice(&line[..n]);
+                        batch_len += n;
+                        batch_rows += 1;
                     }
                 }
             }

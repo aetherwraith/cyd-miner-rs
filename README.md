@@ -1,6 +1,6 @@
 # cyd-miner-rs
 
-A high-performance, bare-metal `no_std` Rust Bitcoin / Bitcoin Cash solo miner and auto-detecting environmental monitor for the **ESP32-2432S028R** ("Cheap Yellow Display" / CYD).
+A high-performance, bare-metal `no_std` Rust Bitcoin / Bitcoin Cash solo miner and auto-detecting environmental monitor for the **ESP32-2432S028R / ESP32-2432S028C** ("Cheap Yellow Display" / CYD).
 
 Built on `esp-hal 1.3.0`, `embassy`, `esp-radio`, and `embassy-net` with custom Xtensa assembly SHA-256d mining loops delivering **~1.01+ MH/s sustained** (~970 KH/s HW SHA on Core 1 + ~40 KH/s SW prefilter on Core 0) while running a live ILI9341 touch dashboard, async web UI, Stratum V1 (TCP & TLS), MQTT/Home Assistant discovery, Prometheus metrics, dual-slot OTA, and optional I²C environmental + microSD telemetry.
 
@@ -10,16 +10,17 @@ Built on `esp-hal 1.3.0`, `embassy`, `esp-radio`, and `embassy-net` with custom 
 
 - **~1.01+ MH/s Dual-Core Mining Engine** — Core 1 runs a pipelined 247-cycle HW SHA-256 loop (`cyd_hw_mine_v2`) isolated in SRAM0 Bank 1 with 3-tier self-test fallback and a 10 s self-healing peripheral stall watchdog; Core 0 runs a disjoint-nonce SW SHA-256d prefilter in SRAM0 Bank 0 alongside networking and UI.
 - **Full Stratum V1 + TLS + Failover** — Plain TCP and encrypted TLS (`stratum+ssl://`, `stratum+tls://`, `tls://`, `ssl://`), BIP-310 version rolling (`mining.configure` & `mining.set_version_mask`), `suggest_difficulty`, `extranonce.subscribe`, `client.reconnect`, streaming arbitrary-size `mining.notify`, automatic primary/backup failover with non-disruptive recovery probe, and Time-of-Use mining windows.
-- **On-Device True-Black Touch UI (`ILI9341` / `ST7789` + `XPT2046`)** — `[DASH]` (live rate, 2m/15m/1h tappable sparkline, fees/price or live power/efficiency, shares/best diff, compact ambient badge), `[BENCH]` (HW/SW split, `[MINING]`/`[PAUSED]`/`[SCHED]` toggle, power efficiency), `[INFO]` (pool/Wi-Fi/RSSI/version, tap IP for QR code, `[FLIP]`/`[NIGHT]`/`[AUTO]`/`[BRIGHT +/-]`), optional ultra-dim amber **Night Clock** mode, runtime `st7789` toggle for dual-USB CYDs, and auto-shown `[ENV]` with 5 environmental sub-pages + optional auto-cycle.
-- **Auto-Detecting I²C Environmental & Power Suite** — Plug any supported sensor into the CYD CN1/P3 I²C header (`GPIO22`/`GPIO27`, with automatic SDA/SCL swap detection):
+- **On-Device True-Black Touch UI (`ILI9341` / `ST7789` + Auto-Detected `XPT2046` / `CST820`)** — `[DASH]` (live rate, 2m/15m/1h tappable sparkline, fees/price or live power/efficiency, shares/best diff, compact ambient badge), `[BENCH]` (HW/SW split, `[MINING]`/`[PAUSED]`/`[SCHED]` toggle, tappable `[PRI]`/`[BKUP]` pool switch pill, power efficiency), `[INFO]` (pool/Wi-Fi/RSSI/version, tap IP for QR code, `[FLIP]`/`[NIGHT]`/`[AUTO]`/`[BRIGHT +/-]`), optional ultra-dim **Night Clock** mode (4 selectable colour tints: Amber/Red/Cyan/Green + `12h`/`24h` clock), runtime `st7789` & `bgr_display` toggles for dual-USB/BGR CYDs, and auto-shown `[ENV]` with 5 environmental sub-pages + CO₂/mold alert badges + optional auto-cycle.
+- **Auto-Detecting I²C Environmental & Power Suite** — Plug any supported sensor into the CYD CN1/P3 I²C header (`GPIO22`/`GPIO27`, with automatic SDA/SCL swap detection and 400 kHz Fast-Mode for non-SCD4x sensors):
   - **Bosch `BME688` / `BME680`** (Temp, Humidity, Pressure, Altitude, VOC gas resistance & adaptive IAQ)
   - **Bosch `BME280` / `BMP280`** (Forced-mode Temp, Humidity on BME280, Pressure, Altitude, 3h trend & `STORM DROP` alert)
-  - **Sensirion `SHT4x` & Aosong `AHT20`/`AHT21`** (Temp & Humidity, CRC-8 validated)
-  - **Sensirion `SCD4x`** (True CO₂ ppm + Temp & Humidity)
+  - **Sensirion `SHT4x`, `SHT3x` & Aosong `AHT20`/`AHT21`** (Temp & Humidity, CRC-8 validated, dew point & mold-risk alerts)
+  - **Sensirion `SCD4x`** (True CO₂ ppm + Temp & Humidity, configurable `co2_alert_ppm` alerts)
+  - **ScioSense `ENS160`** (Standalone or companion eCO₂ ppm, TVOC ppb & AQI)
   - **ROHM `BH1750`** (Standalone or companion ambient Lux, automatically driving display auto-brightness)
   - **TI `INA219` / `INA226`** (Standalone or companion DC power monitor: live `V / mA / W` and `KH/s/W` efficiency with configurable shunt resistance)
   - Preserves 24-hour charts, daily min/max extremes, and VOC baseline across OTA/software reboots in CRC32-verified `rtc_fast`.
-- **Web Dashboard, Fleet Monitor & Rolling OTA** — Gzipped ETag-cached Web UI (`/`), Server-Sent Events (`/events`), browser-orchestrated LAN Fleet Monitor (auto-populated by passive UDP `33339` heartbeats, version/coin drift badges, bulk config sync, canary-first Rolling OTA, 1-click **GitHub Latest OTA**, and full-fleet JSON **Backup & Restore**), and dual-slot OTA (`/update`) with ESP-IDF appended SHA-256 verification, optional `X-Firmware-Sha256` + `X-Firmware-Sig` (HMAC-SHA256), resumable URL pulls, 1-click GitHub Release check, and validated alternate-slot rollback.
+- **Web Dashboard, Fleet Aggregator, CLI & Atomic Rolling OTA** — Gzipped ETag-cached Web UI (`/`), Server-Sent Events (`/events`), browser-orchestrated LAN Fleet Monitor (combined-fleet hashrate sparkline, total shares, best-diff leaderboard, offline/temp/reject alerts, per-node Config Diff inspector, bulk config sync, canary-first Rolling OTA, 1-click **GitHub Latest OTA**, and full-fleet JSON **Backup & Restore**), zero-dependency headless Python CLI (`tools/fleet.py`), and atomic sector-0-last dual-slot OTA (`/update`, async `202 Accepted` `/api/ota_url`) with ESP-IDF appended SHA-256 verification, optional `X-Firmware-Sha256` + `X-Firmware-Sig` (HMAC-SHA256), resumable URL pulls, 1-click GitHub Release check, and validated alternate-slot rollback.
 - **Smart-Home, Observability & Air-Gapped LAN Support** — Home Assistant MQTT (`mqtt://` & TLS `mqtts://`) auto-discovery (`switch`, `number`, `button`, `sensor`, `binary_sensor`, birth re-publish, clean LWT goodbye), Prometheus `/metrics`, Wotcha `/probe` & `/api/sensor`, `ntfy.sh` / Discord webhooks, custom LAN NTP & local `mempool.space` (`local_only_chain`), optional microSD FAT32 `CYDLOG.CSV` logger (`SPI3`) with HTTP download/clear & 16 MiB rotation, and muted-by-default DAC2 speaker chime (`GPIO26`).
 - **Seamless Legacy Migration** — On first boot after flashing over Arduino/C++ NerdMiner or AltiTemp firmware, automatically migrates Wi-Fi credentials, pool/wallet, and display/LED settings from ESP-IDF `nvs` (`nvs.net80211` / `altitemp`) and SPIFFS.
 
@@ -33,10 +34,17 @@ Built on `esp-hal 1.3.0`, `embassy`, `esp-radio`, and `embassy-net` with custom 
 2. Upload via the web UI or `curl`:
 
 ```bash
-SHA=$(awk '{print $1}' cyd-miner-rs-v1.2.0.bin.sha256)
+SHA=$(awk '{print $1}' cyd-miner-rs-v1.4.0.bin.sha256)
 curl -f -H "X-Firmware-Sha256: $SHA" \
-  -F "update=@cyd-miner-rs-v1.2.0.bin" \
+  -F "update=@cyd-miner-rs-v1.4.0.bin" \
   "http://<miner-ip>/update"
+```
+
+Or manage an entire LAN fleet from the terminal using the zero-dependency Python 3 CLI (`tools/fleet.py`):
+
+```bash
+python3 tools/fleet.py status --subnet 192.168.4.
+python3 tools/fleet.py ota cyd-miner-rs-v1.4.0.bin --subnet 192.168.4.
 ```
 
 ### 2. Build & Flash from Source (USB Serial)
@@ -81,7 +89,7 @@ sha256sum cyd-miner-rs.bin > cyd-miner-rs.bin.sha256
 | Subsystem | Pins | Notes |
 | --- | --- | --- |
 | **ILI9341 Display (`SPI2` DMA)** | `SCK=14`, `MOSI=13`, `MISO=12`, `CS=15`, `DC=2`, `BL=21` | `320×240` landscape, `LEDC` PWM backlight |
-| **XPT2046 Touch** | `CLK=25`, `MOSI=32`, `MISO=39`, `CS=33`, `IRQ=36` | Bit-banged 3-sample median filter, 2-pt cal |
+| **Touch (`XPT2046` / `CST820`)** | `25`, `32`, `33`, `36`, `39` | Auto-detected at boot: `CST820` capacitive I²C (`SDA=33, SCL=32, RST=25, INT=36`) or `XPT2046` resistive SPI (`CLK=25, MOSI=32, MISO=39, CS=33, IRQ=36`) |
 | **Ambient LDR** | `GPIO34` (`ADC1_CH6`) | Onboard light sensor (auto-overridden by `BH1750` if present) |
 | **RGB Status LED** | `R=4`, `G=16`, `B=17` | Active-low `LEDC` PWM |
 | **I²C Environmental Bus (`I2C0`)** | `GPIO22`, `GPIO27` | Auto-detects SDA/SCL polarity; optional CN1/P3 sensor header |
@@ -101,18 +109,20 @@ Two host-native test suites run without ESP32 hardware (and execute automaticall
 # 1. Web UI JS unit tests (HTML script syntax, dynamic SHA-256, Bech32/Bech32m/CashAddr/Base58Check, app desc, UI wiring)
 node --test tests/web_ui.test.mjs
 
-# 2. Rust host unit tests (config JSON/bounds, HTTP header fit, Stratum streaming/TLS URI, NVS/SPIFFS migration, HMAC-SHA256, TZ/solar, Sensirion CRC-8)
+# 2. Rust host clippy + unit tests (config JSON/bounds, apply_json, HTTP header fit, Stratum streaming/TLS URI, NVS/SPIFFS migration, HMAC-SHA256, TZ/solar, SHT3x/ENS160/SCD4x math)
 cd host_tests
-cargo test --target "$(rustc -vV | awk '/^host:/{print $2}')"
+HOST="$(rustc -vV | awk '/^host:/{print $2}')"
+cargo clippy --target "$HOST" --all-targets -- -D warnings
+cargo test --target "$HOST"
 ```
 
-Pushing a `v*` tag triggers CI to build the release ELF, verify `dec2flt == 0`, export `cyd-miner-rs-vX.Y.Z.bin` + `.sha256`, and publish a GitHub Release automatically.
+Pushing a `v*` tag triggers CI to run host tests + `cargo clippy -- -D warnings` on both host and ESP32 release targets, build the release ELF, verify `dec2flt == 0`, export `cyd-miner-rs-vX.Y.Z.bin` + `.sha256`, and publish a GitHub Release automatically.
 
 ---
 
 ## Documentation
 
-- [docs/HARDWARE.md](docs/HARDWARE.md) — Pinouts, supported I²C sensors, microSD CSV format, flash partitions, touch gestures, and dual-core SRAM0 architecture
+- [docs/HARDWARE.md](docs/HARDWARE.md) — Pinouts, supported I²C sensors, capacitive/resistive touch, microSD CSV format, flash partitions, touch gestures, and dual-core SRAM0 architecture
 - [docs/API.md](docs/API.md) — HTTP REST endpoints, SSE `/events`, Prometheus `/metrics`, MQTT / Home Assistant entities, webhooks, and UDP `33339` LAN protocol
-- [docs/CLI.md](docs/CLI.md) — USB Serial (`115200` baud) interactive command reference
-- [ROADMAP.md](ROADMAP.md) — Version history and milestone log (`v0.1.0` → `v1.3.0`)
+- [docs/CLI.md](docs/CLI.md) — USB Serial (`115200` baud) interactive command reference & `tools/fleet.py` headless Fleet CLI
+- [ROADMAP.md](ROADMAP.md) — Version history and milestone log (`v0.1.0` → `v1.4.0`)

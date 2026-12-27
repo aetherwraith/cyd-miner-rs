@@ -119,6 +119,19 @@ pub struct MinerConfig {
     pub night_clock: bool,
     pub st7789: bool,
     pub ina_shunt_mohm: u16,
+    pub bgr_display: bool,
+    pub clock_12h: bool,
+    pub night_clock_color: u8,
+    pub co2_alert_ppm: u16,
+    pub mold_alert: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct PatchApplied {
+    pub any: bool,
+    pub wifi: bool,
+    pub ip: bool,
+    pub pool: bool,
 }
 
 impl Default for MinerConfig {
@@ -204,6 +217,11 @@ impl Default for MinerConfig {
             night_clock: false,
             st7789: false,
             ina_shunt_mohm: 100,
+            bgr_display: false,
+            clock_12h: false,
+            night_clock_color: 0,
+            co2_alert_ppm: 0,
+            mold_alert: false,
         }
     }
 }
@@ -356,7 +374,7 @@ impl MinerConfig {
     /// Sanitize an mDNS/MQTT-safe hostname (ASCII alphanumeric + `-` / `_`, max 24 chars).
     pub fn sanitize_hostname(raw: &str) -> String<24> {
         let mut out: String<24> = String::new();
-        for ch in raw.trim().chars() {
+        for ch in raw.trim_ascii().chars() {
             if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
                 let _ = out.push(ch);
             }
@@ -367,7 +385,7 @@ impl MinerConfig {
     /// Sanitize an MQTT topic prefix (no wildcards `+`/`#` or whitespace).
     pub fn sanitize_mqtt_topic(raw: &str) -> String<40> {
         let mut out: String<40> = String::new();
-        for ch in raw.trim().chars() {
+        for ch in raw.trim_ascii().chars() {
             if !matches!(ch, '+' | '#' | ' ' | '\t' | '\r' | '\n') {
                 let _ = out.push(ch);
             }
@@ -421,7 +439,7 @@ impl MinerConfig {
     }
 
     pub fn set_tz(&mut self, v: &str, reset_offset: bool) -> bool {
-        let t = v.trim();
+        let t = v.trim_ascii();
         if let Ok(hrs) = t.parse::<i16>() {
             let mins = hrs.clamp(-12, 14) * 60;
             let c1 = self.tz_offset_mins != mins;
@@ -492,120 +510,756 @@ impl MinerConfig {
     /// Decode a `MinerConfig` JSON object saved in flash without `serde`.
     pub fn from_json(body: &str) -> Result<Self, &'static str> {
         let mut cfg = Self::default();
+        let _ = cfg.apply_json(body, false)?;
+        Ok(cfg)
+    }
+
+    /// Apply a JSON config object onto `self` (shared by both flash load with `from_web = false`
+    /// and `POST /api/config` with `from_web = true`), returning granular change flags.
+    pub fn apply_json(&mut self, body: &str, from_web: bool) -> Result<PatchApplied, &'static str> {
+        let mut res = PatchApplied::default();
         let mut best_diff_milli: u32 = 0;
+        let strict = from_web;
 
         crate::walk_json_object(body, |key, raw| {
             if raw == "null" {
                 return Ok(());
             }
             match key {
-                "ssid" => cfg.ssid = json_val_str(raw, false)?,
-                "wifi_pw" => cfg.wifi_pw = json_val_str(raw, false)?,
-                "pool_host" => cfg.pool_host = json_val_str(raw, false)?,
-                "pool_port" => cfg.pool_port = json_val_num(raw)?,
-                "wallet" => cfg.wallet = json_val_str(raw, false)?,
-                "worker" => cfg.worker = json_val_str(raw, false)?,
-                "pool_pw" => cfg.pool_pw = json_val_str(raw, false)?,
-                "best_diff_milli" => best_diff_milli = json_val_num(raw)?,
-                "brightness" => cfg.brightness = json_val_num(raw)?,
-                "backup_pool_host" => cfg.backup_pool_host = json_val_str(raw, false)?,
-                "backup_pool_port" => cfg.backup_pool_port = json_val_num(raw)?,
-                "backup_wallet" => cfg.backup_wallet = json_val_str(raw, false)?,
-                "tz_offset_mins" => cfg.tz_offset_mins = json_val_num(raw)?,
-                "screen_timeout_mins" => cfg.screen_timeout_mins = json_val_num(raw)?,
-                "led_enabled" => cfg.led_enabled = json_val_bool(raw)?,
-                "mqtt_host" => cfg.mqtt_host = json_val_str(raw, false)?,
-                "mqtt_port" => cfg.mqtt_port = json_val_num(raw)?,
-                "mqtt_topic" => cfg.mqtt_topic = json_val_str(raw, false)?,
-                "currency" => cfg.currency = json_val_str(raw, false)?,
-                "accent_rgb" => cfg.accent_rgb = json_val_num(raw)?,
-                "auto_brightness" => cfg.auto_brightness = json_val_bool(raw)?,
-                "pool_suggest_diff" => cfg.pool_suggest_diff = json_val_num(raw)?,
-                "pool_extranonce_sub" => cfg.pool_extranonce_sub = json_val_bool(raw)?,
-                "backup_worker" => cfg.backup_worker = json_val_str(raw, false)?,
-                "backup_pool_pw" => cfg.backup_pool_pw = json_val_str(raw, false)?,
-                "backup_suggest_diff" => cfg.backup_suggest_diff = json_val_num(raw)?,
-                "backup_extranonce_sub" => cfg.backup_extranonce_sub = json_val_bool(raw)?,
-                "coin" => cfg.coin = json_val_str(raw, false)?,
-                "flip_display" => cfg.flip_display = json_val_bool(raw)?,
-                "invert_colors" => cfg.invert_colors = json_val_bool(raw)?,
-                "timezone" => cfg.timezone = json_val_str(raw, false)?,
-                "night_dim" => cfg.night_dim = json_val_bool(raw)?,
-                "night_brightness" => cfg.night_brightness = json_val_num(raw)?,
-                "night_fade_mins" => cfg.night_fade_mins = json_val_num(raw)?,
-                "latitude" => cfg.latitude = json_val_f32(raw)?,
-                "longitude" => cfg.longitude = json_val_f32(raw)?,
-                "blocks_found" => cfg.blocks_found = json_val_num(raw)?,
-                "best_diff" => cfg.best_diff = json_val_f64(raw)?,
-                "hostname" => cfg.hostname = json_val_str(raw, false)?,
-                "mqtt_enabled" => cfg.mqtt_enabled = json_val_bool(raw)?,
-                "mqtt_user" => cfg.mqtt_user = json_val_str(raw, false)?,
-                "mqtt_pass" => cfg.mqtt_pass = json_val_str(raw, false)?,
-                "led_mode" => cfg.led_mode = json_val_str(raw, false)?,
-                "led_color" => cfg.led_color = json_val_num(raw)?,
-                "led_brightness" => cfg.led_brightness = json_val_num(raw)?,
-                "led_screen_off" => cfg.led_screen_off = json_val_bool(raw)?,
-                "temp_limit" => cfg.temp_limit = json_val_num(raw)?,
-                "shares_ok_total" => cfg.shares_ok_total = json_val_num(raw)?,
-                "shares_rej_total" => cfg.shares_rej_total = json_val_num(raw)?,
-                "shares_stale_total" => cfg.shares_stale_total = json_val_num(raw)?,
-                "touch_cal" => cfg.touch_cal = json_val_u16_4(raw)?,
-                "temp_offset" => cfg.temp_offset = json_val_num(raw)?,
-                "static_ip" => cfg.static_ip = json_val_str(raw, false)?,
-                "static_gw" => cfg.static_gw = json_val_str(raw, false)?,
-                "static_mask" => cfg.static_mask = json_val_str(raw, false)?,
-                "static_dns" => cfg.static_dns = json_val_str(raw, false)?,
-                "auth_enabled" => cfg.auth_enabled = json_val_bool(raw)?,
-                "auth_pass" => cfg.auth_pass = json_val_str(raw, false)?,
-                "env_temp_offset" => cfg.env_temp_offset = json_val_f32(raw)?.clamp(-20.0, 20.0),
-                "env_idle_offset" => cfg.env_idle_offset = json_val_f32(raw)?.clamp(-20.0, 20.0),
+                "ssid" => {
+                    let v: String<32> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.ssid, &v) {
+                        res.wifi = true;
+                        res.any = true;
+                    }
+                }
+                "wifi_pw" => {
+                    let v: String<64> = json_val_str(raw, strict)?;
+                    if (!from_web || v.as_str() != "********")
+                        && set_str_bounded(&mut self.wifi_pw, &v)
+                    {
+                        res.wifi = true;
+                        res.any = true;
+                    }
+                }
+                "pool_host" | "stratumURL" => {
+                    let v: String<64> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.pool_host, v.trim_ascii()) {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "pool_port" | "stratumPort" => {
+                    let v: u16 = json_val_num(raw)?;
+                    if self.pool_port != v {
+                        self.pool_port = v;
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "wallet" => {
+                    let v: String<96> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.wallet, &v) {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "worker" => {
+                    let v: String<24> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.worker, &v) {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "stratumUser" | "stratum_user" => {
+                    let v: String<128> = json_val_str(raw, strict)?;
+                    if split_user_worker(&mut self.wallet, &mut self.worker, &v) {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "pool_pw" | "stratumPassword" => {
+                    let v: String<32> = json_val_str(raw, strict)?;
+                    if (!from_web || v.as_str() != "********")
+                        && set_str_bounded(&mut self.pool_pw, &v)
+                    {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "pool_suggest_diff" | "stratumSuggestedDifficulty" => {
+                    let v: u32 = json_val_num(raw)?;
+                    if self.pool_suggest_diff != v {
+                        self.pool_suggest_diff = v;
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "pool_extranonce_sub" | "stratumExtranonceSubscribe" => {
+                    let v = json_val_bool(raw)?;
+                    if self.pool_extranonce_sub != v {
+                        self.pool_extranonce_sub = v;
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "backup_pool_host" | "fallbackStratumURL" => {
+                    let v: String<64> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.backup_pool_host, v.trim_ascii()) {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "backup_pool_port" | "fallbackStratumPort" => {
+                    let v: u16 = json_val_num(raw)?;
+                    if self.backup_pool_port != v {
+                        self.backup_pool_port = v;
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "backup_wallet" => {
+                    let v: String<96> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.backup_wallet, &v) {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "backup_worker" => {
+                    let v: String<24> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.backup_worker, &v) {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "fallbackStratumUser" | "fallback_stratum_user" => {
+                    let v: String<128> = json_val_str(raw, strict)?;
+                    if split_user_worker(&mut self.backup_wallet, &mut self.backup_worker, &v) {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "backup_pool_pw" | "fallbackStratumPassword" => {
+                    let v: String<32> = json_val_str(raw, strict)?;
+                    if (!from_web || v.as_str() != "********")
+                        && set_str_bounded(&mut self.backup_pool_pw, &v)
+                    {
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "backup_suggest_diff" | "fallbackStratumSuggestedDifficulty" => {
+                    let v: u32 = json_val_num(raw)?;
+                    if self.backup_suggest_diff != v {
+                        self.backup_suggest_diff = v;
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "backup_extranonce_sub" | "fallbackStratumExtranonceSubscribe" => {
+                    let v = json_val_bool(raw)?;
+                    if self.backup_extranonce_sub != v {
+                        self.backup_extranonce_sub = v;
+                        res.pool = true;
+                        res.any = true;
+                    }
+                }
+                "brightness" => {
+                    let v = json_val_num::<u8>(raw)?.clamp(1, 100);
+                    if self.brightness != v {
+                        self.brightness = v;
+                        res.any = true;
+                    }
+                }
+                "tz_offset_mins" => {
+                    let v = json_val_num::<i16>(raw)?.clamp(-720, 840);
+                    if self.tz_offset_mins != v {
+                        self.tz_offset_mins = v;
+                        res.any = true;
+                    }
+                }
+                "screen_timeout_mins" => {
+                    let v: u8 = json_val_num(raw)?;
+                    if self.screen_timeout_mins != v {
+                        self.screen_timeout_mins = v;
+                        res.any = true;
+                    }
+                }
+                "led_enabled" => {
+                    let v = json_val_bool(raw)?;
+                    if self.led_enabled != v {
+                        self.led_enabled = v;
+                        if !v {
+                            let _ = self.set_led_mode("off");
+                        } else if self.led_mode.as_str() == "off" {
+                            let _ = self.set_led_mode("status");
+                        }
+                        res.any = true;
+                    }
+                }
+                "mqtt_host" => {
+                    let v: String<64> = json_val_str(raw, strict)?;
+                    res.any |= set_str_bounded(&mut self.mqtt_host, v.trim_ascii());
+                }
+                "mqtt_port" => {
+                    let v: u16 = json_val_num(raw)?;
+                    if self.mqtt_port != v {
+                        self.mqtt_port = v;
+                        res.any = true;
+                    }
+                }
+                "mqtt_topic" => {
+                    let v: String<40> = json_val_str(raw, strict)?;
+                    let clean = Self::sanitize_mqtt_topic(&v);
+                    res.any |= set_str_bounded(&mut self.mqtt_topic, &clean);
+                }
+                "currency" => {
+                    let v: String<8> = json_val_str(raw, strict)?;
+                    let prev = self.currency.clone();
+                    if self.set_currency(&v) && self.currency != prev {
+                        res.any = true;
+                    }
+                }
+                "accent_rgb" => {
+                    let v = json_val_num::<u32>(raw)? & 0x00FF_FFFF;
+                    if self.accent_rgb != v {
+                        self.accent_rgb = v;
+                        res.any = true;
+                    }
+                }
+                "accent" => {
+                    let v: String<12> = json_val_str(raw, strict)?;
+                    res.any |= self.set_accent_hex(&v);
+                }
+                "auto_brightness" => {
+                    let v = json_val_bool(raw)?;
+                    if self.auto_brightness != v {
+                        self.auto_brightness = v;
+                        res.any = true;
+                    }
+                }
+                "coin" => {
+                    let v: String<8> = json_val_str(raw, strict)?;
+                    let prev = self.coin.clone();
+                    if self.set_coin(&v) && self.coin != prev {
+                        res.any = true;
+                    }
+                }
+                "flip_display" | "flipDisplay" => {
+                    let v = json_val_bool(raw)?;
+                    if self.flip_display != v {
+                        self.flip_display = v;
+                        res.any = true;
+                    }
+                }
+                "invert_colors" | "invertColors" => {
+                    let v = json_val_bool(raw)?;
+                    if self.invert_colors != v {
+                        self.invert_colors = v;
+                        res.any = true;
+                    }
+                }
+                "timezone" => {
+                    let v: String<48> = json_val_str(raw, strict)?;
+                    res.any |= self.set_tz(&v, false);
+                }
+                "night_dim" | "nightDim" => {
+                    let v = json_val_bool(raw)?;
+                    if self.night_dim != v {
+                        self.night_dim = v;
+                        res.any = true;
+                    }
+                }
+                "night_brightness" | "nightBrightness" => {
+                    let v = json_val_num::<u8>(raw)?.min(100);
+                    if self.night_brightness != v {
+                        self.night_brightness = v;
+                        res.any = true;
+                    }
+                }
+                "night_fade_mins" | "nightFade" => {
+                    let v = json_val_num::<u8>(raw)?.min(120);
+                    if self.night_fade_mins != v {
+                        self.night_fade_mins = v;
+                        res.any = true;
+                    }
+                }
+                "latitude" => {
+                    let v = json_val_f32(raw)?.clamp(-90.0, 90.0);
+                    if (self.latitude - v).abs() > 1e-5 {
+                        self.latitude = v;
+                        res.any = true;
+                    }
+                }
+                "longitude" => {
+                    let v = json_val_f32(raw)?.clamp(-180.0, 180.0);
+                    if (self.longitude - v).abs() > 1e-5 {
+                        self.longitude = v;
+                        res.any = true;
+                    }
+                }
+                "city" => {
+                    let v: String<24> = json_val_str(raw, strict)?;
+                    res.any |= self.set_city(&v, true);
+                }
+                "hostname" => {
+                    let v: String<24> = json_val_str(raw, strict)?;
+                    let clean = Self::sanitize_hostname(&v);
+                    res.any |= set_str_bounded(&mut self.hostname, &clean);
+                }
+                "mqtt_enabled" | "mqttEnabled" => {
+                    let v = json_val_bool(raw)?;
+                    if self.mqtt_enabled != v {
+                        self.mqtt_enabled = v;
+                        res.any = true;
+                    }
+                }
+                "mqtt_user" | "mqttUser" => {
+                    let v: String<32> = json_val_str(raw, strict)?;
+                    res.any |= set_str_bounded(&mut self.mqtt_user, &v);
+                }
+                "mqtt_pass" | "mqttPass" => {
+                    let v: String<64> = json_val_str(raw, strict)?;
+                    if !from_web || v.as_str() != "********" {
+                        res.any |= set_str_bounded(&mut self.mqtt_pass, &v);
+                    }
+                }
+                "led_mode" | "ledMode" => {
+                    let v: String<12> = json_val_str(raw, strict)?;
+                    let prev = self.led_mode.clone();
+                    if self.set_led_mode(&v) && self.led_mode != prev {
+                        res.any = true;
+                    }
+                }
+                "led_color" | "ledColor" => {
+                    let v = if raw.starts_with('"') {
+                        let s: String<12> = json_val_str(raw, strict)?;
+                        crate::parse_hex_rgb(&s).ok_or("invalid led_color hex")?
+                    } else {
+                        json_val_num::<u32>(raw)? & 0x00FF_FFFF
+                    };
+                    if self.led_color != v {
+                        self.led_color = v;
+                        res.any = true;
+                    }
+                }
+                "led_brightness" | "ledBrightness" => {
+                    let v = json_val_num::<u8>(raw)?.clamp(1, 100);
+                    if self.led_brightness != v {
+                        self.led_brightness = v;
+                        res.any = true;
+                    }
+                }
+                "led_screen_off" | "ledScreenOff" => {
+                    let v = json_val_bool(raw)?;
+                    if self.led_screen_off != v {
+                        self.led_screen_off = v;
+                        res.any = true;
+                    }
+                }
+                "temp_limit" | "tempLimit" => {
+                    let v = json_val_num::<u8>(raw)?;
+                    res.any |= self.set_temp_limit(v);
+                }
+                "temp_offset" | "tempOffset" => {
+                    let v = json_val_num::<i8>(raw)?;
+                    res.any |= self.set_temp_offset(v);
+                }
+                "touch_cal" => {
+                    let v = json_val_u16_4(raw)?;
+                    if v[0].abs_diff(v[1]) >= 100
+                        && v[2].abs_diff(v[3]) >= 100
+                        && self.touch_cal != v
+                    {
+                        self.touch_cal = v;
+                        res.any = true;
+                    }
+                }
+                "static_ip" => {
+                    let v: String<16> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.static_ip, v.trim_ascii()) {
+                        res.ip = true;
+                        res.any = true;
+                    }
+                }
+                "static_gw" => {
+                    let v: String<16> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.static_gw, v.trim_ascii()) {
+                        res.ip = true;
+                        res.any = true;
+                    }
+                }
+                "static_mask" => {
+                    let v: String<16> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.static_mask, v.trim_ascii()) {
+                        res.ip = true;
+                        res.any = true;
+                    }
+                }
+                "static_dns" => {
+                    let v: String<16> = json_val_str(raw, strict)?;
+                    if set_str_bounded(&mut self.static_dns, v.trim_ascii()) {
+                        res.ip = true;
+                        res.any = true;
+                    }
+                }
+                "auth_enabled" => {
+                    let v = json_val_bool(raw)?;
+                    if self.auth_enabled != v {
+                        self.auth_enabled = v;
+                        res.any = true;
+                    }
+                }
+                "auth_pass" => {
+                    let v: String<32> = json_val_str(raw, strict)?;
+                    if !from_web || v.as_str() != "********" {
+                        res.any |= set_str_bounded(&mut self.auth_pass, v.trim_ascii());
+                    }
+                }
+                "env_temp_offset" | "temp_offset_c" => {
+                    let v = json_val_f32(raw)?.clamp(-20.0, 20.0);
+                    if (self.env_temp_offset - v).abs() > 1e-4 {
+                        self.env_temp_offset = v;
+                        res.any = true;
+                    }
+                }
+                "env_idle_offset" => {
+                    let v = json_val_f32(raw)?.clamp(-20.0, 20.0);
+                    if (self.env_idle_offset - v).abs() > 1e-4 {
+                        self.env_idle_offset = v;
+                        res.any = true;
+                    }
+                }
                 "env_temp_limit" => {
                     let v = json_val_f32(raw)?;
-                    cfg.env_temp_limit = if v < 15.0 { 0.0 } else { v.clamp(15.0, 50.0) };
+                    let c = if v < 15.0 { 0.0 } else { v.clamp(15.0, 50.0) };
+                    if (self.env_temp_limit - c).abs() > 1e-4 {
+                        self.env_temp_limit = c;
+                        res.any = true;
+                    }
                 }
-                "qnh_hpa" | "sealevel_hpa" => cfg.qnh_hpa = json_val_f32(raw)?.clamp(850.0, 1100.0),
-                "auto_qnh" => cfg.auto_qnh = json_val_bool(raw)?,
-                "use_fahrenheit" => cfg.use_fahrenheit = json_val_bool(raw)?,
-                "mining_enabled" => cfg.mining_enabled = json_val_bool(raw)?,
-                "env_auto_cycle" => cfg.env_auto_cycle = json_val_bool(raw)?,
-                "env_cycle_secs" => {
-                    cfg.env_cycle_secs = json_val_num::<u16>(raw)?.clamp(3, 300);
+                "qnh_hpa" | "sealevel_hpa" => {
+                    let v = json_val_f32(raw)?.clamp(850.0, 1100.0);
+                    if (self.qnh_hpa - v).abs() > 1e-4 {
+                        self.qnh_hpa = v;
+                        res.any = true;
+                    }
                 }
-                "chain_api_url" => cfg.chain_api_url = json_val_str(raw, false)?,
-                "alert_url" => cfg.alert_url = json_val_str(raw, false)?,
+                "auto_qnh" => {
+                    let v = json_val_bool(raw)?;
+                    if self.auto_qnh != v {
+                        self.auto_qnh = v;
+                        res.any = true;
+                    }
+                }
+                "use_fahrenheit" => {
+                    let v = json_val_bool(raw)?;
+                    if self.use_fahrenheit != v {
+                        self.use_fahrenheit = v;
+                        res.any = true;
+                    }
+                }
+                "mining_enabled" => {
+                    let v = json_val_bool(raw)?;
+                    if self.mining_enabled != v {
+                        self.mining_enabled = v;
+                        res.any = true;
+                    }
+                }
+                "env_auto_cycle" | "auto_cycle" => {
+                    let v = json_val_bool(raw)?;
+                    if self.env_auto_cycle != v {
+                        self.env_auto_cycle = v;
+                        res.any = true;
+                    }
+                }
+                "env_cycle_secs" | "cycle_sec" => {
+                    let v = json_val_num::<u16>(raw)?.clamp(3, 300);
+                    if self.env_cycle_secs != v {
+                        self.env_cycle_secs = v;
+                        res.any = true;
+                    }
+                }
+                "chain_api_url" | "chainApiUrl" => {
+                    let v: String<96> = json_val_str(raw, strict)?;
+                    res.any |= set_str_bounded(
+                        &mut self.chain_api_url,
+                        v.trim_ascii().trim_end_matches('/'),
+                    );
+                }
+                "alert_url" | "alertUrl" => {
+                    let v: String<160> = json_val_str(raw, strict)?;
+                    res.any |= set_str_bounded(&mut self.alert_url, v.trim_ascii());
+                }
                 "night_start_mins" => {
                     let v: i16 = json_val_num(raw)?;
-                    cfg.night_start_mins = if (0..1440).contains(&v) { v } else { -1 };
+                    let c = if (0..1440).contains(&v) { v } else { -1 };
+                    if self.night_start_mins != c {
+                        self.night_start_mins = c;
+                        res.any = true;
+                    }
                 }
                 "night_end_mins" => {
                     let v: i16 = json_val_num(raw)?;
-                    cfg.night_end_mins = if (0..1440).contains(&v) { v } else { -1 };
+                    let c = if (0..1440).contains(&v) { v } else { -1 };
+                    if self.night_end_mins != c {
+                        self.night_end_mins = c;
+                        res.any = true;
+                    }
                 }
-                "ota_require_sha256" => cfg.ota_require_sha256 = json_val_bool(raw)?,
+                "night_start" | "nightStart" => {
+                    let s: String<8> = json_val_str(raw, strict)?;
+                    let c = if s.trim_ascii().is_empty() {
+                        -1
+                    } else {
+                        crate::time::parse_hhmm_mins(&s).ok_or("invalid night_start HH:MM")?
+                    };
+                    if self.night_start_mins != c {
+                        self.night_start_mins = c;
+                        res.any = true;
+                    }
+                }
+                "night_end" | "nightEnd" => {
+                    let s: String<8> = json_val_str(raw, strict)?;
+                    let c = if s.trim_ascii().is_empty() {
+                        -1
+                    } else {
+                        crate::time::parse_hhmm_mins(&s).ok_or("invalid night_end HH:MM")?
+                    };
+                    if self.night_end_mins != c {
+                        self.night_end_mins = c;
+                        res.any = true;
+                    }
+                }
+                "ota_require_sha256" | "otaRequireSha256" => {
+                    let v = json_val_bool(raw)?;
+                    if self.ota_require_sha256 != v {
+                        self.ota_require_sha256 = v;
+                        res.any = true;
+                    }
+                }
                 "mine_start_mins" => {
                     let v: i16 = json_val_num(raw)?;
-                    cfg.mine_start_mins = if (0..1440).contains(&v) { v } else { -1 };
+                    let c = if (0..1440).contains(&v) { v } else { -1 };
+                    if self.mine_start_mins != c {
+                        self.mine_start_mins = c;
+                        res.any = true;
+                    }
                 }
                 "mine_end_mins" => {
                     let v: i16 = json_val_num(raw)?;
-                    cfg.mine_end_mins = if (0..1440).contains(&v) { v } else { -1 };
+                    let c = if (0..1440).contains(&v) { v } else { -1 };
+                    if self.mine_end_mins != c {
+                        self.mine_end_mins = c;
+                        res.any = true;
+                    }
                 }
-                "ntp_host" => cfg.ntp_host = json_val_str(raw, false)?,
-                "ota_hmac_key" => cfg.ota_hmac_key = json_val_str(raw, false)?,
-                "dac_chime" => cfg.dac_chime = json_val_bool(raw)?,
-                "local_only_chain" => cfg.local_only_chain = json_val_bool(raw)?,
-                "night_clock" => cfg.night_clock = json_val_bool(raw)?,
-                "st7789" => cfg.st7789 = json_val_bool(raw)?,
-                "ina_shunt_mohm" => cfg.ina_shunt_mohm = json_val_num::<u16>(raw)?.clamp(1, 5000),
+                "mine_start" | "mineStart" => {
+                    let s: String<8> = json_val_str(raw, strict)?;
+                    let c = if s.trim_ascii().is_empty() {
+                        -1
+                    } else {
+                        crate::time::parse_hhmm_mins(&s).ok_or("invalid mine_start HH:MM")?
+                    };
+                    if self.mine_start_mins != c {
+                        self.mine_start_mins = c;
+                        res.any = true;
+                    }
+                }
+                "mine_end" | "mineEnd" => {
+                    let s: String<8> = json_val_str(raw, strict)?;
+                    let c = if s.trim_ascii().is_empty() {
+                        -1
+                    } else {
+                        crate::time::parse_hhmm_mins(&s).ok_or("invalid mine_end HH:MM")?
+                    };
+                    if self.mine_end_mins != c {
+                        self.mine_end_mins = c;
+                        res.any = true;
+                    }
+                }
+                "ntp_host" | "ntpHost" => {
+                    let v: String<48> = json_val_str(raw, strict)?;
+                    res.any |= set_str_bounded(&mut self.ntp_host, v.trim_ascii());
+                }
+                "ota_hmac_key" | "otaHmacKey" => {
+                    let v: String<32> = json_val_str(raw, strict)?;
+                    if !from_web || v.as_str() != "********" {
+                        res.any |= set_str_bounded(&mut self.ota_hmac_key, v.trim_ascii());
+                    }
+                }
+                "dac_chime" | "dacChime" => {
+                    let v = json_val_bool(raw)?;
+                    if self.dac_chime != v {
+                        self.dac_chime = v;
+                        res.any = true;
+                    }
+                }
+                "local_only_chain" | "localOnlyChain" => {
+                    let v = json_val_bool(raw)?;
+                    if self.local_only_chain != v {
+                        self.local_only_chain = v;
+                        res.any = true;
+                    }
+                }
+                "night_clock" | "nightClock" => {
+                    let v = json_val_bool(raw)?;
+                    if self.night_clock != v {
+                        self.night_clock = v;
+                        res.any = true;
+                    }
+                }
+                "st7789" | "st7789Display" => {
+                    let v = json_val_bool(raw)?;
+                    if self.st7789 != v {
+                        self.st7789 = v;
+                        res.any = true;
+                    }
+                }
+                "bgr_display" | "bgrDisplay" => {
+                    let v = json_val_bool(raw)?;
+                    if self.bgr_display != v {
+                        self.bgr_display = v;
+                        res.any = true;
+                    }
+                }
+                "ina_shunt_mohm" | "inaShuntMohm" => {
+                    let v = json_val_num::<u16>(raw)?.clamp(1, 5000);
+                    if self.ina_shunt_mohm != v {
+                        self.ina_shunt_mohm = v;
+                        res.any = true;
+                    }
+                }
+                "clock_12h" | "clock12h" => {
+                    let v = json_val_bool(raw)?;
+                    if self.clock_12h != v {
+                        self.clock_12h = v;
+                        res.any = true;
+                    }
+                }
+                "night_clock_color" | "nightClockColor" => {
+                    let v = json_val_num::<u8>(raw)?.min(3);
+                    if self.night_clock_color != v {
+                        self.night_clock_color = v;
+                        res.any = true;
+                    }
+                }
+                "co2_alert_ppm" | "co2AlertPpm" => {
+                    let v = json_val_num::<u16>(raw)?;
+                    let c = if v < 600 { 0 } else { v.min(5000) };
+                    if self.co2_alert_ppm != c {
+                        self.co2_alert_ppm = c;
+                        res.any = true;
+                    }
+                }
+                "mold_alert" | "moldAlert" => {
+                    let v = json_val_bool(raw)?;
+                    if self.mold_alert != v {
+                        self.mold_alert = v;
+                        res.any = true;
+                    }
+                }
+                // Flash-only persistent stats (ignored when `from_web = true`)
+                "best_diff_milli" if !from_web => best_diff_milli = json_val_num(raw)?,
+                "blocks_found" if !from_web => self.blocks_found = json_val_num(raw)?,
+                "best_diff" if !from_web => self.best_diff = json_val_f64(raw)?,
+                "shares_ok_total" if !from_web => self.shares_ok_total = json_val_num(raw)?,
+                "shares_rej_total" if !from_web => self.shares_rej_total = json_val_num(raw)?,
+                "shares_stale_total" if !from_web => self.shares_stale_total = json_val_num(raw)?,
                 _ => {}
             }
             Ok(())
         })?;
 
-        if cfg.best_diff == 0.0 && best_diff_milli > 0 {
-            cfg.best_diff = (best_diff_milli as f64) / 1000.0;
+        if !from_web && self.best_diff == 0.0 && best_diff_milli > 0 {
+            self.best_diff = (best_diff_milli as f64) / 1000.0;
         }
-        Ok(cfg)
+        Ok(res)
+    }
+
+    /// Validate all cross-field configuration invariants (called before accepting `POST /api/config`).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.pool_port == 0 {
+            return Err("pool_port must be 1..=65535");
+        }
+        if self.backup_pool_port == 0 {
+            return Err("backup_pool_port must be 1..=65535");
+        }
+        if self.mqtt_port == 0 {
+            return Err("mqtt_port must be 1..=65535");
+        }
+        if self.auth_enabled && self.auth_pass.trim_ascii().is_empty() {
+            return Err("auth_enabled requires a non-empty auth_pass");
+        }
+        if !is_valid_wifi_pw(&self.wifi_pw) {
+            return Err("wifi_pw must be empty (open) or 8..=64 chars");
+        }
+        for (val, is_mask) in [
+            (self.static_ip.as_str(), false),
+            (self.static_gw.as_str(), false),
+            (self.static_dns.as_str(), false),
+            (self.static_mask.as_str(), true),
+        ] {
+            let t = val.trim_ascii();
+            if !t.is_empty() {
+                if is_mask {
+                    if crate::mask_to_prefix(t).is_none() {
+                        return Err("invalid static_mask (use e.g. 255.255.255.0 or /24)");
+                    }
+                } else if !crate::is_valid_ipv4(t) {
+                    return Err("invalid static IPv4 address");
+                }
+            }
+        }
+        let eff_ip = self.static_ip.trim_ascii();
+        let eff_gw = self.static_gw.trim_ascii();
+        let eff_mk = self.static_mask.trim_ascii();
+        let eff_dns = self.static_dns.trim_ascii();
+        if !eff_dns.is_empty() && (eff_dns == "0.0.0.0" || eff_dns.starts_with("127.")) {
+            return Err("invalid static_dns address");
+        }
+        if !eff_ip.is_empty() {
+            if eff_ip == "0.0.0.0" || eff_ip.starts_with("127.") {
+                return Err("invalid static_ip host address");
+            }
+            if eff_gw.is_empty() || eff_gw == "0.0.0.0" || eff_gw.starts_with("127.") {
+                return Err("static_gw required when static_ip is set");
+            }
+            if eff_mk.is_empty()
+                || crate::mask_to_prefix(eff_mk).is_none_or(|p| p == 0 || p > 30)
+            {
+                return Err("static_mask must be /1../30 when static_ip is set");
+            }
+        }
+        let cu = self.chain_api_url.trim_ascii();
+        if !cu.is_empty() && !crate::is_valid_http_url(cu, false) {
+            return Err("chain_api_url must be a valid http:// URL or empty");
+        }
+        let au = self.alert_url.trim_ascii();
+        if !au.is_empty() && !crate::is_valid_http_url(au, true) {
+            return Err("alert_url must be a valid http:// or https:// URL");
+        }
+        let ns_set = (0..1440).contains(&self.night_start_mins);
+        let ne_set = (0..1440).contains(&self.night_end_mins);
+        if ns_set != ne_set {
+            return Err("set both night_start and night_end (or clear both for solar)");
+        }
+        if ns_set && self.night_start_mins == self.night_end_mins {
+            return Err("night_start and night_end must differ");
+        }
+        let ms_set = (0..1440).contains(&self.mine_start_mins);
+        let me_set = (0..1440).contains(&self.mine_end_mins);
+        if ms_set != me_set {
+            return Err("set both mine_start and mine_end (or clear both for 24/7)");
+        }
+        if ms_set && self.mine_start_mins == self.mine_end_mins {
+            return Err("mine_start and mine_end must differ");
+        }
+        let nh = self.ntp_host.trim_ascii();
+        if !nh.is_empty() && nh.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return Err("invalid ntp_host (must be printable ASCII hostname/IP)");
+        }
+        Ok(())
     }
 
     /// Serialize config as JSON either for `/api/config` (`masked_web = true`) or NVS flash (`false`).
@@ -731,7 +1385,7 @@ impl MinerConfig {
         };
         write!(
             out,
-            ",\"env_temp_offset\":{:.2},\"env_idle_offset\":{:.2},\"env_temp_limit\":{:.1},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{},\"night_start_mins\":{},\"night_end_mins\":{},\"ota_require_sha256\":{},\"mine_start_mins\":{},\"mine_end_mins\":{},\"dac_chime\":{},\"local_only_chain\":{},\"night_clock\":{},\"st7789\":{},\"ina_shunt_mohm\":{}",
+            ",\"env_temp_offset\":{:.2},\"env_idle_offset\":{:.2},\"env_temp_limit\":{:.1},\"qnh_hpa\":{:.2},\"auto_qnh\":{},\"use_fahrenheit\":{},\"mining_enabled\":{},\"env_auto_cycle\":{},\"env_cycle_secs\":{},\"night_start_mins\":{},\"night_end_mins\":{},\"ota_require_sha256\":{},\"mine_start_mins\":{},\"mine_end_mins\":{},\"dac_chime\":{},\"local_only_chain\":{},\"night_clock\":{},\"st7789\":{},\"bgr_display\":{},\"ina_shunt_mohm\":{},\"clock_12h\":{},\"night_clock_color\":{},\"co2_alert_ppm\":{},\"mold_alert\":{}",
             env_off,
             env_idle_off,
             env_tlim,
@@ -750,7 +1404,12 @@ impl MinerConfig {
             self.local_only_chain,
             self.night_clock,
             self.st7789,
-            self.ina_shunt_mohm.clamp(1, 5000)
+            self.bgr_display,
+            self.ina_shunt_mohm.clamp(1, 5000),
+            self.clock_12h,
+            self.night_clock_color.min(3),
+            self.co2_alert_ppm,
+            self.mold_alert
         )?;
         w_str(out, false, "chain_api_url", &self.chain_api_url)?;
         w_str(out, false, "alert_url", &self.alert_url)?;
@@ -850,7 +1509,7 @@ pub(crate) fn json_val_u16_4(raw: &str) -> Result<[u16; 4], &'static str> {
             return Err("expected 4-element array");
         }
         out[count] = part
-            .trim()
+            .trim_ascii()
             .parse::<u16>()
             .map_err(|_| "invalid u16 element")?;
         count += 1;

@@ -227,7 +227,7 @@ fn json_bool_flex(body: &str, keys: &[&str]) -> Option<bool> {
         return Some(b);
     }
     if let Some(s) = crate::json_str(body, keys)
-        && let Some(b) = crate::parse_bool_flag(s.trim())
+        && let Some(b) = crate::parse_bool_flag(s.trim_ascii())
     {
         return Some(b);
     }
@@ -235,7 +235,7 @@ fn json_bool_flex(body: &str, keys: &[&str]) -> Option<bool> {
 }
 
 fn strip_scheme_and_port<'a>(mut raw: &'a str, schemes: &[&str], strip_path: bool) -> (&'a str, Option<u16>) {
-    raw = raw.trim();
+    raw = raw.trim_ascii();
     for &scheme in schemes {
         if let Some(rest) = crate::strip_prefix_ascii_case(raw, scheme) {
             raw = rest;
@@ -289,7 +289,7 @@ fn scale_255_to_pct(raw: i32, min_pct: u8) -> u8 {
 /// Convert legacy `NerdMiner-Modded` `/config.json` into `(MinerConfig, save_stats_to_nvs)`.
 /// Returns `None` if `body` is not a recognized NerdMiner config object.
 pub fn parse_legacy_config_json(body: &str) -> Option<(MinerConfig, bool)> {
-    if !body.trim_start().starts_with('{') {
+    if !body.trim_ascii_start().starts_with('{') {
         return None;
     }
 
@@ -346,7 +346,7 @@ pub fn parse_legacy_config_json(body: &str) -> Option<(MinerConfig, bool)> {
     }
 
     if let Some(raw_wallet) = crate::json_str(body, &["btcString", "BtcWallet", "wallet", "btcWallet", "btcwallet"]) {
-        let s: String<128> = unescape_json_str(raw_wallet.trim());
+        let s: String<128> = unescape_json_str(raw_wallet.trim_ascii());
         if !s.is_empty() {
             split_user_worker(&mut cfg.wallet, &mut cfg.worker, &s);
         }
@@ -500,7 +500,7 @@ pub fn parse_legacy_config_json(body: &str) -> Option<(MinerConfig, bool)> {
     }
 
     if let Some(mode_s) = crate::json_str(body, &["ledMode", "ledmode", "ledModeName", "mode"]) {
-        let t = mode_s.trim();
+        let t = mode_s.trim_ascii();
         if t == "0" {
             cfg.set_led_mode("off");
         } else if t == "1" || t.eq_ignore_ascii_case("blink") {
@@ -526,7 +526,7 @@ pub fn parse_legacy_config_json(body: &str) -> Option<(MinerConfig, bool)> {
     }
 
     let parsed_color = crate::json_str(body, &["ledColor", "ledColorHex", "ledcolorhex", "ledcolor", "color"])
-        .and_then(|s| parse_named_rgb(s).or_else(|| s.trim().parse::<u32>().ok().map(|v| v & 0x00FF_FFFF)))
+        .and_then(|s| parse_named_rgb(s).or_else(|| s.trim_ascii().parse::<u32>().ok().map(|v| v & 0x00FF_FFFF)))
         .or_else(|| {
             crate::json_u32(body, &["ledColor", "ledcolor", "color"]).map(|v| v & 0x00FF_FFFF)
         });

@@ -1,6 +1,6 @@
 # HTTP API, SSE, Prometheus, MQTT & LAN Protocols
 
-All HTTP endpoints are served on **port `80`** with `Access-Control-Allow-Origin: *` and `HEAD` support. When optional web auth (`auth_enabled: true`) is active, protected endpoints accept:
+All HTTP endpoints are served on **port `80`** with `HEAD` support. Cross-origin CORS headers echo validated private/LAN `Origin` headers (when `Origin` is present on LAN requests) or `Access-Control-Allow-Origin: *` for unauthenticated `GET`s without an origin leak. When optional web auth (`auth_enabled: true`) is active, protected endpoints accept:
 
 - `Authorization: Bearer <password>`
 - `Authorization: Basic <base64(user:password)>`
@@ -31,8 +31,8 @@ All HTTP endpoints are served on **port `80`** with `Access-Control-Allow-Origin
 | `GET` | `/api/status` | No | Full miner + environmental telemetry JSON (`rate_khs`, `rate_1m_khs`, `rate_15m_khs`, `rate_1h_khs`, `hw_khs`, `sw_khs`, shares, `best_diff`, `pool_diff`, `net_diff`, `blocks_found`, `heap_free`, `heap_min_free`, `temp_c`, `wifi_rssi`, `hw_false_hits`, `hw_stalls`, `ota_slot`, `env`, etc.) |
 | `GET` | `/events` | No | Server-Sent Events stream pushing 2 s telemetry frames + share/block events |
 | `GET` | `/api/history` | No | 1-hour rolling hashrate history (`2m`, `15m`, `1h` series) |
-| `GET` | `/metrics` | No | Prometheus text exposition format (`cyd_hashrate_khs`, `cyd_shares_*`, `cyd_heap_*`, `cyd_temp_celsius`, `cyd_env_*`, etc.) |
-| `GET` | `/api/diag` | Optional* | Hardware diagnostics: `hw_loop_tier`, `hw_loop_name`, `hw_false_hits`, `hw_stalls`, `ldr_raw`, `heap_free`, `heap_min_free`, `last_crash`, `sd_present`, `sd_rows`, `sd_bytes`, `i2c_addrs`. Append `?scan=1` (*requires auth if enabled*) to trigger a fresh I²C scan |
+| `GET` | `/metrics` | No | Prometheus text exposition format (`cyd_hashrate_khs`, `cyd_shares_*`, `cyd_heap_*`, `cyd_temp_celsius`, `cyd_env_*` including `cyd_env_tvoc_ppb`, etc.) |
+| `GET` | `/api/diag` | Optional* | Hardware diagnostics: `hw_loop_tier`, `hw_loop_name`, `hw_false_hits`, `hw_stalls`, `ldr_raw`, `heap_free`, `heap_min_free`, `last_crash`, `incidents` (8-slot fault ring), `sd_present`, `sd_rows`, `sd_bytes`, `i2c_addrs`. Append `?scan=1` (*requires auth if enabled*) to trigger a fresh I²C scan |
 | `POST` | `/api/diag/i2c_scan` | Yes | Trigger an on-demand `0x08..=0x77` I²C bus scan and return discovered addresses |
 | `GET` | `/api/logs` | Yes | In-memory UTF-8-safe ring buffer of recent firmware logs |
 | `GET` | `/api/sd/csv` | Yes | Stream `/CYDLOG.CSV` from an attached FAT32 microSD card in 512 B chunks (`text/csv`, `404` if no card, `503` if busy) |
@@ -42,7 +42,7 @@ All HTTP endpoints are served on **port `80`** with `Access-Control-Allow-Origin
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/env` | No | Full environmental snapshot (`sensor`, `addr`, `sda`, `scl`, `temp_c`, `raw_temp_c`, `humidity`, `abs_hum_gm3`, `comfort`, `co2_ppm`, `co2_desc`, `has_lux`, `lux`, `pressure_hpa`, `altitude_m`, `qnh_hpa`, `qnh_synced`, `gas_kohm`, `voc_baseline_kohm`, `iaq`, `iaq_desc`, `dew_point_c`, `trend_3h`, `tendency`, `forecast`, `storm_alert`, daily min/max) |
+| `GET` | `/api/env` | No | Full environmental snapshot (`sensor`, `addr`, `sda`, `scl`, `temp_c`, `raw_temp_c`, `humidity`, `abs_hum_gm3`, `comfort`, `co2_ppm`, `co2_desc`, `has_tvoc`, `tvoc_ppb`, `has_lux`, `lux`, `pressure_hpa`, `altitude_m`, `qnh_hpa`, `qnh_synced`, `gas_kohm`, `voc_baseline_kohm`, `iaq`, `iaq_desc`, `dew_point_c`, `trend_3h`, `tendency`, `forecast`, `storm_alert`, daily min/max) |
 | `GET` | `/api/env/history` | No | Chronological 48-slot (24-hour) temperature & barometric pressure arrays |
 | `GET` | `/api/sensor` or `/api/temp` | No | Wotcha `ambient_manager.js`-compatible ambient sensor JSON (keyed by ESP32 MAC `device_id`) |
 | `POST` | `/api/env/qnh` | Yes | Sync QNH from Open-Meteo (`{}`) or set manual QNH (`{"qnh_hpa": 1013.25}`) |
@@ -58,6 +58,7 @@ All HTTP endpoints are served on **port `80`** with `Access-Control-Allow-Origin
 | `POST` | `/api/preview` | Yes | Live transient preview without flash write (`{"brightness": 50, "accent": "#00d4ff"}`) |
 | `POST` | `/api/identify` | Yes | Trigger 10-second RGB LED strobe & on-screen locator banner |
 | `POST` | `/api/pools/test` | Yes | Live Stratum probe (`{"host": "stratum+ssl://...", "port": 3333, "wallet": "...", "worker": "..."}`) returning `latency_ms`, `stratum_ok`, `auth_ok`, `en2_size` |
+| `POST` | `/api/pool/switch` | Yes | Immediately switch active pool profile (`{"target": "primary" | "backup"}`; returns `400` if `"backup"` is requested with no backup pool configured) |
 | `GET` / `POST` | `/api/wifi/scan` | POST: Yes | Return cached Wi-Fi scan results (`GET`) or trigger a fresh scan (`POST`) |
 | `POST` | `/api/alert/test` | Yes | Send a test notification to the configured `alert_url` webhook (`ntfy.sh` / Discord) |
 | `POST` | `/api/touch/calibrate` | Yes | Start interactive 2-point `XPT2046` touch calibration on the CYD screen |
@@ -71,7 +72,7 @@ All HTTP endpoints are served on **port `80`** with `Access-Control-Allow-Origin
 | --- | --- | --- | --- |
 | `GET` | `/api/system/update` | No | Dual-OTA status: `version`, `slot`, `altSlot`, `altValid`, `altVersion`, `altDate`, `otaActive`, `otaProgressPct`, `authEnabled`, `hmacRequired` |
 | `POST` | `/update` | Yes | Stream multipart or raw ESP32 `.bin` to inactive OTA slot. Supports `Expect: 100-continue`, optional `X-Firmware-Sha256: <64 hex>`, and `X-Firmware-Sig: <64 hex>` (HMAC-SHA256 using `ota_hmac_key`). Always verifies ESP-IDF header + appended 32-byte image SHA-256 before activating |
-| `POST` | `/api/ota_url` | Yes | Pull `.bin` over HTTP/HTTPS (`{"url": "...", "sha256": "...", "sig": "..."}`) with redirect handling (`301`/`302`/`307`/`308`) and resumable `Range` retries |
+| `POST` | `/api/ota_url` | Yes | Async URL OTA pull (`{"url": "...", "sha256": "...", "sig": "..."}`): returns **`202 Accepted`** immediately so the HTTP slot stays free while `ota_url_worker_task` downloads with redirect handling (`301`/`302`/`307`/`308`), atomic sector-0-last writing, and resumable `Range` retries. Poll `GET /api/system/update` for `otaActive` / `otaProgressPct` |
 | `POST` | `/api/ota/rollback` | Yes | Verify the inactive OTA partition's ESP-IDF header, XOR checksum, and appended SHA-256, then switch boot slot and reboot |
 
 ---
@@ -88,6 +89,8 @@ When `mqtt_host` is configured (default port `1883` for plain TCP, or prefix wit
   - `identify` — 10 s RGB strobe + locator
   - `screen_on` / `screen_off` — display power toggle
   - `mining:true` / `mining:false` — pause/resume mining
+  - `night_clock:true` / `night_clock:false` — toggle Night Clock mode (also exposed as a Home Assistant `switch` entity)
+  - `pool:primary` / `pool:backup` — switch active Stratum pool profile
   - `brightness:<1-100>` — set manual brightness
   - `reboot` — clean device reboot
 
@@ -97,7 +100,7 @@ When `mqtt_host` is configured (default port `1883` for plain TCP, or prefix wit
 
 Configure `alert_url` with either an **`ntfy.sh`** topic URL (e.g. `https://ntfy.sh/my-miners`) or a **Discord webhook URL** (up to 160 chars).
 
-- Events: `BLOCK FOUND!` (`ntfy.sh` `Priority: urgent`, `Tags: trophy`), `STORM DROP`, `pool_failover`, `pool_disconnected` (`> 5 min`), `thermal_throttle`, `hw_stall`, and `POST /api/alert/test`.
+- Events: `BLOCK FOUND!` (`ntfy.sh` `Priority: urgent`, `Tags: trophy`), `STORM DROP`, `CO2 ALERT` (`co2_alert_ppm`), `MOLD RISK` (`mold_alert`), `pool_failover`, `pool_disconnected` (`> 5 min`), `thermal_throttle`, `hw_stall`, and `POST /api/alert/test`.
 
 ---
 

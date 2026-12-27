@@ -171,7 +171,155 @@ pub fn init_logger(level: LevelFilter) {
     }
 }
 
-/// Copy complete buffered log lines into `out`.
+/// Copy complete buffered log lines into `out` (fast memory writer, e.g. HTTP `/api/logs`).
 pub fn read_logs(out: &mut dyn Write) {
     critical_section::with(|cs| LOG_RING.borrow(cs).borrow().append_utf8_to(out));
+}
+
+/// Stream buffered log lines in 128-byte snapshots outside the critical section so slow sinks
+/// (like 115,200 baud UART in `cli.rs`) never mask interrupts or stall Core 1/Wi-Fi ISRs.
+pub fn read_logs_chunked(mut emit: impl FnMut(&str)) {
+    let mut snap = [0u8; 128];
+    let mut cursor = 0usize;
+    let mut skip_done = false;
+    loop {
+        let (n, done) = critical_section::with(|cs| {
+            let ring = LOG_RING.borrow(cs).borrow();
+            if ring.len == 0 {
+                return (0, true);
+            }
+            let first_len = ring.len.min(RING_CAP - ring.head);
+            let s1 = &ring.buf[ring.head..ring.head + first_len];
+            let s2 = &ring.buf[..ring.len - first_len];
+            if !skip_done {
+                skip_done = true;
+                if ring.len == RING_CAP {
+                    cursor = s1
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|nl| nl + 1)
+                        .or_else(|| s2.iter().position(|&b| b == b'\n').map(|nl| s1.len() + nl + 1))
+                        .unwrap_or(0);
+                }
+            }
+            if cursor >= ring.len {
+                return (0, true);
+            }
+            let avail = ring.len - cursor;
+            let want = avail.min(snap.len());
+            for (i, dst) in snap[..want].iter_mut().enumerate() {
+                let idx = cursor + i;
+                *dst = if idx < s1.len() { s1[idx] } else { s2[idx - s1.len()] };
+            }
+            // Trim trailing incomplete UTF-8 lead bytes so we never split a multi-byte char across chunks
+            let mut take = want;
+            if take == snap.len() && cursor + take < ring.len {
+                let mut back = 0usize;
+                while back < 3 && back < take && (snap[take - 1 - back] & 0xC0) == 0x80 {
+                    back += 1;
+                }
+                if back < take {
+                    let lead = snap[take - 1 - back];
+                    let expected = if lead < 0x80 {
+                        1
+                    } else if (lead & 0xE0) == 0xC0 {
+                        2
+                    } else if (lead & 0xF0) == 0xE0 {
+                        3
+                    } else if (lead & 0xF8) == 0xF0 {
+                        4
+                    } else {
+                        1
+                    };
+                    if back + 1 < expected {
+                        take -= back + 1;
+                    }
+                }
+            }
+            if take == 0 {
+                take = want;
+            }
+            cursor += take;
+            (take, cursor >= ring.len)
+        });
+        if n > 0 {
+            for chunk in snap[..n].utf8_chunks() {
+                if !chunk.valid().is_empty() {
+                    emit(chunk.valid());
+                }
+                if !chunk.invalid().is_empty() {
+                    emit("\u{FFFD}");
+                }
+            }
+        }
+        if done || n == 0 {
+            break;
+        }
+    }
+}
+
+/// Compact 8-entry in-memory incident ring (pool failovers, Wi-Fi drops, HW stalls) for `/api/diag`.
+#[derive(Clone)]
+struct Incident {
+    uptime_s: u32,
+    tag: String<24>,
+}
+
+struct IncidentRing {
+    items: [Option<Incident>; 8],
+    next: usize,
+    count: usize,
+}
+
+impl IncidentRing {
+    const fn new() -> Self {
+        Self {
+            items: [const { None }; 8],
+            next: 0,
+            count: 0,
+        }
+    }
+}
+
+static INCIDENTS: CsMutex<RefCell<IncidentRing>> = CsMutex::new(RefCell::new(IncidentRing::new()));
+
+pub fn record_incident(uptime_s: u32, tag: &str) {
+    let entry = Incident {
+        uptime_s,
+        tag: crate::hstr(tag),
+    };
+    critical_section::with(|cs| {
+        let mut r = INCIDENTS.borrow(cs).borrow_mut();
+        let idx = r.next % 8;
+        r.items[idx] = Some(entry);
+        r.next = (idx + 1) % 8;
+        if r.count < 8 {
+            r.count += 1;
+        }
+    });
+}
+
+pub fn write_incidents_json(out: &mut dyn Write) {
+    let mut tmp: [Option<Incident>; 8] = [const { None }; 8];
+    let n = critical_section::with(|cs| {
+        let r = INCIDENTS.borrow(cs).borrow();
+        let cnt = r.count.min(8);
+        let start = if cnt < 8 { 0 } else { r.next % 8 };
+        for i in 0..cnt {
+            tmp[i] = r.items[(start + i) % 8].clone();
+        }
+        cnt
+    });
+    let _ = out.write_char('[');
+    for (i, item) in tmp.iter().take(n).enumerate() {
+        if let Some(inc) = item {
+            if i > 0 {
+                let _ = out.write_char(',');
+            }
+            let _ = write!(out, "{{\"up\":{},\"tag\":", inc.uptime_s);
+            let _ = crate::write_json_str(out, &inc.tag);
+            let _ = out.write_char('}');
+        }
+    }
+    let _ = out.write_char(']');
 }

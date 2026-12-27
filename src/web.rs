@@ -9,10 +9,7 @@
 //! - `POST /api/identify` 10s RGB LED strobe + screen wake
 
 use alloc::boxed::Box;
-use crate::config::{
-    MinerConfig, json_val_bool, json_val_f32, json_val_num, json_val_str, json_val_u16_4,
-    set_str_bounded,
-};
+use crate::config::MinerConfig;
 use crate::write_json_str;
 use core::cell::RefCell;
 use core::fmt::Write;
@@ -167,6 +164,7 @@ pub struct WebTelemetry {
     pub reset_reason: &'static str,
     pub auth_enabled: bool,
     pub night_dim_cfg: bool,
+    pub night_clock_cfg: bool,
     pub hw_false_hits: u32,
     pub pool_luck_pct: u16,
     pub env: crate::env::EnvSnapshot,
@@ -218,268 +216,8 @@ impl Default for HistorySnapshot {
     }
 }
 
-#[derive(Default)]
-pub struct ConfigPatch {
-    pub ssid: Option<String<32>>,
-    pub wifi_pw: Option<String<64>>,
-    pub pool_host: Option<String<64>>,
-    pub pool_port: Option<u16>,
-    pub wallet: Option<String<96>>,
-    pub worker: Option<String<24>>,
-    pub stratum_user: Option<String<128>>,
-    pub pool_pw: Option<String<32>>,
-    pub pool_suggest_diff: Option<u32>,
-    pub pool_extranonce_sub: Option<bool>,
-    pub backup_pool_host: Option<String<64>>,
-    pub backup_pool_port: Option<u16>,
-    pub backup_wallet: Option<String<96>>,
-    pub backup_worker: Option<String<24>>,
-    pub fallback_stratum_user: Option<String<128>>,
-    pub backup_pool_pw: Option<String<32>>,
-    pub backup_suggest_diff: Option<u32>,
-    pub backup_extranonce_sub: Option<bool>,
-    pub tz_offset_mins: Option<i16>,
-    pub screen_timeout_mins: Option<u8>,
-    pub led_enabled: Option<bool>,
-    pub mqtt_host: Option<String<64>>,
-    pub mqtt_port: Option<u16>,
-    pub mqtt_topic: Option<String<40>>,
-    pub currency: Option<String<8>>,
-    pub accent_rgb: Option<u32>,
-    pub accent: Option<String<12>>,
-    pub auto_brightness: Option<bool>,
-    pub brightness: Option<u8>,
-    pub coin: Option<String<8>>,
-    pub flip_display: Option<bool>,
-    pub invert_colors: Option<bool>,
-    pub timezone: Option<String<48>>,
-    pub night_dim: Option<bool>,
-    pub night_brightness: Option<u8>,
-    pub night_fade_mins: Option<u8>,
-    pub latitude: Option<f32>,
-    pub longitude: Option<f32>,
-    pub city: Option<String<24>>,
-    pub hostname: Option<String<24>>,
-    pub mqtt_enabled: Option<bool>,
-    pub mqtt_user: Option<String<32>>,
-    pub mqtt_pass: Option<String<64>>,
-    pub led_mode: Option<String<12>>,
-    pub led_color: Option<u32>,
-    pub led_brightness: Option<u8>,
-    pub led_screen_off: Option<bool>,
-    pub temp_limit: Option<u8>,
-    pub touch_cal: Option<[u16; 4]>,
-    pub temp_offset: Option<i8>,
-    pub static_ip: Option<String<16>>,
-    pub static_gw: Option<String<16>>,
-    pub static_mask: Option<String<16>>,
-    pub static_dns: Option<String<16>>,
-    pub auth_enabled: Option<bool>,
-    pub auth_pass: Option<String<32>>,
-    pub env_temp_offset: Option<f32>,
-    pub env_idle_offset: Option<f32>,
-    pub env_temp_limit: Option<f32>,
-    pub qnh_hpa: Option<f32>,
-    pub auto_qnh: Option<bool>,
-    pub use_fahrenheit: Option<bool>,
-    pub mining_enabled: Option<bool>,
-    pub env_auto_cycle: Option<bool>,
-    pub env_cycle_secs: Option<u16>,
-    pub chain_api_url: Option<String<96>>,
-    pub alert_url: Option<String<160>>,
-    pub night_start_mins: Option<i16>,
-    pub night_end_mins: Option<i16>,
-    pub ota_require_sha256: Option<bool>,
-    pub mine_start_mins: Option<i16>,
-    pub mine_end_mins: Option<i16>,
-    pub ntp_host: Option<String<48>>,
-    pub ota_hmac_key: Option<String<32>>,
-    pub dac_chime: Option<bool>,
-    pub local_only_chain: Option<bool>,
-    pub night_clock: Option<bool>,
-    pub st7789: Option<bool>,
-    pub ina_shunt_mohm: Option<u16>,
-}
-
-impl ConfigPatch {
-    /// Parse JSON directly into a heap-allocated `Box<ConfigPatch>` without `serde` or stack bloat.
-    pub fn from_json(body: &str) -> Result<Box<Self>, &'static str> {
-        let mut p: Box<Self> = Box::default();
-        crate::walk_json_object(body, |key, raw| {
-            if raw == "null" {
-                return Ok(());
-            }
-            match key {
-                "ssid" => p.ssid = Some(json_val_str(raw, true)?),
-                "wifi_pw" => p.wifi_pw = Some(json_val_str(raw, true)?),
-                "pool_host" | "stratumURL" => p.pool_host = Some(json_val_str(raw, true)?),
-                "pool_port" | "stratumPort" => p.pool_port = Some(json_val_num(raw)?),
-                "wallet" => p.wallet = Some(json_val_str(raw, true)?),
-                "worker" => p.worker = Some(json_val_str(raw, true)?),
-                "stratumUser" | "stratum_user" => {
-                    p.stratum_user = Some(json_val_str(raw, true)?)
-                }
-                "pool_pw" | "stratumPassword" => p.pool_pw = Some(json_val_str(raw, true)?),
-                "pool_suggest_diff" | "stratumSuggestedDifficulty" => {
-                    p.pool_suggest_diff = Some(json_val_num(raw)?)
-                }
-                "pool_extranonce_sub" | "stratumExtranonceSubscribe" => {
-                    p.pool_extranonce_sub = Some(json_val_bool(raw)?)
-                }
-                "backup_pool_host" | "fallbackStratumURL" => {
-                    p.backup_pool_host = Some(json_val_str(raw, true)?)
-                }
-                "backup_pool_port" | "fallbackStratumPort" => {
-                    p.backup_pool_port = Some(json_val_num(raw)?)
-                }
-                "backup_wallet" => p.backup_wallet = Some(json_val_str(raw, true)?),
-                "backup_worker" => p.backup_worker = Some(json_val_str(raw, true)?),
-                "fallbackStratumUser" | "fallback_stratum_user" => {
-                    p.fallback_stratum_user = Some(json_val_str(raw, true)?)
-                }
-                "backup_pool_pw" | "fallbackStratumPassword" => {
-                    p.backup_pool_pw = Some(json_val_str(raw, true)?)
-                }
-                "backup_suggest_diff" | "fallbackStratumSuggestedDifficulty" => {
-                    p.backup_suggest_diff = Some(json_val_num(raw)?)
-                }
-                "backup_extranonce_sub" | "fallbackStratumExtranonceSubscribe" => {
-                    p.backup_extranonce_sub = Some(json_val_bool(raw)?)
-                }
-                "tz_offset_mins" => p.tz_offset_mins = Some(json_val_num(raw)?),
-                "screen_timeout_mins" => p.screen_timeout_mins = Some(json_val_num(raw)?),
-                "led_enabled" => p.led_enabled = Some(json_val_bool(raw)?),
-                "mqtt_host" => p.mqtt_host = Some(json_val_str(raw, true)?),
-                "mqtt_port" => p.mqtt_port = Some(json_val_num(raw)?),
-                "mqtt_topic" => p.mqtt_topic = Some(json_val_str(raw, true)?),
-                "currency" => p.currency = Some(json_val_str(raw, true)?),
-                "accent_rgb" => p.accent_rgb = Some(json_val_num(raw)?),
-                "accent" => p.accent = Some(json_val_str(raw, true)?),
-                "auto_brightness" => p.auto_brightness = Some(json_val_bool(raw)?),
-                "brightness" => p.brightness = Some(json_val_num(raw)?),
-                "coin" => p.coin = Some(json_val_str(raw, true)?),
-                "flip_display" | "flipDisplay" => p.flip_display = Some(json_val_bool(raw)?),
-                "invert_colors" | "invertColors" => {
-                    p.invert_colors = Some(json_val_bool(raw)?)
-                }
-                "timezone" => p.timezone = Some(json_val_str(raw, true)?),
-                "night_dim" | "nightDim" => p.night_dim = Some(json_val_bool(raw)?),
-                "night_brightness" | "nightBrightness" => {
-                    p.night_brightness = Some(json_val_num(raw)?)
-                }
-                "night_fade_mins" | "nightFade" => p.night_fade_mins = Some(json_val_num(raw)?),
-                "latitude" => p.latitude = Some(json_val_f32(raw)?),
-                "longitude" => p.longitude = Some(json_val_f32(raw)?),
-                "city" => p.city = Some(json_val_str(raw, true)?),
-                "hostname" => p.hostname = Some(json_val_str(raw, true)?),
-                "mqtt_enabled" | "mqttEnabled" => p.mqtt_enabled = Some(json_val_bool(raw)?),
-                "mqtt_user" | "mqttUser" => p.mqtt_user = Some(json_val_str(raw, true)?),
-                "mqtt_pass" | "mqttPass" => p.mqtt_pass = Some(json_val_str(raw, true)?),
-                "led_mode" | "ledMode" => p.led_mode = Some(json_val_str(raw, true)?),
-                "led_color" | "ledColor" => {
-                    p.led_color = if raw.starts_with('"') {
-                        let s: String<12> = json_val_str(raw, true)?;
-                        Some(crate::parse_hex_rgb(&s).ok_or("invalid led_color hex")?)
-                    } else {
-                        Some(json_val_num(raw)?)
-                    };
-                }
-                "led_brightness" | "ledBrightness" => {
-                    p.led_brightness = Some(json_val_num(raw)?)
-                }
-                "led_screen_off" | "ledScreenOff" => {
-                    p.led_screen_off = Some(json_val_bool(raw)?)
-                }
-                "temp_limit" | "tempLimit" => p.temp_limit = Some(json_val_num(raw)?),
-                "touch_cal" => p.touch_cal = Some(json_val_u16_4(raw)?),
-                "temp_offset" | "tempOffset" => p.temp_offset = Some(json_val_num(raw)?),
-                "static_ip" => p.static_ip = Some(json_val_str(raw, true)?),
-                "static_gw" => p.static_gw = Some(json_val_str(raw, true)?),
-                "static_mask" => p.static_mask = Some(json_val_str(raw, true)?),
-                "static_dns" => p.static_dns = Some(json_val_str(raw, true)?),
-                "auth_enabled" => p.auth_enabled = Some(json_val_bool(raw)?),
-                "auth_pass" => p.auth_pass = Some(json_val_str(raw, true)?),
-                "env_temp_offset" | "temp_offset_c" => p.env_temp_offset = Some(json_val_f32(raw)?),
-                "env_idle_offset" => p.env_idle_offset = Some(json_val_f32(raw)?),
-                "env_temp_limit" => p.env_temp_limit = Some(json_val_f32(raw)?),
-                "qnh_hpa" | "sealevel_hpa" => p.qnh_hpa = Some(json_val_f32(raw)?),
-                "auto_qnh" => p.auto_qnh = Some(json_val_bool(raw)?),
-                "use_fahrenheit" => p.use_fahrenheit = Some(json_val_bool(raw)?),
-                "mining_enabled" => p.mining_enabled = Some(json_val_bool(raw)?),
-                "env_auto_cycle" | "auto_cycle" => p.env_auto_cycle = Some(json_val_bool(raw)?),
-                "env_cycle_secs" | "cycle_sec" => p.env_cycle_secs = Some(json_val_num(raw)?),
-                "chain_api_url" | "chainApiUrl" => {
-                    p.chain_api_url = Some(json_val_str(raw, true)?)
-                }
-                "alert_url" | "alertUrl" => p.alert_url = Some(json_val_str(raw, true)?),
-                "night_start_mins" => p.night_start_mins = Some(json_val_num(raw)?),
-                "night_end_mins" => p.night_end_mins = Some(json_val_num(raw)?),
-                "night_start" | "nightStart" => {
-                    let s: String<8> = json_val_str(raw, true)?;
-                    p.night_start_mins = if s.trim().is_empty() {
-                        Some(-1)
-                    } else {
-                        Some(crate::time::parse_hhmm_mins(&s).ok_or("invalid night_start HH:MM")?)
-                    };
-                }
-                "night_end" | "nightEnd" => {
-                    let s: String<8> = json_val_str(raw, true)?;
-                    p.night_end_mins = if s.trim().is_empty() {
-                        Some(-1)
-                    } else {
-                        Some(crate::time::parse_hhmm_mins(&s).ok_or("invalid night_end HH:MM")?)
-                    };
-                }
-                "ota_require_sha256" | "otaRequireSha256" => {
-                    p.ota_require_sha256 = Some(json_val_bool(raw)?)
-                }
-                "mine_start_mins" => p.mine_start_mins = Some(json_val_num(raw)?),
-                "mine_end_mins" => p.mine_end_mins = Some(json_val_num(raw)?),
-                "mine_start" | "mineStart" => {
-                    let s: String<8> = json_val_str(raw, true)?;
-                    p.mine_start_mins = if s.trim().is_empty() {
-                        Some(-1)
-                    } else {
-                        Some(crate::time::parse_hhmm_mins(&s).ok_or("invalid mine_start HH:MM")?)
-                    };
-                }
-                "mine_end" | "mineEnd" => {
-                    let s: String<8> = json_val_str(raw, true)?;
-                    p.mine_end_mins = if s.trim().is_empty() {
-                        Some(-1)
-                    } else {
-                        Some(crate::time::parse_hhmm_mins(&s).ok_or("invalid mine_end HH:MM")?)
-                    };
-                }
-                "ntp_host" | "ntpHost" => p.ntp_host = Some(json_val_str(raw, true)?),
-                "ota_hmac_key" | "otaHmacKey" => p.ota_hmac_key = Some(json_val_str(raw, true)?),
-                "dac_chime" | "dacChime" => p.dac_chime = Some(json_val_bool(raw)?),
-                "local_only_chain" | "localOnlyChain" => {
-                    p.local_only_chain = Some(json_val_bool(raw)?)
-                }
-                "night_clock" | "nightClock" => p.night_clock = Some(json_val_bool(raw)?),
-                "st7789" | "st7789Display" => p.st7789 = Some(json_val_bool(raw)?),
-                "ina_shunt_mohm" | "inaShuntMohm" => {
-                    p.ina_shunt_mohm = Some(json_val_num::<u16>(raw)?.clamp(1, 5000))
-                }
-                _ => {}
-            }
-            Ok(())
-        })?;
-        Ok(p)
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct PatchApplied {
-    pub any: bool,
-    pub wifi: bool,
-    pub ip: bool,
-    pub pool: bool,
-}
-
 pub enum WebAction {
-    UpdateConfig(Box<ConfigPatch>),
+    UpdateConfig(Box<str>),
     Preview(PreviewPatch),
     SetScreen(bool),
     Identify,
@@ -487,6 +225,7 @@ pub enum WebAction {
     SyncQnh,
     ResetEnvExtremes,
     ResetStats,
+    SwitchPool(u8),
     TestAlert,
     Reboot,
     FactoryReset,
@@ -501,6 +240,19 @@ struct PoolTestGuard;
 impl Drop for PoolTestGuard {
     fn drop(&mut self) {
         POOL_TEST_BUSY.store(false, Ordering::Release);
+    }
+}
+
+struct SdStreamGuard;
+impl SdStreamGuard {
+    fn enter() -> Self {
+        crate::sdlog::SD_STREAM_ACTIVE.store(true, Ordering::Release);
+        Self
+    }
+}
+impl Drop for SdStreamGuard {
+    fn drop(&mut self) {
+        crate::sdlog::SD_STREAM_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -527,7 +279,7 @@ pub struct PreviewPatch {
 }
 
 fn parse_preview_patch(body: &str) -> Option<PreviewPatch> {
-    if !body.trim_start().starts_with('{') {
+    if !body.trim_ascii_start().starts_with('{') {
         return None;
     }
     Some(PreviewPatch {
@@ -737,571 +489,18 @@ pub fn format_config_json(cfg: &MinerConfig, out: &mut dyn Write) {
     let _ = cfg.write_json(true, out);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_pool_patch(
-    host: &mut String<64>,
-    port: &mut u16,
-    wallet: &mut String<96>,
-    worker: &mut String<24>,
-    pw: &mut String<32>,
-    suggest_diff: &mut u32,
-    extranonce_sub: &mut bool,
-    p_host: &Option<String<64>>,
-    p_port: Option<u16>,
-    p_combined: &Option<String<128>>,
-    p_wallet: &Option<String<96>>,
-    p_worker: &Option<String<24>>,
-    p_pw: &Option<String<32>>,
-    p_suggest_diff: Option<u32>,
-    p_extranonce_sub: Option<bool>,
-) -> bool {
-    let mut changed = false;
-    if let Some(v) = p_host {
-        changed |= set_str_bounded(host, v.trim());
-    }
-    if let Some(v) = p_port
-        && *port != v
-    {
-        *port = v;
-        changed = true;
-    }
-    if let Some(v) = p_combined {
-        changed |= crate::config::split_user_worker(wallet, worker, v);
-    }
-    if let Some(v) = p_wallet {
-        changed |= set_str_bounded(wallet, v);
-    }
-    if let Some(v) = p_worker {
-        changed |= set_str_bounded(worker, v);
-    }
-    if let Some(v) = p_pw
-        && v.as_str() != "********"
-    {
-        changed |= set_str_bounded(pw, v);
-    }
-    if let Some(v) = p_suggest_diff {
-        if *suggest_diff != v {
-            *suggest_diff = v;
-            changed = true;
-        }
-    }
-    if let Some(v) = p_extranonce_sub {
-        if *extranonce_sub != v {
-            *extranonce_sub = v;
-            changed = true;
-        }
-    }
-    changed
-}
-
-pub fn validate_config_patch(patch: &ConfigPatch, cur: &MinerConfig) -> Result<(), &'static str> {
-    for (port, label) in [
-        (patch.pool_port, "pool_port must be 1..=65535"),
-        (patch.backup_pool_port, "backup_pool_port must be 1..=65535"),
-        (patch.mqtt_port, "mqtt_port must be 1..=65535"),
-    ] {
-        if port == Some(0) {
-            return Err(label);
-        }
-    }
-
-    let next_auth = patch.auth_enabled.unwrap_or(cur.auth_enabled);
-    if next_auth {
-        let next_pass = match patch.auth_pass.as_deref() {
-            Some("********") | None => cur.auth_pass.as_str(),
-            Some(p) => p,
-        };
-        if next_pass.trim().is_empty() {
-            return Err("auth_enabled requires a non-empty auth_pass");
-        }
-    }
-
-    for (val, is_mask) in [
-        (&patch.static_ip, false),
-        (&patch.static_gw, false),
-        (&patch.static_dns, false),
-        (&patch.static_mask, true),
-    ] {
-        if let Some(v) = val {
-            let t = v.trim();
-            if !t.is_empty() {
-                if is_mask {
-                    if crate::mask_to_prefix(t).is_none() {
-                        return Err("invalid static_mask (use e.g. 255.255.255.0 or /24)");
-                    }
-                } else if !crate::is_valid_ipv4(t) {
-                    return Err("invalid static IPv4 address");
-                }
-            }
-        }
-    }
-
-    let eff_ip = patch.static_ip.as_deref().unwrap_or(cur.static_ip.as_str()).trim();
-    let eff_gw = patch.static_gw.as_deref().unwrap_or(cur.static_gw.as_str()).trim();
-    let eff_mk = patch.static_mask.as_deref().unwrap_or(cur.static_mask.as_str()).trim();
-    let eff_dns = patch.static_dns.as_deref().unwrap_or(cur.static_dns.as_str()).trim();
-    if !eff_dns.is_empty() && (eff_dns == "0.0.0.0" || eff_dns.starts_with("127.")) {
-        return Err("invalid static_dns address");
-    }
-    if let Some(ref pw) = patch.wifi_pw
-        && pw.as_str() != "********"
-        && !crate::config::is_valid_wifi_pw(pw)
-    {
-        return Err("wifi_pw must be empty (open) or 8..=64 chars");
-    }
-    if !eff_ip.is_empty() {
-        if eff_ip == "0.0.0.0" || eff_ip.starts_with("127.") {
-            return Err("invalid static_ip host address");
-        }
-        if eff_gw.is_empty() || eff_gw == "0.0.0.0" || eff_gw.starts_with("127.") {
-            return Err("static_gw required when static_ip is set");
-        }
-        if eff_mk.is_empty()
-            || crate::mask_to_prefix(eff_mk).is_none_or(|p| p == 0 || p > 30)
-        {
-            return Err("static_mask must be /1../30 when static_ip is set");
-        }
-    }
-    if let Some(ref u) = patch.chain_api_url {
-        let t = u.trim();
-        if !t.is_empty() && !crate::https::parse_http_url(t).is_ok_and(|p| !p.is_tls) {
-            return Err("chain_api_url must be a valid http:// URL or empty");
-        }
-    }
-    if let Some(ref u) = patch.alert_url {
-        let t = u.trim();
-        if !t.is_empty() && crate::https::parse_http_url(t).is_err() {
-            return Err("alert_url must be a valid http:// or https:// URL");
-        }
-    }
-    let eff_ns = patch.night_start_mins.unwrap_or(cur.night_start_mins);
-    let eff_ne = patch.night_end_mins.unwrap_or(cur.night_end_mins);
-    let ns_set = (0..1440).contains(&eff_ns);
-    let ne_set = (0..1440).contains(&eff_ne);
-    if ns_set != ne_set {
-        return Err("set both night_start and night_end (or clear both for solar)");
-    }
-    if ns_set && eff_ns == eff_ne {
-        return Err("night_start and night_end must differ");
-    }
-    let eff_ms = patch.mine_start_mins.unwrap_or(cur.mine_start_mins);
-    let eff_me = patch.mine_end_mins.unwrap_or(cur.mine_end_mins);
-    let ms_set = (0..1440).contains(&eff_ms);
-    let me_set = (0..1440).contains(&eff_me);
-    if ms_set != me_set {
-        return Err("set both mine_start and mine_end (or clear both for 24/7)");
-    }
-    if ms_set && eff_ms == eff_me {
-        return Err("mine_start and mine_end must differ");
-    }
-    if let Some(ref h) = patch.ntp_host {
-        let t = h.trim();
-        if !t.is_empty() && t.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
-            return Err("invalid ntp_host (must be printable ASCII hostname/IP)");
-        }
-    }
-    Ok(())
-}
-
-fn patch_changes_network(patch: &ConfigPatch, cur: &MinerConfig) -> bool {
-    let ip_diff = |opt: &Option<String<16>>, cur_s: &str| {
-        opt.as_ref().is_some_and(|v| v.trim() != cur_s)
-    };
-    patch.ssid.as_ref().is_some_and(|v| v.as_str() != cur.ssid.as_str())
-        || patch
-            .wifi_pw
-            .as_ref()
-            .is_some_and(|v| v.as_str() != "********" && v.as_str() != cur.wifi_pw.as_str())
-        || ip_diff(&patch.static_ip, cur.static_ip.as_str())
-        || ip_diff(&patch.static_gw, cur.static_gw.as_str())
-        || ip_diff(&patch.static_mask, cur.static_mask.as_str())
-        || ip_diff(&patch.static_dns, cur.static_dns.as_str())
-}
-
-/// Apply `patch` to `cfg`, returning granular change flags (`any` prevents no-op flash writes).
-pub fn apply_config_patch(cfg: &mut MinerConfig, patch: &ConfigPatch) -> PatchApplied {
-    let mut res = PatchApplied::default();
-    let set_u8 = |dst: &mut u8, val: u8, any: &mut bool| {
-        if *dst != val {
-            *dst = val;
-            *any = true;
-        }
-    };
-    let set_bool = |dst: &mut bool, val: bool, any: &mut bool| {
-        if *dst != val {
-            *dst = val;
-            *any = true;
-        }
-    };
-
-    if let Some(ref v) = patch.ssid
-        && set_str_bounded(&mut cfg.ssid, v)
-    {
-        res.wifi = true;
-        res.any = true;
-    }
-    if let Some(ref v) = patch.wifi_pw
-        && v.as_str() != "********"
-        && set_str_bounded(&mut cfg.wifi_pw, v)
-    {
-        res.wifi = true;
-        res.any = true;
-    }
-    res.pool |= apply_pool_patch(
-        &mut cfg.pool_host,
-        &mut cfg.pool_port,
-        &mut cfg.wallet,
-        &mut cfg.worker,
-        &mut cfg.pool_pw,
-        &mut cfg.pool_suggest_diff,
-        &mut cfg.pool_extranonce_sub,
-        &patch.pool_host,
-        patch.pool_port,
-        &patch.stratum_user,
-        &patch.wallet,
-        &patch.worker,
-        &patch.pool_pw,
-        patch.pool_suggest_diff,
-        patch.pool_extranonce_sub,
-    );
-    res.pool |= apply_pool_patch(
-        &mut cfg.backup_pool_host,
-        &mut cfg.backup_pool_port,
-        &mut cfg.backup_wallet,
-        &mut cfg.backup_worker,
-        &mut cfg.backup_pool_pw,
-        &mut cfg.backup_suggest_diff,
-        &mut cfg.backup_extranonce_sub,
-        &patch.backup_pool_host,
-        patch.backup_pool_port,
-        &patch.fallback_stratum_user,
-        &patch.backup_wallet,
-        &patch.backup_worker,
-        &patch.backup_pool_pw,
-        patch.backup_suggest_diff,
-        patch.backup_extranonce_sub,
-    );
-    res.any |= res.pool;
-
-    if let Some(v) = patch.tz_offset_mins {
-        let clamped = v.clamp(-720, 840);
-        if cfg.tz_offset_mins != clamped {
-            cfg.tz_offset_mins = clamped;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.screen_timeout_mins {
-        set_u8(&mut cfg.screen_timeout_mins, v, &mut res.any);
-    }
-    if let Some(v) = patch.led_enabled {
-        set_bool(&mut cfg.led_enabled, v, &mut res.any);
-        if patch.led_mode.is_none() {
-            if !v && cfg.led_mode.as_str() != "off" {
-                res.any |= cfg.set_led_mode("off");
-            } else if v && cfg.led_mode.as_str() == "off" {
-                res.any |= cfg.set_led_mode("status");
-            }
-        }
-    }
-    if let Some(ref v) = patch.mqtt_host {
-        res.any |= set_str_bounded(&mut cfg.mqtt_host, v.trim());
-    }
-    if let Some(v) = patch.mqtt_port
-        && cfg.mqtt_port != v
-    {
-        cfg.mqtt_port = v;
-        res.any = true;
-    }
-    if let Some(ref v) = patch.mqtt_topic {
-        let clean = MinerConfig::sanitize_mqtt_topic(v);
-        res.any |= set_str_bounded(&mut cfg.mqtt_topic, &clean);
-    }
-    if let Some(ref v) = patch.currency {
-        let prev = cfg.currency.clone();
-        if cfg.set_currency(v) && cfg.currency != prev {
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.accent_rgb {
-        let c = v & 0x00FF_FFFF;
-        if cfg.accent_rgb != c {
-            cfg.accent_rgb = c;
-            res.any = true;
-        }
-    } else if let Some(ref s) = patch.accent {
-        res.any |= cfg.set_accent_hex(s);
-    }
-    if let Some(v) = patch.auto_brightness {
-        set_bool(&mut cfg.auto_brightness, v, &mut res.any);
-    }
-    if let Some(v) = patch.brightness {
-        set_u8(&mut cfg.brightness, v.clamp(1, 100), &mut res.any);
-    }
-    if let Some(ref v) = patch.coin {
-        let prev = cfg.coin.clone();
-        if cfg.set_coin(v) && cfg.coin != prev {
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.flip_display {
-        set_bool(&mut cfg.flip_display, v, &mut res.any);
-    }
-    if let Some(v) = patch.invert_colors {
-        set_bool(&mut cfg.invert_colors, v, &mut res.any);
-    }
-    if let Some(ref c) = patch.city
-        && cfg.set_city(c, patch.tz_offset_mins.is_none())
-    {
-        res.any = true;
-    }
-    if let Some(ref v) = patch.timezone {
-        res.any |= cfg.set_tz(v, patch.tz_offset_mins.is_none());
-    }
-    if patch.night_dim.is_some() || patch.night_brightness.is_some() || patch.night_fade_mins.is_some() {
-        res.any |= cfg.set_night(
-            patch.night_dim.unwrap_or(cfg.night_dim),
-            patch.night_brightness,
-            patch.night_fade_mins,
-        );
-    }
-    if let Some(v) = patch.latitude
-        && v.is_finite()
-    {
-        let c = v.clamp(-90.0, 90.0);
-        if cfg.latitude != c {
-            cfg.latitude = c;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.longitude
-        && v.is_finite()
-    {
-        let c = v.clamp(-180.0, 180.0);
-        if cfg.longitude != c {
-            cfg.longitude = c;
-            res.any = true;
-        }
-    }
-    if let Some(ref v) = patch.hostname {
-        let clean = MinerConfig::sanitize_hostname(v);
-        res.any |= set_str_bounded(&mut cfg.hostname, &clean);
-    }
-    if let Some(v) = patch.mqtt_enabled {
-        set_bool(&mut cfg.mqtt_enabled, v, &mut res.any);
-    }
-    if let Some(ref v) = patch.mqtt_user {
-        res.any |= set_str_bounded(&mut cfg.mqtt_user, v);
-    }
-    if let Some(ref v) = patch.mqtt_pass
-        && v.as_str() != "********"
-    {
-        res.any |= set_str_bounded(&mut cfg.mqtt_pass, v);
-    }
-    if let Some(ref v) = patch.led_mode {
-        let prev = cfg.led_mode.clone();
-        let prev_en = cfg.led_enabled;
-        if cfg.set_led_mode(v) && (cfg.led_mode != prev || cfg.led_enabled != prev_en) {
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.led_color {
-        let c = v & 0x00FF_FFFF;
-        if cfg.led_color != c {
-            cfg.led_color = c;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.led_brightness {
-        set_u8(&mut cfg.led_brightness, v.clamp(1, 100), &mut res.any);
-    }
-    if let Some(v) = patch.led_screen_off {
-        set_bool(&mut cfg.led_screen_off, v, &mut res.any);
-    }
-    if let Some(v) = patch.temp_limit {
-        res.any |= cfg.set_temp_limit(v);
-    }
-    if let Some(cal) = patch.touch_cal
-        && cal[0].abs_diff(cal[1]) >= 100
-        && cal[2].abs_diff(cal[3]) >= 100
-        && cal.iter().all(|&v| v <= 4095)
-        && cfg.touch_cal != cal
-    {
-        cfg.touch_cal = cal;
-        res.any = true;
-    }
-    if let Some(v) = patch.temp_offset {
-        res.any |= cfg.set_temp_offset(v);
-    }
-    if let Some(ref v) = patch.static_ip
-        && set_str_bounded(&mut cfg.static_ip, v.trim())
-    {
-        res.ip = true;
-        res.any = true;
-    }
-    if let Some(ref v) = patch.static_gw
-        && set_str_bounded(&mut cfg.static_gw, v.trim())
-    {
-        res.ip = true;
-        res.any = true;
-    }
-    if let Some(ref v) = patch.static_mask
-        && set_str_bounded(&mut cfg.static_mask, v.trim())
-    {
-        res.ip = true;
-        res.any = true;
-    }
-    if let Some(ref v) = patch.static_dns
-        && set_str_bounded(&mut cfg.static_dns, v.trim())
-    {
-        res.ip = true;
-        res.any = true;
-    }
-    if let Some(v) = patch.auth_enabled {
-        set_bool(&mut cfg.auth_enabled, v, &mut res.any);
-    }
-    if let Some(ref v) = patch.auth_pass
-        && v.as_str() != "********"
-    {
-        res.any |= set_str_bounded(&mut cfg.auth_pass, v.trim());
-    }
-    if let Some(v) = patch.env_temp_offset
-        && v.is_finite()
-    {
-        let c = v.clamp(-20.0, 20.0);
-        if (cfg.env_temp_offset - c).abs() > 0.001 {
-            cfg.env_temp_offset = c;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.env_idle_offset
-        && v.is_finite()
-    {
-        let c = v.clamp(-20.0, 20.0);
-        if (cfg.env_idle_offset - c).abs() > 0.001 {
-            cfg.env_idle_offset = c;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.env_temp_limit
-        && v.is_finite()
-    {
-        let c = if v < 15.0 { 0.0 } else { v.clamp(15.0, 50.0) };
-        if (cfg.env_temp_limit - c).abs() > 0.05 {
-            cfg.env_temp_limit = c;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.qnh_hpa
-        && v.is_finite()
-    {
-        let c = v.clamp(850.0, 1100.0);
-        if (cfg.qnh_hpa - c).abs() > 0.005 {
-            cfg.qnh_hpa = c;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.auto_qnh {
-        set_bool(&mut cfg.auto_qnh, v, &mut res.any);
-    }
-    if let Some(v) = patch.use_fahrenheit {
-        set_bool(&mut cfg.use_fahrenheit, v, &mut res.any);
-    }
-    if let Some(v) = patch.mining_enabled {
-        set_bool(&mut cfg.mining_enabled, v, &mut res.any);
-    }
-    if let Some(v) = patch.env_auto_cycle {
-        set_bool(&mut cfg.env_auto_cycle, v, &mut res.any);
-    }
-    if let Some(v) = patch.env_cycle_secs {
-        let c = v.clamp(3, 300);
-        if cfg.env_cycle_secs != c {
-            cfg.env_cycle_secs = c;
-            res.any = true;
-        }
-    }
-    if let Some(ref v) = patch.chain_api_url {
-        res.any |= set_str_bounded(&mut cfg.chain_api_url, v.trim().trim_end_matches('/'));
-    }
-    if let Some(ref v) = patch.alert_url {
-        res.any |= set_str_bounded(&mut cfg.alert_url, v.trim());
-    }
-    if let Some(v) = patch.night_start_mins {
-        let c = if (0..1440).contains(&v) { v } else { -1 };
-        if cfg.night_start_mins != c {
-            cfg.night_start_mins = c;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.night_end_mins {
-        let c = if (0..1440).contains(&v) { v } else { -1 };
-        if cfg.night_end_mins != c {
-            cfg.night_end_mins = c;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.ota_require_sha256 {
-        set_bool(&mut cfg.ota_require_sha256, v, &mut res.any);
-    }
-    if let Some(v) = patch.mine_start_mins {
-        let c = if (0..1440).contains(&v) { v } else { -1 };
-        if cfg.mine_start_mins != c {
-            cfg.mine_start_mins = c;
-            res.any = true;
-        }
-    }
-    if let Some(v) = patch.mine_end_mins {
-        let c = if (0..1440).contains(&v) { v } else { -1 };
-        if cfg.mine_end_mins != c {
-            cfg.mine_end_mins = c;
-            res.any = true;
-        }
-    }
-    if let Some(ref v) = patch.ntp_host {
-        res.any |= set_str_bounded(&mut cfg.ntp_host, v.trim());
-    }
-    if let Some(ref v) = patch.ota_hmac_key
-        && v.as_str() != "********"
-    {
-        res.any |= set_str_bounded(&mut cfg.ota_hmac_key, v.trim());
-    }
-    if let Some(v) = patch.dac_chime {
-        set_bool(&mut cfg.dac_chime, v, &mut res.any);
-    }
-    if let Some(v) = patch.local_only_chain {
-        set_bool(&mut cfg.local_only_chain, v, &mut res.any);
-    }
-    if let Some(v) = patch.night_clock {
-        set_bool(&mut cfg.night_clock, v, &mut res.any);
-    }
-    if let Some(v) = patch.st7789 {
-        set_bool(&mut cfg.st7789, v, &mut res.any);
-    }
-    if let Some(v) = patch.ina_shunt_mohm {
-        let clamped = v.clamp(1, 5000);
-        if cfg.ina_shunt_mohm != clamped {
-            cfg.ina_shunt_mohm = clamped;
-            res.any = true;
-        }
-    }
-
-    res
-}
-
 fn prepare_config_patch<C: Fn() -> MinerConfig>(
     req_buf: &[u8],
     body_start: usize,
     total: usize,
     cl_opt: Option<usize>,
     get_cfg: &C,
-) -> Result<(Box<ConfigPatch>, bool), (bool, &'static str)> {
+) -> Result<(Box<str>, bool), (bool, &'static str)> {
     let body = extract_body_or_err(req_buf, body_start, total, cl_opt)?;
-    let patch = ConfigPatch::from_json(body).map_err(|e| (false, e))?;
-    let cur_cfg = get_cfg();
-    if let Err(msg) = validate_config_patch(&patch, &cur_cfg) {
-        return Err((false, msg));
-    }
-    let net_chg = patch_changes_network(&patch, &cur_cfg);
-    Ok((patch, net_chg))
+    let mut tmp = get_cfg();
+    let applied = tmp.apply_json(body, true).map_err(|e| (false, e))?;
+    tmp.validate().map_err(|e| (false, e))?;
+    Ok((Box::<str>::from(body), applied.wifi || applied.ip))
 }
 
 fn extract_body_or_err(
@@ -1416,11 +615,18 @@ fn format_metrics_prom(t: &WebTelemetry, out: &mut dyn Write) {
                 t.env.gas_kohm, t.env.iaq_score
             );
         }
-        if t.env.sensor.has_co2() {
+        if t.env.has_co2_reading() {
             let _ = write!(
                 out,
                 "# TYPE cyd_env_co2_ppm gauge\ncyd_env_co2_ppm {}\n",
                 t.env.co2_ppm
+            );
+        }
+        if t.env.has_tvoc {
+            let _ = write!(
+                out,
+                "# TYPE cyd_env_tvoc_ppb gauge\ncyd_env_tvoc_ppb {}\n",
+                t.env.tvoc_ppb
             );
         }
         if t.env.has_lux {
@@ -1550,7 +756,9 @@ fn build_diag_buf<F: Fn() -> WebTelemetry>(
         }
         let _ = write!(f, "\"0x{:02x}\"", addr);
     }
-    let _ = f.write_str("]}");
+    let _ = f.write_str("],\"incidents\":");
+    crate::logs::write_incidents_json(&mut f);
+    let _ = f.write_char('}');
     f.len
 }
 
@@ -1720,13 +928,17 @@ async fn probe_pool_stratum(
     req: Box<PoolTestReq>,
 ) -> Result<PoolProbeRes, &'static str> {
     let (dial_host, use_tls) = crate::stratum::parse_stratum_host(req.host.as_str());
-    let ip = crate::resolve_host(stack, dial_host)
-        .await
-        .ok_or("dns failed")?;
-    // Acquire TLS_GATE BEFORE connecting TCP when TLS is requested so a queued handshake
-    // cannot expire the 4s TCP socket timeout while waiting for the gate.
+    let ip = embassy_time::with_timeout(
+        Duration::from_secs(5),
+        crate::resolve_host(stack, dial_host),
+    )
+    .await
+    .ok()
+    .flatten()
+    .ok_or("dns failed")?;
+    // Non-blocking TLS_GATE try_lock so an HTTP worker never stalls behind a slow OTA/chain poll.
     let _tls_gate = if use_tls {
-        Some(crate::TLS_GATE.lock().await)
+        Some(crate::TLS_GATE.try_lock().map_err(|_| "tls busy")?)
     } else {
         None
     };
@@ -1757,20 +969,22 @@ async fn probe_pool_stratum(
     ) {
         let want_auth = !req.user.is_empty();
         let mut tx_msg: String<384> = String::new();
-        let tx_ok = embassy_time::with_timeout(Duration::from_secs(3), async {
-            crate::stratum::format_subscribe(1, &mut tx_msg);
-            io.write_all(tx_msg.as_bytes()).await?;
-            if want_auth {
-                let pw = if req.pass.is_empty() { "x" } else { req.pass.as_str() };
-                crate::stratum::format_authorize(2, req.user.as_str(), pw, &mut tx_msg);
-                if tx_msg.ends_with('\n') {
-                    io.write_all(tx_msg.as_bytes()).await?;
+        let tx_ok = matches!(
+            embassy_time::with_timeout(Duration::from_secs(3), async {
+                crate::stratum::format_subscribe(1, &mut tx_msg);
+                io.write_all(tx_msg.as_bytes()).await?;
+                if want_auth {
+                    let pw = if req.pass.is_empty() { "x" } else { req.pass.as_str() };
+                    crate::stratum::format_authorize(2, req.user.as_str(), pw, &mut tx_msg);
+                    if tx_msg.ends_with('\n') {
+                        io.write_all(tx_msg.as_bytes()).await?;
+                    }
                 }
-            }
-            io.flush().await
-        })
-        .await
-        .is_ok();
+                io.flush().await
+            })
+            .await,
+            Ok(Ok(()))
+        );
 
         if tx_ok {
             let mut rx_chunk = [0u8; 256];
@@ -1876,7 +1090,7 @@ pub fn etag_matches(hdr_bytes: &[u8], etag: &str) -> bool {
         return false;
     };
     inm.split(',').any(|tok| {
-        let t = tok.trim();
+        let t = tok.trim_ascii();
         let norm = t.strip_prefix("W/").or_else(|| t.strip_prefix("w/")).unwrap_or(t);
         norm == "*" || norm == etag
     })
@@ -1890,6 +1104,7 @@ async fn serve_gzip_cached(
     content_type: &str,
     etag: &str,
     body: &[u8],
+    cors_origin: Option<&str>,
 ) {
     if etag_matches(hdr_bytes, etag) {
         write_http_response_inner(
@@ -1902,6 +1117,7 @@ async fn serve_gzip_cached(
             "",
             b"",
             true,
+            cors_origin,
         )
         .await;
     } else {
@@ -1915,6 +1131,7 @@ async fn serve_gzip_cached(
             "",
             body,
             is_head,
+            cors_origin,
         )
         .await;
     }
@@ -1932,14 +1149,15 @@ async fn write_http_response_inner(
     extra_hdr: &str,
     body: &[u8],
     head_only: bool,
+    cors_origin: Option<&str>,
 ) {
     let no_body_status = status.starts_with("204 ") || status.starts_with("304 ");
     {
-        let mut hdr: String<320> = String::new();
+        let mut hdr: String<448> = String::new();
         let enc = if gzip {
-            "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+            "Content-Encoding: gzip\r\nVary: Accept-Encoding, Origin\r\n"
         } else {
-            ""
+            "Vary: Origin\r\n"
         };
         let cc = if cacheable {
             "Cache-Control: public, max-age=300\r\n"
@@ -1957,7 +1175,10 @@ async fn write_http_response_inner(
         if !no_body_status {
             let _ = write!(hdr, "Content-Length: {}\r\n", body.len());
         }
-        let _ = hdr.push_str("Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+        if let Some(orig) = cors_origin {
+            let _ = write!(hdr, "Access-Control-Allow-Origin: {}\r\n", orig);
+        }
+        let _ = hdr.push_str("Connection: close\r\n\r\n");
         let _ = sock.write_all(hdr.as_bytes()).await;
     }
     if !head_only && !no_body_status && !body.is_empty() {
@@ -1971,8 +1192,21 @@ async fn write_http_response(
     status: &str,
     content_type: &str,
     body: &[u8],
+    cors_origin: Option<&str>,
 ) {
-    write_http_response_inner(sock, status, content_type, false, false, None, "", body, false).await;
+    write_http_response_inner(
+        sock,
+        status,
+        content_type,
+        false,
+        false,
+        None,
+        "",
+        body,
+        false,
+        cors_origin,
+    )
+    .await;
 }
 
 async fn write_http_response_maybe_head(
@@ -1981,9 +1215,21 @@ async fn write_http_response_maybe_head(
     content_type: &str,
     body: &[u8],
     is_head: bool,
+    cors_origin: Option<&str>,
 ) {
-    write_http_response_inner(sock, status, content_type, false, false, None, "", body, is_head)
-        .await;
+    write_http_response_inner(
+        sock,
+        status,
+        content_type,
+        false,
+        false,
+        None,
+        "",
+        body,
+        is_head,
+        cors_origin,
+    )
+    .await;
 }
 
 async fn reply_json_err(
@@ -1992,6 +1238,7 @@ async fn reply_json_err(
     msg: &str,
     with_ok_false: bool,
     io_buf: &mut [u8],
+    cors_origin: Option<&str>,
 ) {
     let n = {
         let mut f = SliceWriter::new(io_buf);
@@ -2009,22 +1256,12 @@ async fn reply_json_err(
     } else {
         "400 Bad Request"
     };
-    write_http_response(sock, status, "application/json", &io_buf[..n]).await;
+    write_http_response(sock, status, "application/json", &io_buf[..n], cors_origin).await;
 }
 
-fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
-    let mut out = [0u8; 32];
-    let clean = hex.trim().trim_start_matches("0x").trim_start_matches("0X");
-    if clean.len() != 64 {
-        return None;
-    }
-    crate::stratum::hex_to_bytes(clean, &mut out)
-        .ok()
-        .filter(|&n| n == 32)
-        .map(|_| out)
-}
+use crate::ota::parse_sha256_hex;
 
-async fn write_auth_required(sock: &mut TcpSocket<'_>, is_head: bool) {
+async fn write_auth_required(sock: &mut TcpSocket<'_>, is_head: bool, cors_origin: Option<&str>) {
     write_http_response_inner(
         sock,
         "401 Unauthorized",
@@ -2035,6 +1272,7 @@ async fn write_auth_required(sock: &mut TcpSocket<'_>, is_head: bool) {
         "WWW-Authenticate: Bearer realm=\"cyd-miner-rs\"\r\n",
         b"{\"error\":\"auth required\"}",
         is_head,
+        cors_origin,
     )
     .await;
 }
@@ -2058,6 +1296,7 @@ async fn finish_ota_reply<G: FnMut(WebAction) -> bool>(
     res: Result<usize, &'static str>,
     io_buf: &mut [u8],
     on_action: &mut G,
+    cors_origin: Option<&str>,
 ) {
     match res {
         Ok(written) => {
@@ -2066,7 +1305,7 @@ async fn finish_ota_reply<G: FnMut(WebAction) -> bool>(
                 let _ = write!(f, "{{\"ok\":true,\"written\":{}}}", written);
                 f.len
             };
-            write_http_response(sock, "200 OK", "application/json", &io_buf[..n]).await;
+            write_http_response(sock, "200 OK", "application/json", &io_buf[..n], cors_origin).await;
             sock.close();
             Timer::after(Duration::from_millis(300)).await;
             on_action(WebAction::Reboot);
@@ -2093,7 +1332,7 @@ async fn finish_ota_reply<G: FnMut(WebAction) -> bool>(
             } else {
                 "500 Internal Server Error"
             };
-            write_http_response(sock, status, "application/json", &io_buf[..n]).await;
+            write_http_response(sock, status, "application/json", &io_buf[..n], cors_origin).await;
         }
     }
 }
@@ -2132,13 +1371,11 @@ where
         Option<[u8; 32]>,
         Option<[u8; 32]>,
     ) -> Result<usize, &'static str>,
-    U: AsyncFnMut(&str, Option<[u8; 32]>, Option<[u8; 32]>) -> Result<usize, &'static str>,
+    U: FnMut(String<256>, Option<String<64>>, Option<String<64>>) -> Result<(), &'static str>,
     R: AsyncFnMut() -> Result<&'static str, &'static str>,
 {
     let mut rx_buf = [0u8; 1024];
     let mut tx_buf = [0u8; 1024];
-    // Single shared request/response buffer (fits worst-case MinerConfig JSON with safety headroom).
-    let mut io_buf = [0u8; 2688];
 
     loop {
         if !stack.is_link_up() {
@@ -2157,6 +1394,22 @@ where
                 continue;
             }
         }
+
+        // Lazy per-connection 3200 B buffer: saves 10.75 KB permanent .bss across 4x http_task
+        // AND fits full unmasked POST /api/config JSON (~2.8 KB) without 413!
+        let Some(mut io_buf) = crate::https::try_alloc_vec(3200, 0u8) else {
+            write_http_response(
+                &mut sock,
+                "503 Service Unavailable",
+                "application/json",
+                b"{\"error\":\"low heap\"}",
+                None,
+            )
+            .await;
+            sock.close();
+            Timer::after(Duration::from_millis(20)).await;
+            continue;
+        };
 
         // Phase 1: Read until HTTP headers complete (`\r\n\r\n`).
         let mut total = 0usize;
@@ -2187,6 +1440,7 @@ where
                     "400 Bad Request",
                     "application/json",
                     b"{\"error\":\"incomplete or oversized headers\"}",
+                    None,
                 )
                 .await;
                 sock.close();
@@ -2206,11 +1460,28 @@ where
             let method = method_buf.as_str();
             let path = path_buf.as_str();
             let is_head = method == "HEAD";
+            let origin_hdr: Option<String<96>> = crate::find_http_header(&io_buf[..hdr_end], "origin")
+                .map(|o| crate::hstr(o.trim_ascii()));
+            let origin_allowed = origin_hdr
+                .as_deref()
+                .is_none_or(is_allowed_lan_origin);
+            let cors_origin: Option<&str> = origin_hdr
+                .as_deref()
+                .filter(|o| is_allowed_lan_origin(o));
+            let origin_blocked = method == "POST" && !origin_allowed;
+
             let cl_opt = match crate::parse_content_length(&io_buf[..hdr_end]) {
                 Ok(opt) => opt,
                 Err(()) => {
-                    reply_json_err(&mut sock, false, "invalid content-length", false, &mut io_buf)
-                        .await;
+                    reply_json_err(
+                        &mut sock,
+                        false,
+                        "invalid content-length",
+                        false,
+                        &mut io_buf,
+                        cors_origin,
+                    )
+                    .await;
                     sock.close();
                     Timer::after(Duration::from_millis(2)).await;
                     continue;
@@ -2218,11 +1489,6 @@ where
             };
             let cl_hdr = cl_opt.unwrap_or(0);
             let ap_mode_now = get_tel().ap_mode;
-            let origin_blocked = method == "POST"
-                && crate::find_http_header(&io_buf[..hdr_end], "origin")
-                    .is_some_and(|o| !is_allowed_lan_origin(o));
-            let cors_allow_origin = crate::find_http_header(&io_buf[..hdr_end], "origin")
-                .is_none_or(is_allowed_lan_origin);
 
             // Phase 2: Gate cross-origin CSRF & auth BEFORE sending `100 Continue` or reading body.
             let protected = (method == "POST"
@@ -2251,6 +1517,7 @@ where
                         "403 Forbidden",
                         "application/json",
                         b"{\"error\":\"cross-origin post forbidden\"}",
+                        cors_origin,
                     )
                     .await;
                     sock.close();
@@ -2259,7 +1526,7 @@ where
                 }
                 if !auth_ok {
                     Timer::after(Duration::from_millis(250)).await;
-                    write_auth_required(&mut sock, is_head).await;
+                    write_auth_required(&mut sock, is_head, cors_origin).await;
                     sock.close();
                     Timer::after(Duration::from_millis(2)).await;
                     continue;
@@ -2274,8 +1541,15 @@ where
 
             if (method, path) == ("POST", "/update") {
                 if cl_hdr < 1024 {
-                    reply_json_err(&mut sock, false, "invalid content-length", true, &mut io_buf)
-                        .await;
+                    reply_json_err(
+                        &mut sock,
+                        false,
+                        "invalid content-length",
+                        true,
+                        &mut io_buf,
+                        cors_origin,
+                    )
+                    .await;
                     sock.close();
                     continue;
                 }
@@ -2285,6 +1559,7 @@ where
                         "409 Conflict",
                         "application/json",
                         b"{\"ok\":false,\"error\":\"ota already in progress\"}",
+                        cors_origin,
                     )
                     .await;
                     sock.close();
@@ -2304,6 +1579,7 @@ where
                             "invalid x-firmware-sha256 header",
                             true,
                             &mut io_buf,
+                            cors_origin,
                         )
                         .await;
                         sock.close();
@@ -2316,6 +1592,7 @@ where
                         "sha256 required by config",
                         true,
                         &mut io_buf,
+                        cors_origin,
                     )
                     .await;
                     sock.close();
@@ -2331,6 +1608,7 @@ where
                             "invalid x-firmware-sig header",
                             true,
                             &mut io_buf,
+                            cors_origin,
                         )
                         .await;
                         sock.close();
@@ -2343,6 +1621,7 @@ where
                         "firmware hmac signature required",
                         true,
                         &mut io_buf,
+                        cors_origin,
                     )
                     .await;
                     sock.close();
@@ -2359,12 +1638,13 @@ where
                         "body truncated or oversized",
                         path != "/api/config",
                         &mut io_buf,
+                        cors_origin,
                     )
                     .await;
                     sock.close();
                     continue;
                 }
-                // Compact already-parsed headers out of `io_buf` so JSON POST bodies get all 2560 B.
+                // Compact already-parsed headers out of `io_buf` so JSON POST bodies get full 3200 B.
                 let tail = total.saturating_sub(hdr_end);
                 if tail > 0 {
                     io_buf.copy_within(hdr_end..total, 0);
@@ -2400,6 +1680,7 @@ where
                             "text/html; charset=utf-8",
                             INDEX_ETAG,
                             INDEX_HTML_GZ,
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2412,6 +1693,7 @@ where
                         "application/json",
                         &io_buf[..n],
                         is_head,
+                        cors_origin,
                     )
                     .await;
                 }
@@ -2423,6 +1705,7 @@ where
                             "application/json",
                             &io_buf[..n],
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     } else {
@@ -2431,6 +1714,7 @@ where
                             "500 Internal Server Error",
                             "application/json",
                             b"{\"error\":\"status overflow\"}",
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2443,6 +1727,7 @@ where
                         "application/json",
                         &io_buf[..n],
                         is_head,
+                        cors_origin,
                     )
                     .await;
                 }
@@ -2454,6 +1739,7 @@ where
                             "application/json",
                             b"{\"error\":\"no env sensor\"}",
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     } else {
@@ -2464,6 +1750,7 @@ where
                             "application/json",
                             &io_buf[..n],
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2476,6 +1763,7 @@ where
                             "application/json",
                             &io_buf[..n],
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     } else {
@@ -2485,6 +1773,7 @@ where
                             "application/json",
                             b"{\"error\":\"no env sensor\"}",
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2496,12 +1785,19 @@ where
                             "404 Not Found",
                             "application/json",
                             b"{\"error\":\"no env sensor\"}",
+                            cors_origin,
                         )
                         .await;
                     } else {
                         let _ = on_action(WebAction::SyncQnh);
-                        write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
-                            .await;
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            b"{\"ok\":true}",
+                            cors_origin,
+                        )
+                        .await;
                     }
                 }
                 ("POST", "/api/env/reset_extremes") => {
@@ -2511,12 +1807,19 @@ where
                             "404 Not Found",
                             "application/json",
                             b"{\"error\":\"no env sensor\"}",
+                            cors_origin,
                         )
                         .await;
                     } else {
                         let _ = on_action(WebAction::ResetEnvExtremes);
-                        write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
-                            .await;
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            b"{\"ok\":true}",
+                            cors_origin,
+                        )
+                        .await;
                     }
                 }
                 ("GET", "/api/config") => {
@@ -2527,6 +1830,7 @@ where
                             "application/json",
                             &io_buf[..n],
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     } else {
@@ -2535,6 +1839,7 @@ where
                             "500 Internal Server Error",
                             "application/json",
                             b"{\"error\":\"config overflow\"}",
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2547,6 +1852,7 @@ where
                             "text/plain; version=0.0.4; charset=utf-8",
                             &io_buf[..n],
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     } else {
@@ -2555,6 +1861,7 @@ where
                             "500 Internal Server Error",
                             "text/plain",
                             b"metrics overflow",
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2567,6 +1874,7 @@ where
                             "application/json",
                             &io_buf[..n],
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     } else {
@@ -2575,6 +1883,7 @@ where
                             "500 Internal Server Error",
                             "application/json",
                             b"{\"error\":\"history overflow\"}",
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2591,6 +1900,7 @@ where
                         "application/captive+json",
                         body,
                         is_head,
+                        cors_origin,
                     )
                     .await;
                 }
@@ -2606,6 +1916,7 @@ where
                         "text/plain; charset=utf-8",
                         &io_buf[..n],
                         is_head,
+                        cors_origin,
                     )
                     .await;
                 }
@@ -2617,45 +1928,79 @@ where
                             "application/json",
                             b"{\"error\":\"no microSD card\"}",
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     } else if let Ok(_sd_guard) = crate::sdlog::SD_OP_LOCK.try_lock() {
-                        if let Some(sz) = crate::sdlog::sd_csv_stat().await {
-                            let mut hdr: String<320> = String::new();
-                            let _ = write!(
-                                hdr,
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"cydlog.csv\"\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-                                sz
-                            );
-                            if sock.write_all(hdr.as_bytes()).await.is_ok() && !is_head {
-                                let mut off = 0u32;
-                                while off < sz {
-                                    let Some(n) =
-                                        crate::sdlog::sd_csv_read_chunk(off, &mut io_buf[..512])
-                                            .await
-                                    else {
-                                        break;
-                                    };
-                                    if n == 0 {
-                                        break;
+                        let _stream_guard = SdStreamGuard::enter();
+                        match crate::sdlog::sd_csv_stat().await {
+                            Ok(sz) => {
+                                let hdr_ok = {
+                                    let mut hdr: String<384> = String::new();
+                                    let _ = write!(
+                                        hdr,
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"cydlog.csv\"\r\nCache-Control: no-store\r\nContent-Length: {}\r\nVary: Origin\r\n",
+                                        sz
+                                    );
+                                    if let Some(orig) = cors_origin {
+                                        let _ = write!(hdr, "Access-Control-Allow-Origin: {}\r\n", orig);
                                     }
-                                    let take = n.min((sz - off) as usize);
-                                    if sock.write_all(&io_buf[..take]).await.is_err() {
-                                        break;
+                                    let _ = hdr.push_str("Connection: close\r\n\r\n");
+                                    matches!(
+                                        embassy_time::with_timeout(
+                                            Duration::from_secs(3),
+                                            sock.write_all(hdr.as_bytes()),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    )
+                                };
+                                if hdr_ok && !is_head {
+                                    let mut off = 0u32;
+                                    while off < sz {
+                                        let Some(n) =
+                                            crate::sdlog::sd_csv_read_chunk(off, &mut io_buf[..512])
+                                                .await
+                                        else {
+                                            break;
+                                        };
+                                        if n == 0 {
+                                            break;
+                                        }
+                                        let take = n.min((sz - off) as usize);
+                                        if !matches!(
+                                            embassy_time::with_timeout(
+                                                Duration::from_secs(3),
+                                                sock.write_all(&io_buf[..take]),
+                                            )
+                                            .await,
+                                            Ok(Ok(()))
+                                        ) {
+                                            break;
+                                        }
+                                        off = off.saturating_add(take as u32);
                                     }
-                                    off = off.saturating_add(take as u32);
                                 }
+                                let _ = sock.flush().await;
                             }
-                            let _ = sock.flush().await;
-                        } else {
-                            write_http_response_maybe_head(
-                                &mut sock,
-                                "503 Service Unavailable",
-                                "application/json",
-                                b"{\"error\":\"sd read timeout\"}",
-                                is_head,
-                            )
-                            .await;
+                            Err(msg) => {
+                                let n = {
+                                    let mut f = SliceWriter::new(&mut io_buf);
+                                    let _ = f.write_str("{\"error\":");
+                                    let _ = write_json_str(&mut f, msg);
+                                    let _ = f.write_char('}');
+                                    f.len
+                                };
+                                write_http_response_maybe_head(
+                                    &mut sock,
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    &io_buf[..n],
+                                    is_head,
+                                    cors_origin,
+                                )
+                                .await;
+                            }
                         }
                     } else {
                         write_http_response_maybe_head(
@@ -2664,6 +2009,7 @@ where
                             "application/json",
                             b"{\"error\":\"sd busy\"}",
                             is_head,
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2675,25 +2021,38 @@ where
                             "404 Not Found",
                             "application/json",
                             b"{\"error\":\"no microSD card\"}",
+                            cors_origin,
                         )
                         .await;
                     } else if let Ok(_sd_guard) = crate::sdlog::SD_OP_LOCK.try_lock() {
-                        if crate::sdlog::sd_csv_clear().await {
-                            write_http_response(
-                                &mut sock,
-                                "200 OK",
-                                "application/json",
-                                b"{\"ok\":true}",
-                            )
-                            .await;
-                        } else {
-                            write_http_response(
-                                &mut sock,
-                                "500 Internal Server Error",
-                                "application/json",
-                                b"{\"error\":\"sd clear failed\"}",
-                            )
-                            .await;
+                        match crate::sdlog::sd_csv_clear().await {
+                            Ok(()) => {
+                                write_http_response(
+                                    &mut sock,
+                                    "200 OK",
+                                    "application/json",
+                                    b"{\"ok\":true}",
+                                    cors_origin,
+                                )
+                                .await;
+                            }
+                            Err(msg) => {
+                                let n = {
+                                    let mut f = SliceWriter::new(&mut io_buf);
+                                    let _ = f.write_str("{\"error\":");
+                                    let _ = write_json_str(&mut f, msg);
+                                    let _ = f.write_char('}');
+                                    f.len
+                                };
+                                write_http_response(
+                                    &mut sock,
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    &io_buf[..n],
+                                    cors_origin,
+                                )
+                                .await;
+                            }
                         }
                     } else {
                         write_http_response(
@@ -2701,6 +2060,7 @@ where
                             "503 Service Unavailable",
                             "application/json",
                             b"{\"error\":\"sd busy\"}",
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2713,6 +2073,7 @@ where
                         "application/json",
                         CITIES_ETAG,
                         CITIES_JSON_GZ,
+                        cors_origin,
                     )
                     .await;
                 }
@@ -2726,6 +2087,7 @@ where
                                     "503 Service Unavailable",
                                     "application/json",
                                     b"{\"error\":\"config queue busy\"}",
+                                    cors_origin,
                                 )
                                 .await;
                             } else {
@@ -2742,12 +2104,14 @@ where
                                     "200 OK",
                                     "application/json",
                                     b"{\"ok\":true}",
+                                    cors_origin,
                                 )
                                 .await;
                             }
                         }
                         Err((is_413, msg)) => {
-                            reply_json_err(&mut sock, is_413, msg, false, &mut io_buf).await;
+                            reply_json_err(&mut sock, is_413, msg, false, &mut io_buf, cors_origin)
+                                .await;
                         }
                     }
                 }
@@ -2759,6 +2123,7 @@ where
                         "text/html; charset=utf-8",
                         UPDATE_ETAG,
                         UPDATE_HTML_GZ,
+                        cors_origin,
                     )
                     .await;
                 }
@@ -2795,6 +2160,7 @@ where
                         "application/json",
                         &io_buf[..n],
                         is_head,
+                        cors_origin,
                     )
                     .await;
                 }
@@ -2811,6 +2177,7 @@ where
                         "application/json",
                         &io_buf[..n],
                         is_head,
+                        cors_origin,
                     )
                     .await;
                 }
@@ -2821,7 +2188,14 @@ where
                         crate::env::read_i2c_scan_addrs()
                     };
                     let n = build_diag_buf(&get_tel, &addrs, &mut io_buf);
-                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        &io_buf[..n],
+                        cors_origin,
+                    )
+                    .await;
                 }
                 ("GET", "/api/peers") => {
                     let n = {
@@ -2835,8 +2209,63 @@ where
                         "application/json",
                         &io_buf[..n],
                         is_head,
+                        cors_origin,
                     )
                     .await;
+                }
+                ("POST", "/api/pool/switch") => {
+                    match extract_body_or_err(&io_buf, body_start, total, cl_opt) {
+                        Ok(body) => {
+                            let target_s = crate::json_str(body, &["target", "pool"]).unwrap_or("");
+                            if target_s.eq_ignore_ascii_case("primary") {
+                                let _ = on_action(WebAction::SwitchPool(1));
+                                write_http_response(
+                                    &mut sock,
+                                    "200 OK",
+                                    "application/json",
+                                    b"{\"ok\":true,\"target\":\"primary\"}",
+                                    cors_origin,
+                                )
+                                .await;
+                            } else if target_s.eq_ignore_ascii_case("backup") {
+                                if get_cfg().backup_pool_host.trim_ascii().is_empty() {
+                                    reply_json_err(
+                                        &mut sock,
+                                        false,
+                                        "no backup pool configured",
+                                        true,
+                                        &mut io_buf,
+                                        cors_origin,
+                                    )
+                                    .await;
+                                } else {
+                                    let _ = on_action(WebAction::SwitchPool(2));
+                                    write_http_response(
+                                        &mut sock,
+                                        "200 OK",
+                                        "application/json",
+                                        b"{\"ok\":true,\"target\":\"backup\"}",
+                                        cors_origin,
+                                    )
+                                    .await;
+                                }
+                            } else {
+                                reply_json_err(
+                                    &mut sock,
+                                    false,
+                                    "target must be primary or backup",
+                                    true,
+                                    &mut io_buf,
+                                    cors_origin,
+                                )
+                                .await;
+                            }
+                        }
+                        Err((is_413, msg)) => {
+                            reply_json_err(&mut sock, is_413, msg, true, &mut io_buf, cors_origin)
+                                .await;
+                        }
+                    }
                 }
                 ("POST", "/api/alert/test") => {
                     if ap_mode_now {
@@ -2846,6 +2275,7 @@ where
                             "alerts unavailable in AP mode",
                             true,
                             &mut io_buf,
+                            cors_origin,
                         )
                         .await;
                     } else if get_cfg().alert_url.is_empty() {
@@ -2855,6 +2285,7 @@ where
                             "alert_url not configured",
                             true,
                             &mut io_buf,
+                            cors_origin,
                         )
                         .await;
                     } else if on_action(WebAction::TestAlert) {
@@ -2863,6 +2294,7 @@ where
                             "200 OK",
                             "application/json",
                             b"{\"ok\":true}",
+                            cors_origin,
                         )
                         .await;
                     } else {
@@ -2871,6 +2303,7 @@ where
                             "503 Service Unavailable",
                             "application/json",
                             b"{\"ok\":false,\"error\":\"alert queue full\"}",
+                            cors_origin,
                         )
                         .await;
                     }
@@ -2890,6 +2323,7 @@ where
                             "multipart boundary too long",
                             true,
                             &mut io_buf,
+                            cors_origin,
                         )
                         .await;
                     } else {
@@ -2909,7 +2343,14 @@ where
                             sig_opt,
                         )
                         .await;
-                        finish_ota_reply(&mut sock, res, &mut io_buf, &mut on_action).await;
+                        finish_ota_reply(
+                            &mut sock,
+                            res,
+                            &mut io_buf,
+                            &mut on_action,
+                            cors_origin,
+                        )
+                        .await;
                     }
                 }
                 ("POST", "/api/ota_url") => {
@@ -2919,36 +2360,49 @@ where
                             "409 Conflict",
                             "application/json",
                             b"{\"ok\":false,\"error\":\"ota already in progress\"}",
+                            cors_origin,
                         )
                         .await;
                         sock.close();
                         continue;
                     }
-                    // Heap-allocate unescaped URL on demand so `String<768>` never sits in 4× http_task `.bss`.
-                    let parse_res: Result<
-                        (alloc::string::String, Option<[u8; 32]>, Option<[u8; 32]>),
+                    type OtaUrlParseRes = Result<
+                        (String<256>, Option<String<64>>, Option<String<64>>),
                         (bool, &'static str),
-                    > = extract_body_or_err(&io_buf, body_start, total, cl_opt).and_then(|body| {
+                    >;
+                    let parse_res: OtaUrlParseRes = extract_body_or_err(&io_buf, body_start, total, cl_opt).and_then(|body| {
                         let u_raw = crate::json_str(body, &["url"])
                             .ok_or((false, "invalid json: missing url"))?;
-                        let mut url_bytes = [0u8; 768];
+                        let mut url_bytes = [0u8; 256];
                         let u_len = crate::unescape_json_bytes(u_raw, &mut url_bytes, true)
                             .map_err(|_| (false, "ota url invalid or too long"))?;
                         let url_str = core::str::from_utf8(&url_bytes[..u_len])
-                            .map_err(|_| (false, "invalid utf-8 url"))?;
+                            .map_err(|_| (false, "invalid utf-8 url"))?
+                            .trim_ascii();
+                        if !crate::is_valid_http_url(url_str, true) {
+                            return Err((false, "url must start with http:// or https://"));
+                        }
+                        let mut url_s: String<256> = String::new();
+                        if url_s.push_str(url_str).is_err() {
+                            return Err((false, "ota url too long"));
+                        }
                         let sha_opt = match crate::json_str(body, &["sha256"]) {
                             Some(sh) if !sh.trim_ascii().is_empty() => {
-                                Some(parse_sha256_hex(sh).ok_or((false, "invalid sha256 hex"))?)
+                                let clean = sh.trim_ascii();
+                                parse_sha256_hex(clean).ok_or((false, "invalid sha256 hex"))?;
+                                Some(crate::hstr::<64>(clean))
                             }
                             _ => None,
                         };
                         let sig_opt = match crate::json_str(body, &["sig", "hmac"]) {
                             Some(sg) if !sg.trim_ascii().is_empty() => {
-                                Some(parse_sha256_hex(sg).ok_or((false, "invalid sig hex"))?)
+                                let clean = sg.trim_ascii();
+                                parse_sha256_hex(clean).ok_or((false, "invalid sig hex"))?;
+                                Some(crate::hstr::<64>(clean))
                             }
                             _ => None,
                         };
-                        Ok((alloc::string::String::from(url_str), sha_opt, sig_opt))
+                        Ok((url_s, sha_opt, sig_opt))
                     });
                     match parse_res {
                         Ok((url_s, sha_opt, sig_opt)) => {
@@ -2963,6 +2417,7 @@ where
                                     "sha256 required by config",
                                     true,
                                     &mut io_buf,
+                                    cors_origin,
                                 )
                                 .await;
                             } else if sig_opt.is_none() && req_hmac {
@@ -2972,16 +2427,38 @@ where
                                     "firmware hmac signature required",
                                     true,
                                     &mut io_buf,
+                                    cors_origin,
                                 )
                                 .await;
                             } else {
-                                let res = on_ota_url(url_s.as_str(), sha_opt, sig_opt).await;
-                                drop(url_s);
-                                finish_ota_reply(&mut sock, res, &mut io_buf, &mut on_action).await;
+                                match on_ota_url(url_s, sha_opt, sig_opt) {
+                                    Ok(()) => {
+                                        write_http_response(
+                                            &mut sock,
+                                            "202 Accepted",
+                                            "application/json",
+                                            b"{\"ok\":true,\"queued\":true}",
+                                            cors_origin,
+                                        )
+                                        .await;
+                                    }
+                                    Err(msg) => {
+                                        write_http_response(
+                                            &mut sock,
+                                            "409 Conflict",
+                                            "application/json",
+                                            b"{\"ok\":false,\"error\":\"ota already in progress\"}",
+                                            cors_origin,
+                                        )
+                                        .await;
+                                        let _ = msg;
+                                    }
+                                }
                             }
                         }
                         Err((is_413, msg)) => {
-                            reply_json_err(&mut sock, is_413, msg, true, &mut io_buf).await;
+                            reply_json_err(&mut sock, is_413, msg, true, &mut io_buf, cors_origin)
+                                .await;
                         }
                     }
                 }
@@ -2992,6 +2469,7 @@ where
                             "409 Conflict",
                             "application/json",
                             b"{\"ok\":false,\"error\":\"ota already in progress\"}",
+                            cors_origin,
                         )
                         .await;
                     } else {
@@ -3011,6 +2489,7 @@ where
                                     "200 OK",
                                     "application/json",
                                     &io_buf[..n],
+                                    cors_origin,
                                 )
                                 .await;
                                 sock.close();
@@ -3018,20 +2497,33 @@ where
                                 let _ = on_action(WebAction::Reboot);
                             }
                             Err(msg) => {
-                                reply_json_err(&mut sock, false, msg, true, &mut io_buf).await;
+                                reply_json_err(&mut sock, false, msg, true, &mut io_buf, cors_origin)
+                                    .await;
                             }
                         }
                     }
                 }
                 ("POST", "/api/stats/reset") => {
                     let _ = on_action(WebAction::ResetStats);
-                    write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
-                        .await;
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        b"{\"ok\":true}",
+                        cors_origin,
+                    )
+                    .await;
                 }
                 ("POST", "/api/touch/calibrate") => {
                     let _ = on_action(WebAction::CalibrateTouch);
-                    write_http_response(&mut sock, "200 OK", "application/json", b"{\"ok\":true}")
-                        .await;
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        b"{\"ok\":true}",
+                        cors_origin,
+                    )
+                    .await;
                 }
                 ("POST", "/api/pools/test") => {
                     match parse_pool_test_body(&io_buf, body_start, total, cl_opt, &get_cfg) {
@@ -3042,6 +2534,7 @@ where
                                     "429 Too Many Requests",
                                     "application/json",
                                     b"{\"ok\":false,\"error\":\"pool test busy\"}",
+                                    cors_origin,
                                 )
                                 .await;
                             } else {
@@ -3071,12 +2564,14 @@ where
                                     "200 OK",
                                     "application/json",
                                     &io_buf[..n],
+                                    cors_origin,
                                 )
                                 .await;
                             }
                         }
                         Err((is_413, msg)) => {
-                            reply_json_err(&mut sock, is_413, msg, true, &mut io_buf).await;
+                            reply_json_err(&mut sock, is_413, msg, true, &mut io_buf, cors_origin)
+                                .await;
                         }
                     }
                 }
@@ -3088,13 +2583,21 @@ where
                         "application/json",
                         &io_buf[..n],
                         is_head,
+                        cors_origin,
                     )
                     .await;
                 }
                 ("POST", "/api/wifi/scan") => {
                     do_scan().await;
                     let n = copy_str_buf(&get_scan, &mut io_buf);
-                    write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n]).await;
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "application/json",
+                        &io_buf[..n],
+                        cors_origin,
+                    )
+                    .await;
                 }
                 ("POST", "/api/identify") => {
                     let _ = on_action(WebAction::Identify);
@@ -3103,6 +2606,7 @@ where
                         "200 OK",
                         "application/json",
                         b"{\"ok\":true,\"identifying\":true}",
+                        cors_origin,
                     )
                     .await;
                 }
@@ -3115,15 +2619,24 @@ where
                                 "200 OK",
                                 "application/json",
                                 b"{\"ok\":true}",
+                                cors_origin,
                             )
                             .await;
                         } else {
-                            reply_json_err(&mut sock, false, "invalid json", true, &mut io_buf)
-                                .await;
+                            reply_json_err(
+                                &mut sock,
+                                false,
+                                "invalid json",
+                                true,
+                                &mut io_buf,
+                                cors_origin,
+                            )
+                            .await;
                         }
                     }
                     Err((is_413, msg)) => {
-                        reply_json_err(&mut sock, is_413, msg, true, &mut io_buf).await;
+                        reply_json_err(&mut sock, is_413, msg, true, &mut io_buf, cors_origin)
+                            .await;
                     }
                 },
                 ("POST", "/api/screen") => match extract_body_or_err(&io_buf, body_start, total, cl_opt) {
@@ -3136,17 +2649,28 @@ where
                             let _ = write!(f, "{{\"ok\":true,\"screen_on\":{}}}", next);
                             f.len
                         };
-                        write_http_response(&mut sock, "200 OK", "application/json", &io_buf[..n])
-                            .await;
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "application/json",
+                            &io_buf[..n],
+                            cors_origin,
+                        )
+                        .await;
                     }
                     Err((is_413, msg)) => {
-                        reply_json_err(&mut sock, is_413, msg, true, &mut io_buf).await;
+                        reply_json_err(&mut sock, is_413, msg, true, &mut io_buf, cors_origin)
+                            .await;
                     }
                 },
                 ("GET", "/events") if is_head => {
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
-                        .await;
+                    let mut hdr: String<256> = String::new();
+                    let _ = hdr.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nVary: Origin\r\n");
+                    if let Some(orig) = cors_origin {
+                        let _ = write!(hdr, "Access-Control-Allow-Origin: {}\r\n", orig);
+                    }
+                    let _ = hdr.push_str("Connection: close\r\n\r\n");
+                    let _ = sock.write_all(hdr.as_bytes()).await;
                     let _ = sock.flush().await;
                 }
                 ("GET", "/events") => {
@@ -3166,19 +2690,28 @@ where
                             "Retry-After: 5\r\n",
                             b"too many sse clients",
                             false,
+                            cors_origin,
                         )
                         .await;
                     } else {
                         let _guard = SseGuard;
                         sock.set_timeout(Some(Duration::from_secs(8)));
-                        let hdr_ok = matches!(
-                            embassy_time::with_timeout(Duration::from_secs(5), async {
-                                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n").await?;
-                                sock.flush().await
-                            })
-                            .await,
-                            Ok(Ok(()))
-                        );
+                        let hdr_ok = {
+                            let mut hdr: String<256> = String::new();
+                            let _ = hdr.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nVary: Origin\r\n");
+                            if let Some(orig) = cors_origin {
+                                let _ = write!(hdr, "Access-Control-Allow-Origin: {}\r\n", orig);
+                            }
+                            let _ = hdr.push_str("\r\n");
+                            matches!(
+                                embassy_time::with_timeout(Duration::from_secs(5), async {
+                                    sock.write_all(hdr.as_bytes()).await?;
+                                    sock.flush().await
+                                })
+                                .await,
+                                Ok(Ok(()))
+                            )
+                        };
                         let mut clean_close = false;
                         if hdr_ok {
                             let (mut prev_ok, mut prev_blk) = {
@@ -3218,6 +2751,9 @@ where
                                     (f.len, f.overflowed, tel.shares_ok, tel.blocks_found)
                                 };
                                 let sent = if overflowed {
+                                    // Never latch permanently if an oversized combined frame overflows
+                                    prev_ok = next_ok;
+                                    prev_blk = next_blk;
                                     true
                                 } else {
                                     let ok = matches!(
@@ -3281,7 +2817,8 @@ where
                     } else {
                         b"{\"ok\":true,\"rebooting\":true}"
                     };
-                    write_http_response(&mut sock, "200 OK", "application/json", body).await;
+                    write_http_response(&mut sock, "200 OK", "application/json", body, cors_origin)
+                        .await;
                     sock.close();
                     Timer::after(Duration::from_millis(250)).await;
                     let _ = on_action(if is_reset {
@@ -3303,12 +2840,19 @@ where
                     send_redirect_captive(&mut sock).await;
                 }
                 ("OPTIONS", _) => {
-                    let resp: &[u8] = if cors_allow_origin {
-                        b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, X-Firmware-Sha256, X-Firmware-Sig\r\nAccess-Control-Max-Age: 600\r\nConnection: close\r\n\r\n"
+                    if origin_allowed {
+                        let mut hdr: String<384> = String::new();
+                        let _ = hdr.push_str("HTTP/1.1 204 No Content\r\nVary: Origin\r\n");
+                        if let Some(orig) = cors_origin {
+                            let _ = write!(hdr, "Access-Control-Allow-Origin: {}\r\n", orig);
+                        }
+                        let _ = hdr.push_str("Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, X-Firmware-Sha256, X-Firmware-Sig\r\nAccess-Control-Max-Age: 600\r\nConnection: close\r\n\r\n");
+                        let _ = sock.write_all(hdr.as_bytes()).await;
                     } else {
-                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    };
-                    let _ = sock.write_all(resp).await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
                     let _ = sock.flush().await;
                 }
                 _ => {
@@ -3318,6 +2862,7 @@ where
                         "application/json",
                         b"{\"error\":\"not found\"}",
                         is_head,
+                        cors_origin,
                     )
                     .await;
                 }
@@ -3338,6 +2883,6 @@ fn parse_boundary(hdr_bytes: &[u8]) -> Option<&str> {
         .windows(9)
         .position(|w| w.eq_ignore_ascii_case(b"boundary="))?;
     let raw_b = ct[idx + 9..].split(';').next().unwrap_or("");
-    let b = raw_b.trim().trim_matches('"');
+    let b = raw_b.trim_ascii().trim_matches('"');
     if b.is_empty() { None } else { Some(b) }
 }

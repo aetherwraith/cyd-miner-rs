@@ -174,8 +174,8 @@ pub fn sha256d_midstate(midstate: &[u32; 8], tail12_be: &[u32; 3], nonce_be: u32
 #[inline(always)]
 fn compress_block_bytes(state: &mut [u32; 8], block: &[u8]) {
     let mut w = [0u32; 16];
-    for (j, chunk) in block[..64].chunks_exact(4).enumerate() {
-        w[j] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (j, chunk) in block[..64].as_chunks::<4>().0.iter().enumerate() {
+        w[j] = u32::from_be_bytes(*chunk);
     }
     sha256_compress(state, &w);
 }
@@ -628,8 +628,8 @@ fn pl_selftest_fn(pl_fn: PlMineFn) -> bool {
         run: AtomicU32::new(1),
         pad80: 0x8000_0000,
     };
-    for i in 0..19 {
-        ctx.hdr[i] = 0x9E37_79B9u32.wrapping_mul((i + 1) as u32);
+    for (i, slot) in ctx.hdr.iter_mut().enumerate() {
+        *slot = 0x9E37_79B9u32.wrapping_mul((i + 1) as u32);
     }
     let mut found = 0usize;
     unsafe {
@@ -671,14 +671,8 @@ impl PlCtx {
             run: AtomicU32::new(1),
             pad80: 0x8000_0000,
         };
-        for i in 0..19 {
-            let off = i * 4;
-            ctx.hdr[i] = u32::from_be_bytes([
-                header[off],
-                header[off + 1],
-                header[off + 2],
-                header[off + 3],
-            ]);
+        for (slot, chunk) in ctx.hdr.iter_mut().zip(header[..76].as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*chunk);
         }
         ctx
     }

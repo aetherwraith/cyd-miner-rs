@@ -31,10 +31,11 @@ jobs:
         with:
           workspaces: host_tests
 
-      - name: Run Rust host unit tests
+      - name: Run Rust host unit tests & clippy
         working-directory: host_tests
         run: |
           HOST="$(rustc -vV | awk '/^host:/{print $2}')"
+          cargo clippy --target "$HOST" --all-targets -- -D warnings
           cargo test --target "$HOST"
 
   build-firmware:
@@ -58,10 +59,11 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Build release firmware & verify ELF invariants
+      - name: Build release firmware, clippy & verify ELF invariants
         shell: bash
         run: |
           source "$HOME/export-esp.sh"
+          cargo +esp clippy --release -- -D warnings
           cargo +esp build --release
           ELF="target/xtensa-esp32-none-elf/release/cyd-miner-rs"
           DEC2FLT="$(xtensa-esp32-elf-nm "$ELF" | grep -c 'dec2flt' || true)"

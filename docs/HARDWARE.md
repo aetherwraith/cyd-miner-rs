@@ -1,6 +1,6 @@
-# Hardware, Sensors & Architecture (`ESP32-2432S028R`)
+# Hardware, Sensors & Architecture (`ESP32-2432S028R` / `ESP32-2432S028C`)
 
-`cyd-miner-rs` targets the **ESP32-2432S028R** ("Cheap Yellow Display" / CYD) with 4 MB SPI flash and an `ILI9341` `320×240` resistive touchscreen.
+`cyd-miner-rs` targets both the resistive **ESP32-2432S028R** (`XPT2046`) and capacitive **ESP32-2432S028C** (`CST820`) "Cheap Yellow Display" (CYD) boards with 4 MB SPI flash and an `ILI9341` or `ST7789` `320×240` TFT.
 
 ---
 
@@ -8,23 +8,23 @@
 
 | Peripheral | Signal | GPIO | Notes |
 | --- | --- | --- | --- |
-| **ILI9341 TFT (`SPI2` DMA)** | `SCK` | `GPIO14` | 40 MHz SPI DMA |
+| **ILI9341 / ST7789 TFT (`SPI2` DMA)** | `SCK` | `GPIO14` | 40 MHz SPI DMA (`2048 B` DMA buffer); runtime `st7789` & `bgr_display` toggles |
 | | `MOSI` | `GPIO13` | |
 | | `MISO` | `GPIO12` | |
 | | `CS` | `GPIO15` | |
 | | `DC` | `GPIO2` | |
-| | `BL` | `GPIO21` | `LEDC` PWM (staged brownout-safe ramp; `ILI9341` `sleep`/`wake` at 0%) |
-| **XPT2046 Touch** | `CLK` | `GPIO25` | Dedicated to touch — DAC1 is never touched |
-| | `MOSI` | `GPIO32` | |
-| | `MISO` | `GPIO39` | Input-only |
-| | `CS` | `GPIO33` | |
-| | `IRQ` | `GPIO36` | Input-only |
-| **RGB LED (Active-Low)** | `Red` | `GPIO4` | `LEDC` PWM |
+| | `BL` | `GPIO21` | `LEDC` PWM (shared `Timer0` with RGB LED; staged brownout-safe ramp; `sleep`/`wake` at 0%) |
+| **Touch (`XPT2046` / `CST820`)** | `CLK / RST` | `GPIO25` | Auto-detected at boot (`CST820` chip ID `0xB4..=0xB7` at `0x15` vs `XPT2046`); DAC1 is never touched |
+| | `MOSI / SCL` | `GPIO32` | `XPT2046` MOSI or `CST820` open-drain SCL |
+| | `MISO` | `GPIO39` | Input-only (`XPT2046` MISO) |
+| | `CS / SDA` | `GPIO33` | `XPT2046` CS or `CST820` open-drain SDA |
+| | `IRQ / INT` | `GPIO36` | Input-only |
+| **RGB LED (Active-Low)** | `Red` | `GPIO4` | `LEDC` PWM (shares `Timer0` with backlight) |
 | | `Green` | `GPIO16` | `LEDC` PWM |
 | | `Blue` | `GPIO17` | `LEDC` PWM |
-| **Onboard LDR** | `ADC` | `GPIO34` | `ADC1_CH6` (auto-overridden when `BH1750` is attached) |
-| **I²C Expansion (`I2C0`)** | `SDA / SCL` | `GPIO22` / `GPIO27` | CN1/P3 connectors; firmware auto-probes both `(27, 22)` and `(22, 27)` |
-| **microSD Slot (`SPI3`)** | `CS` | `GPIO5` | Optional FAT32 `CYDLOG.CSV` logger |
+| **Onboard LDR** | `ADC` | `GPIO34` | `ADC1_CH6` (auto-overridden when `BH1750` is attached; 10 s idle sampling when auto-brightness is off) |
+| **I²C Expansion (`I2C0`)** | `SDA / SCL` | `GPIO22` / `GPIO27` | CN1/P3 connectors; auto-probes `(27, 22)` and `(22, 27)`, upgrades to 400 kHz Fast-Mode for non-SCD4x sensors |
+| **microSD Slot (`SPI3`)** | `CS` | `GPIO5` | Optional FAT32 `CYDLOG.CSV` logger (12 MHz SPI3, 4-row RAM batching) |
 | | `SCK` | `GPIO18` | |
 | | `MISO` | `GPIO19` | |
 | | `MOSI` | `GPIO23` | |
@@ -44,10 +44,12 @@ Connect any supported 3.3 V I²C breakout to the CYD's `GPIO22` and `GPIO27` exp
 | **Bosch `BME280`** | `0x76`, `0x77` (chip ID `0x60`) | Temp, Humidity, Pressure, Altitude | Forced-mode sampling (low self-heating), dew point, absolute humidity, comfort rating, 3h trend |
 | **Bosch `BMP280`** | `0x76`, `0x77` (chip ID `0x58`) | Temp, Pressure, Altitude | Forced-mode sampling, 3h barometric trend & weather forecast |
 | **Sensirion `SHT4x`** (`SHT40`/`41`/`45`) | `0x44`, `0x45` | Temp, Humidity | High-precision single-shot with Sensirion CRC-8 verification (`0x31`/`0xFF`), dew point & comfort rating |
+| **Sensirion `SHT3x`** (`SHT30`/`31`/`35`) | `0x44`, `0x45` | Temp, Humidity | Single-shot high-repeatability (`0x2400`) with Sensirion CRC-8 verification, auto-distinguished from `SHT4x` |
 | **Aosong `AHT20` / `AHT21`** | `0x38` | Temp, Humidity | Single-shot 20-bit temp & RH with CRC-8 verification (`0x31`/`0xFF`), dew point & comfort rating |
-| **Sensirion `SCD4x`** (`SCD40`/`41`) | `0x62` | True CO₂ (`ppm`), Temp, Humidity | Periodic 5 s measurement with CRC-8 verification and `FRESH`/`GOOD`/`STUFFY`/`VENTILATE` ratings |
+| **Sensirion `SCD4x`** (`SCD40`/`41`) | `0x62` | True CO₂ (`ppm`), Temp, Humidity | Periodic 5 s measurement (100 kHz I²C) with CRC-8 verification, `FRESH`/`GOOD`/`STUFFY`/`VENTILATE` ratings, and configurable `co2_alert_ppm` alerts |
+| **ScioSense `ENS160`** | `0x52`, `0x53` | eCO₂ (`ppm`), TVOC (`ppb`), AQI (`1–5`) | Works **standalone** OR as a **companion** alongside any primary Temp/RH sensor (fed live Temp/RH compensation), integrates with `co2_alert_ppm` alerts |
 | **ROHM `BH1750`** | `0x23`, `0x5C` | Ambient Light (`lux`) | Works **standalone** OR as a **companion** alongside any primary sensor above; drives smooth `8%..80%` lux auto-brightness when `auto_brightness` is enabled |
-| **TI `INA219` / `INA226`** | `0x40`–`0x45` | Bus Voltage (`V`), Current (`mA`), Power (`W`), Efficiency (`KH/s/W`) | Works **standalone** OR as a **companion** (skips any `SHT4x`-claimed `0x44`/`0x45`); configurable `ina_shunt_mohm` (`1..5000 mΩ`, default `100 mΩ`) |
+| **TI `INA219` / `INA226`** | `0x40`–`0x45` | Bus Voltage (`V`), Current (`mA`), Power (`W`), Efficiency (`KH/s/W`) | Works **standalone** OR as a **companion** (skips any `SHT4x`/`SHT3x`-claimed `0x44`/`0x45`); configurable `ina_shunt_mohm` (`1..5000 mΩ`, default `100 mΩ`) |
 
 ### Temperature Calibration & Self-Heating Compensation
 - **Active offset (`env_temp_offset`)**: Applied when mining is active (use the Web UI **Calibrate Temp** helper to compute `actual - raw` in one click).
@@ -97,6 +99,7 @@ Defined in [partitions_ota.csv](../partitions_ota.csv):
   - Tap the compact **`RM` ambient pill** to jump straight to `[ENV]`.
 - **`[BENCH]`**:
   - Tap the **`[MINING]` / `[PAUSED]` / `[SCHED]`** pill to toggle mining on/off.
+  - Tap the **`[PRI]` / `[BKUP]`** pill (shown when a backup pool is configured) to switch active pool profile immediately.
 - **`[INFO]`**:
   - Tap the **IP address** to toggle a dynamic `http://<ip>/` QR code modal.
   - Tap **`[FLIP]`**, **`[NIGHT]`**, **`[AUTO]`**, or **`[BRIGHT -/+]`** for instant display control.

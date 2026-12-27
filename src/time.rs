@@ -77,7 +77,7 @@ pub const CITIES: &[(&str, f32, f32, &str)] = &[
 ];
 
 pub fn lookup_city(name: &str) -> Option<(&'static str, f32, f32, &'static str)> {
-    let q = name.trim();
+    let q = name.trim_ascii();
     if q.is_empty() {
         return None;
     }
@@ -94,8 +94,8 @@ pub fn lookup_city(name: &str) -> Option<(&'static str, f32, f32, &'static str)>
     None
 }
 
-pub fn resolve_posix_tz<'a>(tz: &'a str) -> Option<&'a str> {
-    let t = tz.trim();
+pub fn resolve_posix_tz(tz: &str) -> Option<&str> {
+    let t = tz.trim_ascii();
     if t.is_empty() {
         return None;
     }
@@ -157,7 +157,7 @@ pub fn local_datetime(local_secs: i64) -> (i32, u8, u8, u8, u8, u8, u8) {
     )
 }
 
-fn parse_tz_abbr<'a>(s: &'a str) -> Option<&'a str> {
+fn parse_tz_abbr(s: &str) -> Option<&str> {
     if let Some(rest) = s.strip_prefix('<') {
         let end = rest.find('>')?;
         Some(&rest[end + 1..])
@@ -176,7 +176,7 @@ fn parse_tz_abbr<'a>(s: &'a str) -> Option<&'a str> {
 
 /// Parse POSIX signed offset (`[+|-]HH[:MM[:SS]]`) into seconds EAST of UTC.
 /// Note POSIX TZ sign convention is inverted (`EST5` => `-18000`).
-fn parse_posix_offset<'a>(s: &'a str) -> Option<(i32, &'a str)> {
+fn parse_posix_offset(s: &str) -> Option<(i32, &str)> {
     let mut sign = -1i32;
     let mut rest = s;
     if let Some(r) = rest.strip_prefix('-') {
@@ -382,7 +382,7 @@ fn signed_minute_diff(a: f32, b: f32) -> f32 {
 
 /// Parse `"HH:MM"` (`00:00`..`23:59`) into minutes since local midnight (`0..1440`).
 pub fn parse_hhmm_mins(s: &str) -> Option<i16> {
-    let t = s.trim();
+    let t = s.trim_ascii();
     let (hh, mm) = t.split_once(':')?;
     if hh.is_empty()
         || hh.len() > 2

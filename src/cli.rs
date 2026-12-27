@@ -18,6 +18,7 @@ pub struct CliEffects {
     pub config_dirty: bool,
     pub wifi_reconnect: bool,
     pub pool_reconnect: bool,
+    pub pool_switch: Option<u8>,
     pub clear_price: bool,
     pub brightness_pct: Option<u8>,
     pub touch_cal: bool,
@@ -39,51 +40,98 @@ fn say_fmt(args: core::fmt::Arguments<'_>) {
 
 #[inline(never)]
 fn print_logs() {
-    struct UartWriter {
-        wrote: bool,
-        last_nl: bool,
-    }
-    impl core::fmt::Write for UartWriter {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            if !s.is_empty() {
-                self.wrote = true;
-                self.last_nl = s.ends_with('\n');
-                esp_println::print!("{}", s);
-            }
-            Ok(())
+    let mut wrote = false;
+    let mut last_nl = false;
+    crate::logs::read_logs_chunked(|s| {
+        if !s.is_empty() {
+            wrote = true;
+            last_nl = s.ends_with('\n');
+            esp_println::print!("{}", s);
         }
-    }
-    let mut w = UartWriter {
-        wrote: false,
-        last_nl: false,
-    };
-    crate::logs::read_logs(&mut w);
-    if !w.wrote {
+    });
+    if !wrote {
         say("(no buffered logs)");
-    } else if !w.last_nl {
+    } else if !last_nl {
         say("");
     }
 }
 
 const HELP_TEXT: &str = concat!(
     "Commands (quote args containing spaces):\n",
-    "  status | show | logs | env [qnh|reset] | alert test | save | calibrate | reboot\n",
+    "  status | show | logs | env [qnh|reset] | pool <primary|backup> | alert test | save | calibrate | reboot\n",
     "  set wifi <ssid> <password> | set static <ip> <gw> <mask> [dns] | set static off\n",
     "  set mining <on|off> | set minewindow <HH:MM> <HH:MM> | set minewindow off\n",
     "  set qnh <hpa|auto> | set envoffset <-20..20> | set envidleoffset <-20..20> | set envlimit <0|15..50>\n",
-    "  set unit <c|f> | set cycle <on|off> [secs] | set chime <on|off>\n",
+    "  set co2alert <0|600..5000> | set moldalert <on|off> | set unit <c|f> | set cycle <on|off> [secs] | set chime <on|off>\n",
     "  set pool <host> <port> <wallet> [worker]\n",
     "  set backup <host> <port> [user] [pw] [sdiff] | set backup off\n",
     "  set hostname <name> | set currency <gbp|usd|eur> | set coin <auto|btc|bch>\n",
-    "  set brightness <1-100> | set auto <on|off> | set accent <rrggbb> | set st7789 <on|off>\n",
-    "  set flip <on|off> | set invert <on|off> | set timeout <mins> | set inashunt <mohm>\n",
+    "  set brightness <1-100> | set auto <on|off> | set accent <rrggbb> | set st7789 <on|off> | set bgr <on|off>\n",
+    "  set flip <on|off> | set invert <on|off> | set clock12h <on|off> | set timeout <mins> | set inashunt <mohm>\n",
     "  set tz <IANA|POSIX|hours> | set city <name> | set ntp <host|off>\n",
-    "  set night <on|off> [br] [fade_m] | set nightclock <on|off> | set nightwindow <HH:MM> <HH:MM> | set nightwindow off\n",
+    "  set night <on|off> [br] [fade_m] | set nightclock <on|off> | set nccolor <amber|red|cyan|green>\n",
+    "  set nightwindow <HH:MM> <HH:MM> | set nightwindow off\n",
     "  set led <off|status|steady> [br] | set templimit <0-95> | set tempoffset <-30..30>\n",
     "  set mqtt <host> <port> [topic] | set mqtt off | set auth <pass|on|off>\n",
     "  set chainurl <http://host[:port]|off> | set localchain <on|off> | set alerturl <url|off>\n",
     "  set otasha <on|off> | set otahmac <key|off>"
 );
+
+fn parse_set_window(
+    first: Option<&str>,
+    second: Option<&str>,
+    start: &mut i16,
+    end: &mut i16,
+    is_night: bool,
+) -> bool {
+    let usage = if is_night {
+        "ERR: usage: set nightwindow <HH:MM> <HH:MM> | off"
+    } else {
+        "ERR: usage: set minewindow <HH:MM> <HH:MM> | off"
+    };
+    match first {
+        Some(v) if v.eq_ignore_ascii_case("off") || (is_night && v.eq_ignore_ascii_case("solar")) => {
+            *start = -1;
+            *end = -1;
+            say(if is_night {
+                "OK: night window set to solar sunrise/sunset"
+            } else {
+                "OK: mining schedule disabled (24/7)"
+            });
+            true
+        }
+        Some(s) => {
+            if let (Some(st), Some(en)) = (
+                crate::time::parse_hhmm_mins(s),
+                second.and_then(crate::time::parse_hhmm_mins),
+            ) {
+                if st == en {
+                    say("ERR: start and end times must differ");
+                    false
+                } else {
+                    *start = st;
+                    *end = en;
+                    say_fmt(format_args!(
+                        "OK: {} window {:02}:{:02}..{:02}:{:02}",
+                        if is_night { "fixed night" } else { "mining" },
+                        st / 60,
+                        st % 60,
+                        en / 60,
+                        en % 60
+                    ));
+                    true
+                }
+            } else {
+                say(usage);
+                false
+            }
+        }
+        None => {
+            say(usage);
+            false
+        }
+    }
+}
 
 pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> CliEffects {
     let mut fx = CliEffects::default();
@@ -143,9 +191,9 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                             e.pressure_delta_3h,
                             cfg.mining_enabled
                         ));
-                    } else if e.sensor.has_co2() {
+                    } else if e.has_co2_reading() {
                         say_fmt(format_args!(
-                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C Hum={:.1}% CO2={}ppm({}) Dew={:.1}C Lux={:.1} Mining={}",
+                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C Hum={:.1}% CO2={}ppm({}) TVOC={}ppb IAQ={} Lux={:.1} Mining={}",
                             e.sensor.as_str(),
                             e.i2c_addr,
                             e.sda_pin,
@@ -154,7 +202,8 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                             e.humidity_pct,
                             e.co2_ppm,
                             crate::env::co2_rating_desc(e.co2_ppm),
-                            e.dew_point_c,
+                            e.tvoc_ppb,
+                            e.iaq_score,
                             e.lux,
                             cfg.mining_enabled
                         ));
@@ -249,18 +298,21 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 let _ = win_s.push_str("solar");
             }
             say_fmt(format_args!(
-                "Display: br={}% auto={} accent=#{:06x} flip={} invert={} st7789={} timeout={}m night={} (br={}% fade={}m clk={} win={}) shunt={}mOhm",
+                "Display: br={}% auto={} accent=#{:06x} flip={} invert={} st7789={} bgr={} 12h={} timeout={}m night={} (br={}% fade={}m clk={} col={} win={}) shunt={}mOhm",
                 cfg.brightness,
                 cfg.auto_brightness,
                 cfg.accent_rgb & 0x00FF_FFFF,
                 cfg.flip_display,
                 cfg.invert_colors,
                 cfg.st7789,
+                cfg.bgr_display,
+                cfg.clock_12h,
                 cfg.screen_timeout_mins,
                 cfg.night_dim,
                 cfg.night_brightness,
                 cfg.night_fade_mins,
                 cfg.night_clock,
+                cfg.night_clock_color,
                 win_s,
                 cfg.ina_shunt_mohm
             ));
@@ -314,11 +366,13 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 mw_s
             ));
             say_fmt(format_args!(
-                "Env: mining={} off={:.2}C idle={:.2}C lim={:.1}C QNH={:.2}(auto={}) unit={} cycle={}({}s)",
+                "Env: mining={} off={:.2}C idle={:.2}C lim={:.1}C co2Alert={} moldAlert={} QNH={:.2}(auto={}) unit={} cycle={}({}s)",
                 cfg.mining_enabled,
                 cfg.env_temp_offset,
                 cfg.env_idle_offset,
                 cfg.env_temp_limit,
+                cfg.co2_alert_ppm,
+                cfg.mold_alert,
                 cfg.qnh_hpa,
                 cfg.auto_qnh,
                 if cfg.use_fahrenheit { "F" } else { "C" },
@@ -348,13 +402,75 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
             ));
         }
         "set" => match next_arg() {
-            Some("mining") => match next_arg().and_then(parse_bool_flag) {
-                Some(en) => {
-                    cfg.mining_enabled = en;
+            Some(
+                flag @ ("mining"
+                | "auto"
+                | "flip"
+                | "invert"
+                | "otasha"
+                | "chime"
+                | "localchain"
+                | "nightclock"
+                | "st7789"
+                | "bgr"
+                | "clock12h"
+                | "moldalert"),
+            ) => match next_arg().and_then(parse_bool_flag) {
+                Some(on) => {
+                    match flag {
+                        "mining" => cfg.mining_enabled = on,
+                        "auto" => cfg.auto_brightness = on,
+                        "flip" => cfg.flip_display = on,
+                        "invert" => cfg.invert_colors = on,
+                        "otasha" => cfg.ota_require_sha256 = on,
+                        "chime" => cfg.dac_chime = on,
+                        "localchain" => cfg.local_only_chain = on,
+                        "nightclock" => cfg.night_clock = on,
+                        "st7789" => cfg.st7789 = on,
+                        "bgr" => cfg.bgr_display = on,
+                        "clock12h" => cfg.clock_12h = on,
+                        _ => cfg.mold_alert = on,
+                    }
                     fx.config_dirty = true;
-                    say_fmt(format_args!("OK: mining_enabled={}", en));
+                    let note = if matches!(flag, "st7789" | "bgr") {
+                        " (reboot to apply)"
+                    } else {
+                        ""
+                    };
+                    say_fmt(format_args!("OK: {}={}{}", flag, on, note));
                 }
-                None => say("ERR: usage: set mining <on|off>"),
+                None => say_fmt(format_args!("ERR: usage: set {} <on|off>", flag)),
+            },
+            Some("co2alert") => match next_arg().and_then(|s| s.parse::<u16>().ok()) {
+                Some(ppm) if ppm == 0 || (600..=5000).contains(&ppm) => {
+                    cfg.co2_alert_ppm = ppm;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!("OK: co2_alert_ppm={}", ppm));
+                }
+                _ => say("ERR: usage: set co2alert <0|600..5000>"),
+            },
+            Some("nccolor") => match next_arg() {
+                Some(v) => {
+                    let c = if v.eq_ignore_ascii_case("amber") || v == "0" {
+                        Some(0u8)
+                    } else if v.eq_ignore_ascii_case("red") || v == "1" {
+                        Some(1u8)
+                    } else if v.eq_ignore_ascii_case("cyan") || v == "2" {
+                        Some(2u8)
+                    } else if v.eq_ignore_ascii_case("green") || v == "3" {
+                        Some(3u8)
+                    } else {
+                        None
+                    };
+                    if let Some(col) = c {
+                        cfg.night_clock_color = col;
+                        fx.config_dirty = true;
+                        say_fmt(format_args!("OK: night_clock_color={}", col));
+                    } else {
+                        say("ERR: usage: set nccolor <amber|red|cyan|green>");
+                    }
+                }
+                None => say("ERR: usage: set nccolor <amber|red|cyan|green>"),
             },
             Some("qnh") => match next_arg() {
                 Some(v) if v.eq_ignore_ascii_case("auto") => {
@@ -503,10 +619,10 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
                 Some(ip_raw) => {
                     if let (Some(gw_raw), Some(mask_raw)) = (next_arg(), next_arg()) {
-                        let ip = ip_raw.trim();
-                        let gw = gw_raw.trim();
-                        let mask = mask_raw.trim();
-                        let dns = next_arg().unwrap_or("").trim();
+                        let ip = ip_raw.trim_ascii();
+                        let gw = gw_raw.trim_ascii();
+                        let mask = mask_raw.trim_ascii();
+                        let dns = next_arg().unwrap_or("").trim_ascii();
                         let host_ok = |s: &str| {
                             crate::is_valid_ipv4(s) && s != "0.0.0.0" && !s.starts_with("127.")
                         };
@@ -763,19 +879,6 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say("ERR: usage: set coin <auto|btc|bch>");
                 }
             }
-            Some(flag @ ("auto" | "flip" | "invert")) => {
-                if let Some(on) = next_arg().and_then(parse_bool_flag) {
-                    match flag {
-                        "auto" => cfg.auto_brightness = on,
-                        "flip" => cfg.flip_display = on,
-                        _ => cfg.invert_colors = on,
-                    }
-                    fx.config_dirty = true;
-                    say_fmt(format_args!("OK: {}={}", flag, on));
-                } else {
-                    say_fmt(format_args!("ERR: usage: set {} <on|off>", flag));
-                }
-            }
             Some("night") => {
                 if let Some(on) = next_arg().and_then(parse_bool_flag) {
                     let br = match next_arg() {
@@ -819,38 +922,13 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say("ERR: usage: set city <name>");
                 }
             }
-            Some("nightwindow") => match next_arg() {
-                Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("solar") => {
-                    cfg.night_start_mins = -1;
-                    cfg.night_end_mins = -1;
+            Some("nightwindow") => {
+                let a = next_arg();
+                let b = next_arg();
+                if parse_set_window(a, b, &mut cfg.night_start_mins, &mut cfg.night_end_mins, true) {
                     fx.config_dirty = true;
-                    say("OK: night window set to solar sunrise/sunset");
                 }
-                Some(s) => {
-                    if let (Some(st), Some(en)) = (
-                        crate::time::parse_hhmm_mins(s),
-                        next_arg().and_then(crate::time::parse_hhmm_mins),
-                    ) {
-                        if st == en {
-                            say("ERR: start and end times must differ");
-                        } else {
-                            cfg.night_start_mins = st;
-                            cfg.night_end_mins = en;
-                            fx.config_dirty = true;
-                            say_fmt(format_args!(
-                                "OK: fixed night window {:02}:{:02}..{:02}:{:02}",
-                                st / 60,
-                                st % 60,
-                                en / 60,
-                                en % 60
-                            ));
-                        }
-                    } else {
-                        say("ERR: usage: set nightwindow <HH:MM> <HH:MM> | off");
-                    }
-                }
-                None => say("ERR: usage: set nightwindow <HH:MM> <HH:MM> | off"),
-            },
+            }
             Some("chainurl") => match next_arg() {
                 Some(v) if v.eq_ignore_ascii_case("off") => {
                     cfg.chain_api_url.clear();
@@ -858,9 +936,9 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say("OK: chain_api_url cleared (using public HTTPS)");
                 }
                 Some(url) => {
-                    let t = url.trim().trim_end_matches('/');
+                    let t = url.trim_ascii().trim_end_matches('/');
                     if t.len() <= cfg.chain_api_url.capacity()
-                        && crate::https::parse_http_url(t).is_ok_and(|u| !u.is_tls)
+                        && crate::is_valid_http_url(t, false)
                     {
                         cfg.chain_api_url = crate::hstr(t);
                         fx.config_dirty = true;
@@ -878,9 +956,9 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     say("OK: webhook alerts disabled");
                 }
                 Some(url) => {
-                    let t = url.trim();
+                    let t = url.trim_ascii();
                     if t.len() <= cfg.alert_url.capacity()
-                        && crate::https::parse_http_url(t).is_ok()
+                        && crate::is_valid_http_url(t, true)
                     {
                         cfg.alert_url = crate::hstr(t);
                         fx.config_dirty = true;
@@ -890,14 +968,6 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     }
                 }
                 None => say("ERR: usage: set alerturl <http(s)://...|off>"),
-            },
-            Some("otasha") => match next_arg().and_then(parse_bool_flag) {
-                Some(en) => {
-                    cfg.ota_require_sha256 = en;
-                    fx.config_dirty = true;
-                    say_fmt(format_args!("OK: ota_require_sha256={}", en));
-                }
-                None => say("ERR: usage: set otasha <on|off>"),
             },
             Some("otahmac") => match next_arg() {
                 Some(v) if v.eq_ignore_ascii_case("off") => {
@@ -917,38 +987,13 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
                 None => say("ERR: usage: set otahmac <key|off>"),
             },
-            Some("minewindow") => match next_arg() {
-                Some(v) if v.eq_ignore_ascii_case("off") => {
-                    cfg.mine_start_mins = -1;
-                    cfg.mine_end_mins = -1;
+            Some("minewindow") => {
+                let a = next_arg();
+                let b = next_arg();
+                if parse_set_window(a, b, &mut cfg.mine_start_mins, &mut cfg.mine_end_mins, false) {
                     fx.config_dirty = true;
-                    say("OK: mining schedule disabled (24/7)");
                 }
-                Some(s) => {
-                    if let (Some(st), Some(en)) = (
-                        crate::time::parse_hhmm_mins(s),
-                        next_arg().and_then(crate::time::parse_hhmm_mins),
-                    ) {
-                        if st == en {
-                            say("ERR: start and end times must differ");
-                        } else {
-                            cfg.mine_start_mins = st;
-                            cfg.mine_end_mins = en;
-                            fx.config_dirty = true;
-                            say_fmt(format_args!(
-                                "OK: mining window {:02}:{:02}..{:02}:{:02}",
-                                st / 60,
-                                st % 60,
-                                en / 60,
-                                en % 60
-                            ));
-                        }
-                    } else {
-                        say("ERR: usage: set minewindow <HH:MM> <HH:MM> | off");
-                    }
-                }
-                None => say("ERR: usage: set minewindow <HH:MM> <HH:MM> | off"),
-            },
+            }
             Some("ntp") => match next_arg() {
                 Some(v) if v.eq_ignore_ascii_case("off") => {
                     cfg.ntp_host.clear();
@@ -969,38 +1014,6 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     }
                 }
                 None => say("ERR: usage: set ntp <host|off>"),
-            },
-            Some("chime") => match next_arg().and_then(parse_bool_flag) {
-                Some(en) => {
-                    cfg.dac_chime = en;
-                    fx.config_dirty = true;
-                    say_fmt(format_args!("OK: dac_chime={}", en));
-                }
-                None => say("ERR: usage: set chime <on|off>"),
-            },
-            Some("localchain") => match next_arg().and_then(parse_bool_flag) {
-                Some(en) => {
-                    cfg.local_only_chain = en;
-                    fx.config_dirty = true;
-                    say_fmt(format_args!("OK: local_only_chain={}", en));
-                }
-                None => say("ERR: usage: set localchain <on|off>"),
-            },
-            Some("nightclock") => match next_arg().and_then(parse_bool_flag) {
-                Some(en) => {
-                    cfg.night_clock = en;
-                    fx.config_dirty = true;
-                    say_fmt(format_args!("OK: night_clock={}", en));
-                }
-                None => say("ERR: usage: set nightclock <on|off>"),
-            },
-            Some("st7789") => match next_arg().and_then(parse_bool_flag) {
-                Some(en) => {
-                    cfg.st7789 = en;
-                    fx.config_dirty = true;
-                    say_fmt(format_args!("OK: st7789={} (reboot to apply)", en));
-                }
-                None => say("ERR: usage: set st7789 <on|off>"),
             },
             Some("inashunt") => match next_arg().and_then(|s| s.parse::<u16>().ok()) {
                 Some(v) if (1..=5000).contains(&v) => {
@@ -1045,6 +1058,21 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             _ => say("ERR: unknown set target (try 'help')"),
+        },
+        "pool" => match next_arg() {
+            Some(v) if v.eq_ignore_ascii_case("primary") => {
+                fx.pool_switch = Some(1);
+                say("OK: switching to primary pool");
+            }
+            Some(v) if v.eq_ignore_ascii_case("backup") => {
+                if cfg.backup_pool_host.trim_ascii().is_empty() {
+                    say("ERR: no backup pool configured");
+                } else {
+                    fx.pool_switch = Some(2);
+                    say("OK: switching to backup pool");
+                }
+            }
+            _ => say("ERR: usage: pool <primary|backup>"),
         },
         "alert" => match next_arg() {
             Some("test") => {
