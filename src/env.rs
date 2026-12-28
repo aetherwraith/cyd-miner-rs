@@ -193,6 +193,8 @@ pub const fn co2_rating_desc(co2_ppm: u16) -> &'static str {
 /// Sentinel `(hour, minute)` indicating no valid NTP timestamp was recorded for an extreme.
 pub const NO_HHMM: (u8, u8) = (0xFF, 0);
 
+/// Active `I2C0` bus speed in kHz (`0` if no env sensor, `100` or `400`).
+pub static ENV_I2C_KHZ: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 /// Set while an async `I2C0` transfer is in flight so `software_reset()` can wait for it to finish.
 pub static ENV_I2C_BUSY: AtomicBool = AtomicBool::new(false);
 /// True once boot-time I2C sensor detection has finished (guards standalone diag scans).
@@ -328,8 +330,11 @@ pub struct EnvSnapshot {
     pub power_is_226: bool,
     pub power_addr: u8,
     pub bus_v: f32,
+    pub min_bus_v: f32,
     pub current_ma: f32,
     pub power_w: f32,
+    pub daily_mwh: f32,
+    pub bus_khz: u16,
     pub dew_point_c: f32,
     pub abs_humidity_gm3: f32,
     pub pressure_delta_3h: f32,
@@ -377,8 +382,11 @@ impl EnvSnapshot {
             power_is_226: false,
             power_addr: 0,
             bus_v: 0.0,
+            min_bus_v: 0.0,
             current_ma: 0.0,
             power_w: 0.0,
+            daily_mwh: 0.0,
+            bus_khz: 0,
             dew_point_c: 0.0,
             abs_humidity_gm3: 0.0,
             pressure_delta_3h: 0.0,
@@ -1059,17 +1067,25 @@ async fn read_ens160_sample(
         let _busy = I2cBusyGuard::enter();
         let _ = i2c_w_to(i2c, addr, &[0x13, tb[0], tb[1], rb[0], rb[1]]).await;
     }
-    let mut d = [0u8; 5];
+    let mut d = [0u8; 6];
     let ok = {
         let _busy = I2cBusyGuard::enter();
-        i2c_wr_to(i2c, addr, &[0x21], &mut d).await
+        i2c_wr_to(i2c, addr, &[0x20], &mut d).await
     };
     if !ok {
         return None;
     }
-    let tvoc = u16::from_le_bytes([d[1], d[2]]);
-    let eco2 = u16::from_le_bytes([d[3], d[4]]);
-    Some(decode_ens160(d[0], tvoc, eco2))
+    // `DEVICE_STATUS` (0x20) bits [3:2]: 0=Normal, 1=WarmUp (3m), 2=InitialStartUp (1h), 3=Invalid.
+    let validity = (d[0] >> 2) & 0x03;
+    if validity == 3 {
+        return None;
+    }
+    if validity == 1 || validity == 2 {
+        return Some((0, 0, 0));
+    }
+    let tvoc = u16::from_le_bytes([d[2], d[3]]);
+    let eco2 = u16::from_le_bytes([d[4], d[5]]);
+    Some(decode_ens160(d[1], tvoc, eco2))
 }
 
 async fn probe_bh1750(i2c: &mut I2c<'static, esp_hal::Async>) -> Option<u8> {
@@ -1395,13 +1411,32 @@ fn recover_i2c_bus(sda_pin: AnyPin<'static>, scl_pin: AnyPin<'static>) {
 async fn detect_i2c_sensor(
     cfg_i2c: I2cConfig,
     attempts: u8,
-) -> Option<(I2c<'static, esp_hal::Async>, ProbeResult, u8, u8)> {
-    let upgrade_fast = |bus: &mut I2c<'static, esp_hal::Async>, sensor: &ActiveSensor| {
-        if !matches!(sensor, ActiveSensor::Scd4x { .. }) {
-            let fast = I2cConfig::default().with_frequency(Rate::from_khz(400));
-            let _ = bus.apply_config(&fast);
+    allow_fast: bool,
+) -> Option<(I2c<'static, esp_hal::Async>, ProbeResult, u8, u8, u16)> {
+    async fn try_upgrade_fast(
+        bus: &mut I2c<'static, esp_hal::Async>,
+        cfg_100k: I2cConfig,
+        sensor: &ActiveSensor,
+        allow_fast: bool,
+    ) -> u16 {
+        if !allow_fast || matches!(sensor, ActiveSensor::Scd4x { .. }) {
+            return 100;
         }
-    };
+        let fast = I2cConfig::default().with_frequency(Rate::from_khz(400));
+        if bus.apply_config(&fast).is_err() {
+            return 100;
+        }
+        // Verify 1 real I2C read at 400 kHz so weak pull-ups / long wires safely stay on 100 kHz.
+        let (_, addr) = sensor.kind_and_addr();
+        let mut rx = [0u8; 1];
+        if i2c_r_to(bus, addr, &mut rx).await {
+            400
+        } else {
+            let _ = bus.apply_config(&cfg_100k);
+            warn!("Env I2C: 400 kHz probe failed for 0x{:02X}; staying at 100 kHz", addr);
+            100
+        }
+    }
     for attempt in 0..attempts {
         if attempt > 0 {
             Timer::after(Duration::from_millis(120)).await;
@@ -1420,8 +1455,8 @@ async fn detect_i2c_sensor(
                 .with_scl(unsafe { esp_hal::peripherals::GPIO27::steal() })
                 .into_async();
             if let Some(pr) = probe_bus(&mut bus).await {
-                upgrade_fast(&mut bus, &pr.sensor);
-                return Some((bus, pr, 22u8, 27u8));
+                let khz = try_upgrade_fast(&mut bus, cfg_i2c, &pr.sensor, allow_fast).await;
+                return Some((bus, pr, 22u8, 27u8, khz));
             }
         }
 
@@ -1439,8 +1474,8 @@ async fn detect_i2c_sensor(
                 .with_scl(unsafe { esp_hal::peripherals::GPIO22::steal() })
                 .into_async();
             if let Some(pr) = probe_bus(&mut bus2).await {
-                upgrade_fast(&mut bus2, &pr.sensor);
-                return Some((bus2, pr, 27u8, 22u8));
+                let khz = try_upgrade_fast(&mut bus2, cfg_i2c, &pr.sensor, allow_fast).await;
+                return Some((bus2, pr, 27u8, 22u8, khz));
             }
         }
     }
@@ -1461,6 +1496,8 @@ fn reset_snap_extremes(snap: &mut EnvSnapshot) {
     snap.max_hum_pct = 0.0;
     snap.min_hum_hhmm = NO_HHMM;
     snap.max_hum_hhmm = NO_HHMM;
+    snap.min_bus_v = 0.0;
+    snap.daily_mwh = 0.0;
 }
 
 /// Async environmental sensor task on `I2C0` (`GPIO22` / `GPIO27` with automatic SDA/SCL swap).
@@ -1488,13 +1525,14 @@ pub async fn run_env_sensor_task<C, T, P, F, Q, R>(
     let cfg_i2c = I2cConfig::default().with_frequency(Rate::from_khz(100));
     let _ = (i2c0, pin_a, pin_b);
 
-    let Some((i2c, pr, sda_pin, scl_pin)) =
-        alloc::boxed::Box::pin(detect_i2c_sensor(cfg_i2c, 3)).await
+    let Some((i2c, pr, sda_pin, scl_pin, bus_khz)) =
+        alloc::boxed::Box::pin(detect_i2c_sensor(cfg_i2c, 3, true)).await
     else {
         ENV_PROBE_DONE.store(true, Ordering::Release);
         info!("Env sensor: none detected on GPIO22/27 (mining-only mode)");
         return;
     };
+    ENV_I2C_KHZ.store(bus_khz, Ordering::Release);
     ENV_TASK_ACTIVE.store(true, Ordering::Release);
     ENV_PROBE_DONE.store(true, Ordering::Release);
 
@@ -1505,6 +1543,7 @@ pub async fn run_env_sensor_task<C, T, P, F, Q, R>(
         pr,
         sda_pin,
         scl_pin,
+        bus_khz,
         stack,
         get_cfg,
         get_local_day_hhmm,
@@ -1523,6 +1562,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
     pr_init: ProbeResult,
     sda_pin: u8,
     scl_pin: u8,
+    mut bus_khz: u16,
     stack: Stack<'static>,
     get_cfg: C,
     get_local_day_hhmm: T,
@@ -1541,15 +1581,15 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
     let mut lux_addr = pr_init.lux_addr;
     let mut ens_addr = pr_init.ens_addr;
     let mut power_dev = pr_init.power_dev;
+    let mut fast_ok = bus_khz >= 400;
     let mut active: Option<(I2c<'static, esp_hal::Async>, ActiveSensor)> =
         Some((i2c_init, pr_init.sensor));
     let (kind, addr) = active.as_ref().unwrap().1.kind_and_addr();
-    let i2c_khz = if kind == SensorKind::Scd4x { 100 } else { 400 };
     info!(
         "Env sensor detected: {} at 0x{:02X} ({}kHz, SDA=GPIO{}, SCL=GPIO{}, lux={:?}, ens={:?}, pwr={:?})",
         kind.as_str(),
         addr,
-        i2c_khz,
+        bus_khz,
         sda_pin,
         scl_pin,
         lux_addr,
@@ -1590,6 +1630,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
         has_power: power_dev.is_some(),
         power_is_226: power_dev.is_some_and(|p| p.is_226),
         power_addr: power_dev.map_or(0, |p| p.addr),
+        bus_khz,
         ..EnvSnapshot::default()
     };
     let mut hist = EnvHistory::default();
@@ -1605,6 +1646,12 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
         hist.spark_idx = bk.spark_idx % 48;
         if bk.voc_baseline_kohm.is_finite() && (5.0..=2000.0).contains(&bk.voc_baseline_kohm) {
             voc_baseline = bk.voc_baseline_kohm;
+        }
+        if bk.min_bus_v.is_finite() && bk.min_bus_v > 0.5 && bk.min_bus_v < 36.0 {
+            snap.min_bus_v = bk.min_bus_v;
+        }
+        if bk.daily_mwh.is_finite() && bk.daily_mwh >= 0.0 && bk.daily_mwh < 1e7 {
+            snap.daily_mwh = bk.daily_mwh;
         }
         if bk.extremes_valid != 0 {
             snap.extremes_valid = true;
@@ -1651,6 +1698,8 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             min_hum_pct: s.min_hum_pct,
             max_hum_pct: s.max_hum_pct,
             voc_baseline_kohm: voc_base,
+            min_bus_v: s.min_bus_v,
+            daily_mwh: s.daily_mwh,
             press_5m: h.press_5m,
             temp_24h: h.temp_24h,
             press_24h: h.press_24h,
@@ -1658,6 +1707,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
         crate::hw::save_rtc_env(&bk);
     };
     let mut last_rtc_save = Instant::now();
+    let mut last_pwr_sample: Option<Instant> = None;
     let mut last_press_sample = Instant::now();
     let mut last_spark_sample = Instant::now();
     let mut last_qnh_attempt: Option<Instant> = None;
@@ -1686,12 +1736,17 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
 
         // Runtime disconnect / re-probe path (if sensor was lost mid-run)
         if active.is_none() {
-            if let Some((new_i2c, pr, new_sda, new_scl)) = detect_i2c_sensor(cfg_i2c, 1).await {
+            if let Some((new_i2c, pr, new_sda, new_scl, new_khz)) =
+                detect_i2c_sensor(cfg_i2c, 1, fast_ok).await
+            {
+                bus_khz = new_khz;
+                ENV_I2C_KHZ.store(bus_khz, Ordering::Release);
                 let (nk, na) = pr.sensor.kind_and_addr();
                 info!(
-                    "Env sensor reconnected: {} at 0x{:02X} (SDA=GPIO{}, SCL=GPIO{}, lux={:?}, ens={:?}, pwr={:?})",
+                    "Env sensor reconnected: {} at 0x{:02X} ({}kHz, SDA=GPIO{}, SCL=GPIO{}, lux={:?}, ens={:?}, pwr={:?})",
                     nk.as_str(),
                     na,
+                    bus_khz,
                     new_sda,
                     new_scl,
                     pr.lux_addr,
@@ -1710,6 +1765,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 snap.i2c_addr = na;
                 snap.sda_pin = new_sda;
                 snap.scl_pin = new_scl;
+                snap.bus_khz = bus_khz;
                 snap.has_tvoc = pr.ens_addr.is_some();
                 snap.has_lux = pr.lux_addr.is_some();
                 snap.has_power = pr.power_dev.is_some();
@@ -2223,8 +2279,20 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
             if let Some((bv, cma, pw)) = pwr_sample {
                 snap.has_power = true;
                 snap.bus_v = bv;
+                if bv > 0.5 && (snap.min_bus_v <= 0.5 || bv < snap.min_bus_v) {
+                    snap.min_bus_v = bv;
+                }
                 snap.current_ma = cma;
                 snap.power_w = pw;
+                let now_p = Instant::now();
+                if let Some(prev_p) = last_pwr_sample {
+                    let dt_ms =
+                        now_p.saturating_duration_since(prev_p).as_millis().min(60_000) as f32;
+                    if pw.is_finite() && pw > 0.0 {
+                        snap.daily_mwh += pw * (dt_ms / 3600.0);
+                    }
+                }
+                last_pwr_sample = Some(now_p);
             }
             let gas_kohm = if gas_kohm.is_finite() && gas_kohm >= 0.0 {
                 gas_kohm.min(99_999.9)
@@ -2363,6 +2431,10 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
         } else if !is_paused() && !warming_up {
             consec_err = consec_err.saturating_add(1);
             if consec_err >= 5 {
+                if bus_khz >= 400 {
+                    // Sticky 100 kHz downgrade if a 400 kHz bus experienced repeated read errors.
+                    fast_ok = false;
+                }
                 warn!("Env sensor read failed 5x; recovering I2C bus...");
                 active = None; // drops I2c so detect_i2c_sensor can run bus recovery next iteration
                 if snap.connected {

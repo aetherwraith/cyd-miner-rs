@@ -174,6 +174,38 @@ fn parse_tz_abbr(s: &str) -> Option<&str> {
     }
 }
 
+fn parse_u16_ascii(s: &str) -> Option<u16> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 5 {
+        return None;
+    }
+    let mut v = 0u32;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u32;
+    }
+    u16::try_from(v).ok()
+}
+
+fn parse_hms_secs(s: &str, max_h: u16) -> Option<i32> {
+    let mut parts = s.split(':');
+    let h = parse_u16_ascii(parts.next()?)?;
+    let m = match parts.next() {
+        Some(p) => parse_u16_ascii(p)?,
+        None => 0,
+    };
+    let sec = match parts.next() {
+        Some(p) => parse_u16_ascii(p)?,
+        None => 0,
+    };
+    if parts.next().is_some() || h > max_h || m >= 60 || sec >= 60 {
+        return None;
+    }
+    Some((h as i32) * 3600 + (m as i32) * 60 + (sec as i32))
+}
+
 /// Parse POSIX signed offset (`[+|-]HH[:MM[:SS]]`) into seconds EAST of UTC.
 /// Note POSIX TZ sign convention is inverted (`EST5` => `-18000`).
 fn parse_posix_offset(s: &str) -> Option<(i32, &str)> {
@@ -190,18 +222,8 @@ fn parse_posix_offset(s: &str) -> Option<(i32, &str)> {
         .bytes()
         .position(|b| !(b.is_ascii_digit() || b == b':'))
         .unwrap_or(rest.len());
-    let tok = &rest[..end];
-    if tok.is_empty() {
-        return None;
-    }
-    let mut parts = tok.split(':');
-    let h: i32 = parts.next()?.parse().ok()?;
-    let m: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let sec: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    if !(0..=24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
-        return None;
-    }
-    Some((sign * (h * 3600 + m * 60 + sec), &rest[end..]))
+    let secs = parse_hms_secs(&rest[..end], 24)?;
+    Some((sign * secs, &rest[end..]))
 }
 
 fn parse_time_of_day(s: &str) -> i32 {
@@ -213,14 +235,9 @@ fn parse_time_of_day(s: &str) -> i32 {
     } else if let Some(r) = rest.strip_prefix('+') {
         rest = r;
     }
-    let mut parts = rest.split(':');
-    let h: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(2);
-    let m: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let sec: i32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    if !(0..=167).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
-        return 2 * 3600;
-    }
-    sign * (h * 3600 + m * 60 + sec)
+    parse_hms_secs(rest, 167)
+        .map(|secs| sign * secs)
+        .unwrap_or(2 * 3600)
 }
 
 fn parse_m_rule(s: &str) -> Option<PosixRule> {
@@ -230,10 +247,10 @@ fn parse_m_rule(s: &str) -> Option<PosixRule> {
         None => (body, None),
     };
     let mut dp = date_part.split('.');
-    let month: u8 = dp.next()?.parse().ok()?;
-    let week: u8 = dp.next()?.parse().ok()?;
-    let dow: u8 = dp.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=5).contains(&week) || dow > 6 {
+    let month = parse_u16_ascii(dp.next()?)? as u8;
+    let week = parse_u16_ascii(dp.next()?)? as u8;
+    let dow = parse_u16_ascii(dp.next()?)? as u8;
+    if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=5).contains(&week) || dow > 6 {
         return None;
     }
     let secs_in_day = time_part.map(parse_time_of_day).unwrap_or(2 * 3600);
@@ -262,6 +279,50 @@ fn rule_to_utc(year: i32, rule: PosixRule, local_offset_secs: i32) -> i64 {
     }
     let midnight_utc = (d1 + day - 1) * 86_400;
     midnight_utc + rule.secs_in_day as i64 - local_offset_secs as i64
+}
+
+/// Validate whether `tz` is a recognized IANA zone, integer hour offset (`-12..=14`), `UTC`/`UTC0`,
+/// or a syntactically valid POSIX TZ string.
+pub fn is_valid_tz(tz: &str) -> bool {
+    let t = tz.trim_ascii();
+    if t.is_empty() || t.len() > 48 {
+        return false;
+    }
+    if let Ok(hrs) = t.parse::<i16>() {
+        return (-12..=14).contains(&hrs);
+    }
+    if t.eq_ignore_ascii_case("UTC") || t.eq_ignore_ascii_case("UTC0") {
+        return true;
+    }
+    let Some(posix) = resolve_posix_tz(t) else {
+        return false;
+    };
+    let Some(after_std) = parse_tz_abbr(posix) else {
+        return false;
+    };
+    let Some((_, after_off)) = parse_posix_offset(after_std) else {
+        return false;
+    };
+    if after_off.is_empty() {
+        return true;
+    }
+    let Some(after_dst) = parse_tz_abbr(after_off) else {
+        return false;
+    };
+    let after_dst_off = match parse_posix_offset(after_dst) {
+        Some((_, r)) => r,
+        None => after_dst,
+    };
+    if after_dst_off.is_empty() {
+        return true;
+    }
+    let Some(rules) = after_dst_off.strip_prefix(',') else {
+        return false;
+    };
+    let Some((r1, r2)) = rules.split_once(',') else {
+        return false;
+    };
+    parse_m_rule(r1).is_some() && parse_m_rule(r2).is_some()
 }
 
 /// Compute local UTC offset in seconds (including POSIX DST if applicable).

@@ -5,8 +5,11 @@ use core::fmt::Write;
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::Duration;
-use embedded_io_async::{Read as AsyncRead, Write as AsyncWrite};
-use embedded_tls::{Aes128GcmSha256, TlsConfig, TlsConnection, TlsContext, UnsecureProvider};
+use embedded_io_async::{ErrorType, Read as AsyncRead, Write as AsyncWrite};
+use embedded_tls::{
+    Aes128GcmSha256, CertificateEntryRef, CertificateRef, CertificateVerifyRef, CryptoProvider,
+    TlsCipherSuite, TlsConfig, TlsConnection, TlsContext, TlsError, TlsVerifier,
+};
 use esp_hal::rng::Rng;
 use heapless::String;
 use rand_core::{CryptoRng, RngCore};
@@ -172,15 +175,6 @@ pub fn write_get_request_range(
     write_http_get_inner(req, u.header_host(), u.path, u.prepend_slash, keep_alive, range_start)
 }
 
-/// Format an HTTP/1.1 `GET` request from a `ParsedHttpUrl`.
-pub fn write_get_request(
-    req: &mut dyn Write,
-    u: &ParsedHttpUrl<'_>,
-    keep_alive: bool,
-) -> core::fmt::Result {
-    write_get_request_range(req, u, keep_alive, None)
-}
-
 /// Connect TCP with explicit connect & I/O timeouts.
 pub async fn open_tcp_with_timeout(
     sock: &mut TcpSocket<'_>,
@@ -268,6 +262,121 @@ impl<S: AsyncRead + AsyncWrite> AsyncWrite for CleanTls<'_, S> {
     }
 }
 
+/// Lightweight `embedded-tls` verifier supporting optional SHA-256 DER leaf/CA certificate pinning.
+struct PinnedVerifier {
+    pin: Option<[u8; 32]>,
+}
+
+impl<CipherSuite: TlsCipherSuite> TlsVerifier<CipherSuite> for PinnedVerifier {
+    fn set_hostname_verification(&mut self, _hostname: &str) -> Result<(), TlsError> {
+        Ok(())
+    }
+
+    fn verify_certificate(
+        &mut self,
+        _transcript: &CipherSuite::Hash,
+        cert: CertificateRef,
+    ) -> Result<(), TlsError> {
+        let Some(expected) = self.pin else {
+            return Ok(());
+        };
+        for entry in &cert.entries {
+            let der = match *entry {
+                CertificateEntryRef::X509(b) | CertificateEntryRef::RawPublicKey(b) => b,
+            };
+            let digest = crate::sha256_miner::sha256(der);
+            if crate::sha256_miner::ct_eq_32(&digest, &expected) {
+                return Ok(());
+            }
+        }
+        Err(TlsError::InvalidCertificate)
+    }
+
+    fn verify_signature(&mut self, _verify: CertificateVerifyRef) -> Result<(), TlsError> {
+        Ok(())
+    }
+}
+
+/// Custom `CryptoProvider` omitting client-cert ECDSA signing (dead-stripping ~11.5 KB of unused
+/// `p256::ecdsa::SigningKey` / `client_cert_verify` codegen) while enabling optional SHA-256 pinning.
+struct PinProvider<'a> {
+    rng: &'a mut HalRng,
+    verifier: PinnedVerifier,
+}
+
+impl CryptoProvider for PinProvider<'_> {
+    type CipherSuite = Aes128GcmSha256;
+    type Signature = [u8; 0];
+
+    fn rng(&mut self) -> impl rand_core::CryptoRng + rand_core::RngCore {
+        &mut *self.rng
+    }
+
+    fn verifier(&mut self) -> Result<&mut impl TlsVerifier<Self::CipherSuite>, TlsError> {
+        Ok(&mut self.verifier)
+    }
+}
+
+/// Unified concrete HTTP/HTTPS stream so `read_http_head` and `run_get_batch` monomorphize once
+/// across plain TCP, HTTPS, and OTA URL streams (saving ~6.5 KB `.text`).
+pub enum HttpStream<'a, 'b> {
+    Tcp(&'a mut TcpSocket<'b>),
+    Tls(&'a mut CleanTls<'b, TcpSocket<'b>>),
+}
+
+#[derive(Debug)]
+pub struct HttpIoErr;
+
+impl core::fmt::Display for HttpIoErr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("http io")
+    }
+}
+
+impl core::error::Error for HttpIoErr {}
+
+impl embedded_io_async::Error for HttpIoErr {
+    fn kind(&self) -> embedded_io_async::ErrorKind {
+        embedded_io_async::ErrorKind::Other
+    }
+}
+
+impl ErrorType for HttpStream<'_, '_> {
+    type Error = HttpIoErr;
+}
+
+impl AsyncRead for HttpStream<'_, '_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        match self {
+            HttpStream::Tcp(s) => s.read(buf).await.map_err(|_| HttpIoErr),
+            HttpStream::Tls(t) => t.read(buf).await.map_err(|_| HttpIoErr),
+        }
+    }
+}
+
+impl AsyncWrite for HttpStream<'_, '_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        match self {
+            HttpStream::Tcp(s) => s.write(buf).await.map_err(|_| HttpIoErr),
+            HttpStream::Tls(t) => t.write(buf).await.map_err(|_| HttpIoErr),
+        }
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        match self {
+            HttpStream::Tcp(s) => s.flush().await.map_err(|_| HttpIoErr),
+            HttpStream::Tls(t) => t.flush().await.map_err(|_| HttpIoErr),
+        }
+    }
+}
+
+/// Typed transport error distinguishing TCP I/O failures from TLS alert/record errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportErr {
+    Io,
+    Tls,
+}
+
 /// Unified split-I/O read half shared by TLS Stratum (`net_tasks.rs`) and `mqtts://` (`mqtt.rs`).
 pub enum TransportRx<'t, 's: 't, 'a: 's> {
     Tcp(&'t core::cell::RefCell<embassy_net::tcp::TcpReader<'a>>),
@@ -282,58 +391,87 @@ pub enum TransportTx<'t, 's: 't, 'a: 's> {
 
 impl<'t, 's: 't, 'a: 's> TransportRx<'t, 's, 'a> {
     // SAFETY/INVARIANT: `Tcp(r)` points to the dedicated rx RefCell owned exclusively by this `TransportRx`.
-    #[allow(clippy::await_holding_refcell_ref, clippy::result_unit_err)]
-    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+    #[allow(clippy::await_holding_refcell_ref)]
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportErr> {
         match self {
             Self::Tcp(r) => {
                 let mut rx = r.borrow_mut();
-                rx.read(buf).await.map_err(|_| ())
+                rx.read(buf).await.map_err(|_| TransportErr::Io)
             }
             Self::Tls(t) => match t.read(buf).await {
                 Ok(n) => Ok(n),
-                Err(embedded_tls::TlsError::ConnectionClosed) => Ok(0),
-                Err(_) => Err(()),
+                Err(TlsError::ConnectionClosed) => Ok(0),
+                Err(_) => Err(TransportErr::Tls),
             },
         }
     }
 }
 
-#[allow(clippy::await_holding_refcell_ref, clippy::result_unit_err)]
+#[allow(clippy::await_holding_refcell_ref)]
 impl<'t, 's: 't, 'a: 's> TransportTx<'t, 's, 'a> {
-    pub async fn write_raw(&mut self, buf: &[u8]) -> Result<(), ()> {
+    pub async fn write_raw(&mut self, buf: &[u8]) -> Result<(), TransportErr> {
         match self {
             Self::Tcp(w) => {
                 let mut tx = w.borrow_mut();
-                tx.write_all(buf).await.map_err(|_| ())
+                tx.write_all(buf).await.map_err(|_| TransportErr::Io)
             }
-            Self::Tls(t) => t.write_all(buf).await.map_err(|_| ()),
+            Self::Tls(t) => t.write_all(buf).await.map_err(|_| TransportErr::Tls),
         }
     }
 
-    pub async fn flush(&mut self) -> Result<(), ()> {
+    pub async fn flush(&mut self) -> Result<(), TransportErr> {
         match self {
             Self::Tcp(w) => {
                 let mut tx = w.borrow_mut();
-                tx.flush().await.map_err(|_| ())
+                tx.flush().await.map_err(|_| TransportErr::Io)
             }
-            Self::Tls(t) => t.flush().await.map_err(|_| ()),
+            Self::Tls(t) => t.flush().await.map_err(|_| TransportErr::Tls),
         }
     }
 
-    pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), ()> {
+    pub async fn write_and_flush(&mut self, buf: &[u8]) -> Result<(), TransportErr> {
         self.write_raw(buf).await?;
         self.flush().await
     }
+}
 
-    pub async fn write_and_flush(&mut self, buf: &[u8]) -> Result<(), ()> {
-        self.write_all(buf).await
+/// Open an `embedded-tls` session over any async `Read + Write` transport with optional SHA-256
+/// leaf/CA DER certificate pinning (`pin`). Enforces a 6 KB heap headroom floor before boxing the
+/// handshake future (`Box::pin(tls.open)`) so peak heap never OOM-panics.
+pub async fn open_tls_io_pinned<'a, S: AsyncRead + AsyncWrite + 'a>(
+    sock: S,
+    host: &str,
+    tls_rx: &'a mut [u8],
+    tls_tx: &'a mut [u8],
+    timeout_s: u64,
+    pin: Option<[u8; 32]>,
+) -> Result<TlsConnection<'a, S, Aes128GcmSha256>, &'static str> {
+    if esp_alloc::HEAP.free() < 6_144 {
+        return Err("low heap for tls handshake");
     }
+    let cfg = if host.parse::<core::net::IpAddr>().is_ok() {
+        TlsConfig::new()
+    } else {
+        TlsConfig::new().with_server_name(host)
+    };
+    let mut tls: TlsConnection<'a, S, Aes128GcmSha256> = TlsConnection::new(sock, tls_rx, tls_tx);
+    let mut rng = HalRng(Rng::new());
+    let provider = PinProvider {
+        rng: &mut rng,
+        verifier: PinnedVerifier { pin },
+    };
+    let open_fut = alloc::boxed::Box::pin(tls.open(TlsContext::new(&cfg, provider)));
+    embassy_time::with_timeout(Duration::from_secs(timeout_s), open_fut)
+        .await
+        .map_err(|_| "tls handshake timeout")?
+        .map_err(|e| match e {
+            TlsError::InvalidCertificate => "tls cert pin mismatch",
+            _ => "tls handshake failed",
+        })?;
+    Ok(tls)
 }
 
 /// Open an unpinned `embedded-tls` session over any async `Read + Write` transport.
-/// Boxes the handshake future (`tls.open`) so X25519/transcript state (~2–4 KB) drops immediately
-/// after handshake instead of bloating long-lived Stratum/MQTT futures.
-/// Skips RFC 6066 SNI when `host` is a literal IP address.
 pub async fn open_tls_io<'a, S: AsyncRead + AsyncWrite + 'a>(
     sock: S,
     host: &str,
@@ -341,23 +479,7 @@ pub async fn open_tls_io<'a, S: AsyncRead + AsyncWrite + 'a>(
     tls_tx: &'a mut [u8],
     timeout_s: u64,
 ) -> Result<TlsConnection<'a, S, Aes128GcmSha256>, &'static str> {
-    let cfg = if host.parse::<core::net::IpAddr>().is_ok() {
-        TlsConfig::new()
-    } else {
-        TlsConfig::new().with_server_name(host)
-    };
-    let mut tls: TlsConnection<'a, S, Aes128GcmSha256> =
-        TlsConnection::new(sock, tls_rx, tls_tx);
-    let mut rng = HalRng(Rng::new());
-    let open_fut = alloc::boxed::Box::pin(tls.open(TlsContext::new(
-        &cfg,
-        UnsecureProvider::new::<Aes128GcmSha256>(&mut rng),
-    )));
-    embassy_time::with_timeout(Duration::from_secs(timeout_s), open_fut)
-        .await
-        .map_err(|_| "tls handshake timeout")?
-        .map_err(|_| "tls handshake failed")?;
-    Ok(tls)
+    open_tls_io_pinned(sock, host, tls_rx, tls_tx, timeout_s, None).await
 }
 
 /// Open an unpinned `embedded-tls` session over an already-connected `TcpSocket`.
@@ -763,8 +885,8 @@ pub async fn send_all<W: AsyncWrite>(stream: &mut W, req: &[u8]) -> Result<(), &
     Ok(())
 }
 
-async fn run_get_batch<S: AsyncRead + AsyncWrite>(
-    stream: &mut S,
+async fn run_get_batch(
+    stream: &mut HttpStream<'_, '_>,
     hdr_host: &str,
     paths: &[&str],
     idx: &mut usize,
@@ -805,7 +927,7 @@ async fn run_get_batch<S: AsyncRead + AsyncWrite>(
     false
 }
 
-/// Plain-HTTP sibling to `https_get_many` for local LAN servers (zero TLS RAM).
+/// Plain-HTTP sibling to `https_get_many_ip` for local LAN servers (zero TLS RAM).
 pub async fn http_get_many(
     stack: Stack<'static>,
     host: &str,
@@ -834,34 +956,16 @@ pub async fn http_get_many(
         if open_tcp_with_timeout(&mut sock, ip, port, 3, 5).await.is_err() {
             return;
         }
-        if !run_get_batch(&mut sock, hdr_host, paths, &mut idx, &mut req, body_buf, on_resp).await {
+        let mut stream = HttpStream::Tcp(&mut sock);
+        if !run_get_batch(&mut stream, hdr_host, paths, &mut idx, &mut req, body_buf, on_resp).await
+        {
             return;
         }
     }
 }
 
-/// Resolve an HTTPS host once and send one or more `GET` requests (reusing keep-alive when allowed,
-/// or reconnecting cleanly if the server sends `Connection: close` / close-delimited response).
-pub async fn https_get_many(
-    stack: Stack<'static>,
-    host: &str,
-    paths: &[&str],
-    tls_rx: &mut [u8],
-    tls_tx: &mut [u8],
-    body_buf: &mut [u8],
-    on_resp: &mut dyn FnMut(usize, &str),
-) {
-    let Ok(Some(ip)) =
-        embassy_time::with_timeout(Duration::from_secs(5), crate::resolve_host(stack, host)).await
-    else {
-        log::warn!("TLS {}: DNS failed/timeout", host);
-        return;
-    };
-    https_get_many_ip(stack, host, ip, paths, tls_rx, tls_tx, body_buf, on_resp).await;
-}
-
-/// Same as `https_get_many` with a pre-resolved `IpAddress` so callers can perform DNS before
-/// locking `TLS_GATE`, asserting `TLS_ACTIVE`, and allocating 17.6 KB TLS buffers.
+/// Send one or more HTTPS `GET` requests to a pre-resolved `IpAddress` so callers can perform DNS
+/// before locking `TLS_GATE`, asserting `TLS_ACTIVE`, and allocating 17.6 KB TLS buffers.
 #[allow(clippy::too_many_arguments)]
 pub async fn https_get_many_ip(
     stack: Stack<'static>,
@@ -873,7 +977,7 @@ pub async fn https_get_many_ip(
     body_buf: &mut [u8],
     on_resp: &mut dyn FnMut(usize, &str),
 ) {
-    let Some(mut rx_buf) = try_alloc_vec(2048, 0u8) else {
+    let Some(mut rx_buf) = try_alloc_vec(1024, 0u8) else {
         return;
     };
     let Some(mut tx_buf) = try_alloc_vec(512, 0u8) else {
@@ -895,7 +999,8 @@ pub async fn https_get_many_ip(
                 return;
             }
         };
-        if !run_get_batch(&mut tls, host, paths, &mut idx, &mut req, body_buf, on_resp).await {
+        let mut stream = HttpStream::Tls(&mut tls);
+        if !run_get_batch(&mut stream, host, paths, &mut idx, &mut req, body_buf, on_resp).await {
             return;
         }
     }

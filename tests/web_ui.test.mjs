@@ -88,7 +88,7 @@ test("dynamic SHA-256 matches Node crypto across NIST & boundary lengths", () =>
     assert.equal(sha256Hex(buf), expected);
   }
   // Verify update.html dynamic SHA-256 matches too
-  const updMatch = updateScript.match(/const sha256Hex=u8=>\{[\s\S]*?\n  \};/);
+  const updMatch = updateScript.match(/function sha256Hex\(u8\)\{[\s\S]*?\n\}/);
   assert.ok(updMatch, "update.html sha256Hex found");
   const updSha = new Function(updMatch[0] + "\nreturn sha256Hex;")();
   for (const buf of inputs) {
@@ -216,4 +216,162 @@ test("v1.4.0 UI controls, Fleet Aggregator, Config Diff, Pool Switch & async 202
     assert.ok(indexHtml.includes(needle), `index.html missing ${needle}`);
   }
   assert.ok(updateHtml.includes("202"), "update.html must handle 202 Accepted async URL OTA");
+});
+
+test("v1.5.0 UI wiring: toast, tls_pin, 1h dual chart, Fleet pool switch/SSE, update.html pre-check & otaState", () => {
+  for (const needle of [
+    "f_tpin",
+    "tls_pin",
+    "toast(",
+    "hist_svg",
+    "fleetPoolSwitch",
+    "toggleFleetSse",
+    "fl_sse",
+    "fl_feed",
+    "runFleetOta",
+    "x.tag",
+    "config_flash_seq",
+    "i2c_khz",
+    "touch_chip",
+    "visibilitychange",
+    "sec-d",
+  ]) {
+    assert.ok(indexHtml.includes(needle), `index.html missing ${needle}`);
+  }
+  for (const needle of [
+    "validateEsp32Bin",
+    "waitReboot",
+    "otaState",
+    "otaError",
+    "sha256Required",
+    "ROLLBACK detected",
+  ]) {
+    assert.ok(updateHtml.includes(needle), `update.html missing ${needle}`);
+  }
+});
+
+test("v1.5.0 VM behavioral tests: applyTel (ENS160/BME688/INA226), openDiag incidents, renderFleet & update.html bin check", async () => {
+  // Minimal DOM harness for running index.html script in an isolated Function sandbox
+  const elems = new Map();
+  const makeNode = (tag = "div") => {
+    const node = {
+      tagName: tag,
+      value: "",
+      checked: false,
+      textContent: "",
+      innerHTML: "",
+      className: "",
+      style: {},
+      dataset: {},
+      children: [],
+      firstChild: null,
+      firstElementChild: null,
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v; },
+      scrollIntoView() {},
+      append(...items) { this.children.push(...items); this.firstElementChild = this.children[0] || null; },
+      prepend(item) { this.children.unshift(item); this.firstElementChild = this.children[0] || null; },
+      classList: { toggle() {} },
+    };
+    return node;
+  };
+  const doc = {
+    getElementById(id) {
+      if (!elems.has(id)) elems.set(id, makeNode());
+      return elems.get(id);
+    },
+    createElement(tag) { return makeNode(tag); },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    hidden: false,
+    documentElement: { style: { props: {}, setProperty(k, v) { this.props[k] = v; } } },
+  };
+  let mockFetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" });
+  const sandbox = new Function(
+    "document", "window", "location", "localStorage", "fetch", "setTimeout", "clearTimeout",
+    "setInterval", "clearInterval", "confirm", "prompt", "AbortController",
+    indexScript + "\nreturn { applyTel, openDiag, renderFleet, buildBody, fillForm, fleet };"
+  );
+  const ctx = sandbox(
+    doc,
+    { addEventListener() {} },
+    { hostname: "192.168.4.60" },
+    { getItem: () => null, setItem() {}, removeItem() {} },
+    (...a) => mockFetch(...a),
+    () => 1,
+    () => {},
+    () => 1,
+    () => {},
+    () => true,
+    () => null,
+    AbortController
+  );
+
+  // 1) ENS160 standalone hides Calibrate Temp & displays IAQ/CO2 cleanly without stray bullets
+  ctx.applyTel({
+    hostname: "rig-ens", ip: "192.168.4.61", version: "1.5.0-rs", coin: "btc", currency: "gbp",
+    rate_khs: 1015, hw_khs: 980, sw_khs: 35, shares_ok: 5, shares_rej: 0, pool_diff: 1,
+    session_best: 12, best_diff: 50, jobs: 10, pool_connected: true, mining_enabled: true,
+    env: {
+      connected: true, sensor: "ENS160", addr: 0x53, sda: 22, scl: 27,
+      co2_ppm: 650, co2_desc: "Good", tvoc_ppb: 90, has_tvoc: true, iaq: 2, iaq_desc: "Good",
+      pressure_hpa: 0, temp_c: 0, raw_temp_c: 0, humidity: 0,
+    },
+    pwr: { connected: true, chip: "INA226", v: 4.95, min_v: 4.78, ma: 220, w: 1.09, mwh: 140, eff: 931 },
+  });
+  assert.equal(doc.getElementById("cal_btn").style.display, "none");
+  assert.ok(doc.getElementById("e_hum").textContent.includes("IAQ 2"));
+  assert.ok(doc.getElementById("e_iaq").textContent.includes("650 ppm"));
+  assert.ok(doc.getElementById("pw_sub").textContent.includes("min 4.78V"));
+  assert.ok(doc.getElementById("pw_sub").textContent.includes("140mWh"));
+
+  // 2) openDiag renders incidents with `x.tag` (not undefined `x.ev`) & new v1.5.0 diag fields
+  mockFetch = async (url) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      hw_loop_tier: 1, hw_loop_name: "asm_v2", hw_false_hits: 0, hw_stalls: 0,
+      touch_chip: "CST820", ldr_raw: 1200, config_flash_seq: 9, heap_free: 74000, heap_min_free: 62000,
+      reset_reason: "power_on", uptime_s: 120, ota_state: "idle", ota_error: "",
+      env_sensor: "BMP280", env_addr: 0x76, env_sda: 22, env_scl: 27, i2c_khz: 400,
+      sd_present: false, i2c_addrs: ["0x76"], incidents: [{ up: 0, tag: "wifi_drop" }],
+    }),
+  });
+  await ctx.openDiag(false);
+  const diagTxt = doc.getElementById("diag_pre").textContent;
+  assert.ok(diagTxt.includes("0s wifi_drop"), `expected incident tag in diag: ${diagTxt}`);
+  assert.ok(diagTxt.includes("CST820"));
+  assert.ok(diagTxt.includes("cfg_seq=9"));
+  assert.ok(diagTxt.includes("400kHz"));
+
+  // 3) renderFleet surfaces SAFE-MODE and no-pool alerts
+  ctx.fleet.push(
+    { _ip: "192.168.4.30", hostname: "nm2", version: "1.5.0-rs", rate_khs: 1000, safe_mode: true, pool_connected: true },
+    { _ip: "192.168.4.31", hostname: "nm3", version: "1.5.0-rs", rate_khs: 0, pool_connected: false, mining_enabled: true }
+  );
+  ctx.renderFleet(false);
+  const alerts = doc.getElementById("fl_al").textContent;
+  assert.ok(alerts.includes("nm2 SAFE-MODE"), alerts);
+  assert.ok(alerts.includes("nm3 no pool"), alerts);
+
+  // 4) fillForm + buildBody handles tls_pin and clamps co2_alert_ppm < 600 -> 600
+  ctx.fillForm({
+    pool_host: "solo.ckpool.org", pool_port: 3333, wallet: "bc1qtest",
+    tls_pin: "a".repeat(64), co2_alert_ppm: 300,
+  });
+  const built = ctx.buildBody();
+  assert.equal(built.tls_pin, "a".repeat(64));
+  assert.equal(built.co2_alert_ppm, 600);
+
+  // 5) update.html validateEsp32Bin rejects non-ESP32 and accepts valid header
+  const vMatch = updateScript.match(/function validateEsp32Bin\(buf\)\{[\s\S]*?\n\}/);
+  assert.ok(vMatch, "validateEsp32Bin found");
+  const validateEsp32Bin = new Function(vMatch[0] + "\nreturn validateEsp32Bin;")();
+  assert.ok(validateEsp32Bin(new Uint8Array(2048)).err);
+  const goodBin = new Uint8Array(2048);
+  goodBin[0] = 0xe9;
+  new DataView(goodBin.buffer).setUint32(32, 0xabcd5432, true);
+  goodBin.set(new TextEncoder().encode("1.5.0"), 48);
+  goodBin.set(new TextEncoder().encode("cyd-miner-rs"), 80);
+  assert.deepEqual(validateEsp32Bin(goodBin), { version: "1.5.0", project: "cyd-miner-rs" });
 });

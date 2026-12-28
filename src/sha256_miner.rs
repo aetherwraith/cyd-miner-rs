@@ -393,10 +393,6 @@ pub fn mine_chunk_sw(
     count: u32,
 ) -> (Option<(u32, [u8; 32])>, u32) {
     let mut tail16 = [0u32; 4];
-    let tail_bytes = unsafe { core::slice::from_raw_parts_mut(tail16.as_mut_ptr() as *mut u8, 16) };
-    tail_bytes[0..4].copy_from_slice(&job.bake[0].to_be_bytes());
-    tail_bytes[4..8].copy_from_slice(&job.bake[1].to_be_bytes());
-    tail_bytes[8..12].copy_from_slice(&job.bake[2].to_be_bytes());
 
     let end = start_nonce.wrapping_add(count);
     let mut nonce = start_nonce;
@@ -698,6 +694,9 @@ impl PlCtx {
     }
 }
 
+/// Set by Core 1 when `record_health` demotes `HW_LOOP_TIER` so Core 0 can log & record an incident.
+pub static HW_TIER_DEMOTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Wrapper proving a [`PlCtx`] lives in `'static` storage so cross-core `HW_RUN_PTR` aborts can never UAF,
 /// paired with its cached 64-byte `midstate` and runtime HW candidate health counters.
 pub struct StaticPlCtx {
@@ -746,6 +745,7 @@ impl StaticPlCtx {
                 let tier = HW_LOOP_TIER.load(Ordering::Relaxed);
                 if tier < 2 {
                     HW_LOOP_TIER.store(tier + 1, Ordering::Relaxed);
+                    HW_TIER_DEMOTED.store(true, Ordering::Release);
                 }
             }
             self.health_hits = 0;

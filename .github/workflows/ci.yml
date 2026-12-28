@@ -7,12 +7,16 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   host-tests:
-    name: Host Rust & Web UI Tests
+    name: Host Rust, Python & Web UI Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,7 +28,14 @@ jobs:
       - name: Run Web UI JS unit tests
         run: node --test tests/web_ui.test.mjs
 
+      - name: Run fleet CLI Python syntax & unit tests
+        run: |
+          python3 -m py_compile tools/fleet.py
+          python3 -m unittest discover -s tests -v
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache host_tests cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -71,7 +82,7 @@ jobs:
           test "$DEC2FLT" -eq 0
           xtensa-esp32-elf-size "$ELF"
 
-      - name: Generate OTA image & SHA-256
+      - name: Generate OTA image, verify partition size & SHA-256
         shell: bash
         run: |
           ELF="target/xtensa-esp32-none-elf/release/cyd-miner-rs"
@@ -82,6 +93,9 @@ jobs:
             OUT="cyd-miner-rs.bin"
           fi
           espflash save-image --chip esp32 --flash-size 4mb "$ELF" "$OUT"
+          BIN_SZ="$(stat -c%s "$OUT")"
+          echo "OTA binary size: ${BIN_SZ} bytes (limit 1966080)"
+          test "$BIN_SZ" -le 1966080
           sha256sum "$OUT" > "${OUT}.sha256"
           cat "${OUT}.sha256"
           echo "OTA_BIN=$OUT" >> "$GITHUB_ENV"
@@ -95,14 +109,29 @@ jobs:
             ${{ env.OTA_BIN }}
             ${{ env.OTA_BIN }}.sha256
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: build-firmware
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cyd-miner-rs-esp32
+          path: dist
+
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            "${OTA_BIN}" "${OTA_BIN}.sha256" \
-            --title "cyd-miner-rs ${GITHUB_REF_NAME}" \
+          TAG="${GITHUB_REF_NAME}"
+          OUT="dist/cyd-miner-rs-${TAG}.bin"
+          SHA="$(awk '{print $1}' "${OUT}.sha256")"
+          gh release create "${TAG}" \
+            "${OUT}" "${OUT}.sha256" \
+            --title "cyd-miner-rs ${TAG}" \
             --notes "ESP32-2432S028R OTA firmware image (\`espflash save-image --chip esp32 --flash-size 4mb\`).
 
-          **SHA-256:** \`${OTA_SHA}\`"
+          **SHA-256:** \`${SHA}\`"

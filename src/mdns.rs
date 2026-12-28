@@ -92,27 +92,68 @@ fn append_a_record_compressed(
     true
 }
 
+/// Append RFC 6762 §6.1 NSEC record (`A`-only bitmap) so macOS/iOS/Linux don't wait 1–2s for AAAA.
+fn append_nsec_a_only(
+    name_ptr: usize,
+    ttl: u32,
+    cache_flush: bool,
+    out: &mut [u8],
+    pos: &mut usize,
+) -> bool {
+    if !push_ptr(name_ptr, out, pos) || *pos + 16 > out.len() {
+        return false;
+    }
+    let tb = ttl.to_be_bytes();
+    let cls_hi = if cache_flush { 0x80 } else { 0x00 };
+    // TYPE=NSEC (47 = 0x002F), CLASS=IN|flush, TTL, RDLENGTH=6 (2B ptr + 4B bitmap: block 0, len 1, bit 1 = A)
+    out[*pos..*pos + 10].copy_from_slice(&[
+        0x00, 0x2F, cls_hi, 0x01, tb[0], tb[1], tb[2], tb[3], 0x00, 0x06,
+    ]);
+    *pos += 10;
+    if !push_ptr(name_ptr, out, pos) {
+        return false;
+    }
+    // Window block 0, bitmap length 1, bit 1 (TYPE 1 = A -> 0x40)
+    out[*pos..*pos + 3].copy_from_slice(&[0x00, 0x01, 0x40]);
+    // Fix RDLENGTH to 5 (2B ptr + 3B bitmap)
+    out[*pos - 4..*pos - 2].copy_from_slice(&5u16.to_be_bytes());
+    *pos += 3;
+    true
+}
+
 fn build_a_response(
     txid: [u8; 2],
     hostname: &[u8],
     ip: [u8; 4],
     ttl: u32,
     cache_flush: bool,
+    legacy_q: Option<&[u8]>,
     out: &mut [u8],
 ) -> usize {
-    if hostname.is_empty() || out.len() < 64 {
+    if hostname.is_empty() || out.len() < 128 {
         return 0;
     }
-    // Header: ID=txid, Flags=0x8400 (Response, Authoritative), QD=0, AN=1, NS=0, AR=0
+    let qd: u8 = if legacy_q.is_some() { 1 } else { 0 };
+    // Header: ID=txid, Flags=0x8400 (Response, Authoritative), QD=qd, AN=1, NS=0, AR=1 (NSEC A-only)
     out[0..12].copy_from_slice(&[
-        txid[0], txid[1], 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        txid[0], txid[1], 0x84, 0x00, 0x00, qd, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
     ]);
     let mut pos = 12;
-    if append_a_record_compressed(None, hostname, ip, ttl, cache_flush, out, &mut pos) {
-        pos
-    } else {
-        0
+    if let Some(q) = legacy_q {
+        if pos + q.len() + 64 > out.len() {
+            return 0;
+        }
+        out[pos..pos + q.len()].copy_from_slice(q);
+        pos += q.len();
     }
+    let a_name_off = pos;
+    if !append_a_record_compressed(None, hostname, ip, ttl, cache_flush, out, &mut pos) {
+        return 0;
+    }
+    if !append_nsec_a_only(a_name_off, ttl, cache_flush, out, &mut pos) {
+        out[11] = 0; // drop AR count if NSEC didn't fit
+    }
+    pos
 }
 
 /// Build `_services._dns-sd._udp.local` PTR response advertising `_nerdminer._tcp.local` & `_http._tcp.local`.
@@ -476,11 +517,15 @@ where
 
         // Two unsolicited announcements spaced 1 s apart per RFC 6762 §8.3 (resilient to multicast drop).
         let mut buf = [0u8; 1024];
-        send_mdns_records(&sock, None, [0, 0], &meta, ip, 120, true, false, true, true, &mut buf)
-            .await;
+        send_mdns_records(
+            &sock, None, [0, 0], &meta, ip, 120, true, false, true, true, None, &mut buf,
+        )
+        .await;
         Timer::after(Duration::from_secs(1)).await;
-        send_mdns_records(&sock, None, [0, 0], &meta, ip, 120, true, false, true, false, &mut buf)
-            .await;
+        send_mdns_records(
+            &sock, None, [0, 0], &meta, ip, 120, true, false, true, false, None, &mut buf,
+        )
+        .await;
 
         let mut last_meta = meta;
         let mut last_ip = ip;
@@ -506,6 +551,7 @@ where
                         false,
                         true,
                         false,
+                        None,
                         &mut buf,
                     )
                     .await;
@@ -525,6 +571,7 @@ where
                     false,
                     true,
                     false,
+                    None,
                     &mut buf,
                 )
                 .await;
@@ -541,7 +588,7 @@ where
                     let m = get_meta();
                     // Single atomic TTL=0 goodbye packet covering PTR + SRV + TXT + A
                     send_mdns_records(
-                        &sock, None, [0, 0], &m, cur_ip, 0, true, false, true, false, &mut buf,
+                        &sock, None, [0, 0], &m, cur_ip, 0, true, false, true, false, None, &mut buf,
                     )
                     .await;
                     Timer::after(Duration::from_secs(5)).await;
@@ -552,6 +599,22 @@ where
                     if qm.want_a || qm.want_ptr || qm.want_services {
                         let legacy = ep.endpoint.port != MDNS_PORT;
                         let txid = if legacy && n >= 2 { [buf[0], buf[1]] } else { [0, 0] };
+                        // RFC 6762 §6.7: copy first Question Section verbatim for legacy unicast replies
+                        let mut q_copy = [0u8; 96];
+                        let q_len = if legacy
+                            && n >= 12
+                            && u16::from_be_bytes([buf[4], buf[5]]) >= 1
+                            && let Some(end_name) = crate::dns_skip_qname(&buf[..n], 12)
+                            && end_name + 4 <= n
+                            && (end_name + 4 - 12) <= q_copy.len()
+                        {
+                            let len = end_name + 4 - 12;
+                            q_copy[..len].copy_from_slice(&buf[12..12 + len]);
+                            len
+                        } else {
+                            0
+                        };
+                        let legacy_q = (q_len > 0).then_some(&q_copy[..q_len]);
                         let dst = if legacy || qm.unicast { Some(ep) } else { None };
                         // RFC 6762 §6.7: legacy unicast replies MUST cap TTL <= 10s and omit cache-flush.
                         let ttl = if legacy { 10 } else { 120 };
@@ -565,7 +628,8 @@ where
                             !legacy,
                             qm.want_a && !qm.want_ptr,
                             qm.want_ptr,
-                            qm.want_services,
+                            qm.want_services && !(legacy && qm.want_ptr),
+                            legacy_q,
                             &mut buf,
                         )
                         .await;
@@ -606,6 +670,7 @@ async fn send_mdns_records(
     send_a: bool,
     send_ptr: bool,
     send_services: bool,
+    legacy_q: Option<&[u8]>,
     resp: &mut [u8],
 ) {
     if send_services {
@@ -613,7 +678,7 @@ async fn send_mdns_records(
         send_to_dst(sock, unicast_dst, &resp[..len]).await;
     }
     if send_a {
-        let len = build_a_response(txid, meta.hostname.as_bytes(), ip, ttl, cache_flush, resp);
+        let len = build_a_response(txid, meta.hostname.as_bytes(), ip, ttl, cache_flush, legacy_q, resp);
         send_to_dst(sock, unicast_dst, &resp[..len]).await;
     }
     if send_ptr {

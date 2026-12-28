@@ -250,8 +250,10 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                         alloc_host()
                     };
                     if !is_inform && !nak && existing.is_none() {
-                        // Prefer a free slot freed by DHCPRELEASE before evicting via round-robin.
-                        if let Some(free) = b.leases.iter_mut().find(|s| s.1 == 0) {
+                        // Evict any existing entry holding `offer_last` first so two MACs never share an IP.
+                        if let Some(same_ip) = b.leases.iter_mut().find(|s| s.1 == offer_last) {
+                            *same_ip = (mac, offer_last);
+                        } else if let Some(free) = b.leases.iter_mut().find(|s| s.1 == 0) {
                             *free = (mac, offer_last);
                         } else {
                             b.leases[lease_wr] = (mac, offer_last);

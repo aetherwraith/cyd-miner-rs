@@ -6,7 +6,7 @@
 <link rel="icon" href="data:,">
 <title>cyd-miner-rs OTA</title>
 <style>
-:root{--bg:#090c10;--card:rgba(18,24,38,.78);--bd:rgba(255,255,255,.08);--cyan:#00f2fe;--blue:#4facfe;--txt:#f0f4f8;--mut:#8a99ad}
+:root{--bg:#090c10;--card:rgba(18,24,38,.78);--bd:rgba(255,255,255,.08);--cyan:#00f2fe;--blue:#4facfe;--txt:#f0f4f8;--mut:#8a99ad;--ok:#00e676;--err:#ff1744;--warn:#f5af19}
 *{box-sizing:border-box;margin:0;padding:0}
 body{
   background:radial-gradient(700px 360px at 20% 0%,rgba(0,242,254,.10),transparent 60%),var(--bg);
@@ -18,6 +18,7 @@ h2{font-size:18px;background:linear-gradient(90deg,var(--cyan),var(--blue));-web
 input[type=file]{width:100%;padding:12px;border:1px dashed rgba(0,242,254,.30);border-radius:10px;background:rgba(6,9,16,.7);color:var(--txt);margin-bottom:12px}
 .inp{width:100%;padding:9px 11px;border:1px solid var(--bd);border-radius:8px;background:rgba(6,9,16,.7);color:var(--txt);margin-bottom:10px;font-family:ui-monospace,monospace;font-size:12px}
 button{background:linear-gradient(135deg,var(--cyan),var(--blue));color:#041018;border:none;padding:10px 18px;border-radius:8px;font-weight:700;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}
 .bar{height:6px;border-radius:999px;background:rgba(255,255,255,.07);overflow:hidden;margin-top:14px}
 .fill{height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--blue));transition:width .15s}
 #st{margin-top:10px;font-family:ui-monospace,monospace;font-size:12px;color:var(--cyan)}
@@ -33,14 +34,14 @@ a:hover{color:var(--txt)}
     <input type="file" id="bin" accept=".bin" required>
     <input type="text" id="sha" class="inp" placeholder="Optional SHA-256 hex (64 chars)">
     <input type="text" id="sig" class="inp" placeholder="Optional HMAC-SHA256 signature (64 hex, if key configured)">
-    <button type="submit">Upload &amp; Flash</button>
+    <button type="submit" id="upBtn">Upload &amp; Flash</button>
   </form>
   <form id="fu" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--bd)">
     <input type="url" id="url" class="inp" placeholder="Or pull firmware URL (http:// or https://...)">
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button type="submit">Pull &amp; Flash URL</button>
+      <button type="submit" id="urlBtn">Pull &amp; Flash URL</button>
       <button type="button" id="ghBtn" style="background:rgba(255,255,255,.08);color:var(--txt);border:1px solid var(--bd)">Check GitHub Release</button>
-      <button type="button" id="rbBtn" style="background:rgba(255,255,255,.08);color:#f5af19;border:1px solid var(--bd)">Rollback Slot</button>
+      <button type="button" id="rbBtn" style="background:rgba(255,255,255,.08);color:var(--warn);border:1px solid var(--bd)">Rollback Slot</button>
     </div>
     <div class="sub" style="margin:6px 0 0">Tip: provide SHA-256 above when pulling over HTTPS URL.</div>
   </form>
@@ -49,22 +50,100 @@ a:hover{color:var(--txt)}
   <a href="/">&larr; Back to Dashboard</a>
 </div>
 <script>
+const $=id=>document.getElementById(id);
 function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
-let needAuth=false,needSig=false;
+let needAuth=false,needSig=false,needSha=false,hasDualOta=true,altValid=false,activeSlot='',activeVer='';
+function setBusy(busy){
+  $('upBtn').disabled=busy||!hasDualOta;
+  $('urlBtn').disabled=busy||!hasDualOta;
+  $('ghBtn').disabled=busy||!hasDualOta;
+  $('rbBtn').disabled=busy||!hasDualOta||!altValid;
+}
+function validateEsp32Bin(buf){
+  if(buf.length<1024||buf[0]!==0xe9)return {err:'Invalid ESP32 firmware .bin (missing 0xE9 magic)'};
+  const chipId=buf[12]|(buf[13]<<8);
+  if(chipId!==0)return {err:'Firmware is not built for ESP32 (chip_id='+chipId+')'};
+  if(buf.length<112)return {err:'Firmware image too short'};
+  const dv=new DataView(buf.buffer,buf.byteOffset,buf.byteLength);
+  if(dv.getUint32(32,true)!==0xabcd5432)return {err:'Missing ESP-IDF esp_app_desc header'};
+  const td=new TextDecoder();
+  const str=(o,n)=>{let e=o;while(e<o+n&&buf[e]!==0)e++;return td.decode(buf.subarray(o,e)).trim();};
+  return {version:str(48,32),project:str(80,32)};
+}
+function sha256Hex(u8){
+  const K=[];for(let p=2;K.length<64;p++){let ok=1;for(let d=2;d*d<=p;d++)if(p%d===0){ok=0;break;}if(ok)K.push(((Math.cbrt(p)%1)*4294967296)|0);}
+  let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const l=u8.length,pl=(((l+9)+63)>>6)<<6,b=new Uint8Array(pl);
+  b.set(u8);b[l]=0x80;const dv=new DataView(b.buffer);dv.setUint32(pl-8,Math.floor(l/536870912),false);dv.setUint32(pl-4,(l<<3)>>>0,false);
+  const w=new Int32Array(64);
+  for(let o=0;o<pl;o+=64){
+    for(let i=0;i<16;i++)w[i]=dv.getInt32(o+i*4,false);
+    for(let i=16;i<64;i++){const s0=((w[i-15]>>>7)|(w[i-15]<<25))^((w[i-15]>>>18)|(w[i-15]<<14))^(w[i-15]>>>3),s1=((w[i-2]>>>17)|(w[i-2]<<15))^((w[i-2]>>>19)|(w[i-2]<<13))^(w[i-2]>>>10);w[i]=(w[i-16]+s0+w[i-7]+s1)|0;}
+    let [a,bb,c,d,e,f,g,h]=H;
+    for(let i=0;i<64;i++){const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7)),ch=(e&f)^(~e&g),t1=(h+S1+ch+K[i]+w[i])|0,S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10)),mj=(a&bb)^(a&c)^(bb&c),t2=(S0+mj)|0;h=g;g=f;f=e;e=(d+t1)|0;d=c;c=bb;bb=a;a=(t1+t2)|0;}
+    H=[(H[0]+a)|0,(H[1]+bb)|0,(H[2]+c)|0,(H[3]+d)|0,(H[4]+e)|0,(H[5]+f)|0,(H[6]+g)|0,(H[7]+h)|0];
+  }
+  return H.map(v=>(v>>>0).toString(16).padStart(8,'0')).join('');
+}
+async function waitReboot(prevSlot,label){
+  const st=$('st'),pg=$('pg');
+  pg.style.width='100%';
+  st.textContent=label+' Waiting for device reboot...';
+  await new Promise(rs=>setTimeout(rs,4500));
+  for(let t=0;t<25;t++){
+    try{
+      const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),1800);
+      const r=await fetch('/probe',{signal:ac.signal});
+      clearTimeout(tm);
+      if(r.ok){
+        const d=await r.json();
+        if(prevSlot&&d.ota_slot&&d.ota_slot!==prevSlot){
+          st.style.color='var(--ok)';
+          st.textContent='Booted '+d.version+' on '+d.ota_slot+'! Redirecting...';
+          setTimeout(()=>location.href='/',1500);
+          return true;
+        }
+        if(prevSlot&&d.ota_slot===prevSlot&&d.uptime_s<45){
+          st.style.color='var(--err)';
+          st.textContent='ROLLBACK detected: device booted back on '+d.ota_slot+' ('+d.version+')';
+          setBusy(false);
+          return false;
+        }
+        if(!prevSlot&&d.uptime_s<45){
+          st.style.color='var(--ok)';
+          st.textContent='Rebooted ('+d.version+')! Redirecting...';
+          setTimeout(()=>location.href='/',1500);
+          return true;
+        }
+      }
+    }catch(_){}
+    await new Promise(rs=>setTimeout(rs,1500));
+  }
+  st.textContent='Reboot complete — redirecting...';
+  setTimeout(()=>location.href='/',1500);
+  return true;
+}
 fetch('/api/system/update').then(r=>r.json()).then(d=>{
   needAuth=!!d.authEnabled;
   needSig=!!d.hmacRequired;
-  const altTxt=d.altValid?(' | Alt '+d.altSlot+': '+(d.altVersion||'?')+(d.altDate?' ('+d.altDate+')':'')):(d.altSlot?(' | Alt '+d.altSlot+': empty'):'');
-  document.getElementById('slot').textContent='Active: '+d.slot+' | '+d.version+altTxt+(d.hasDualOta?'':' (No Dual-OTA)');
-  if(needSig)document.getElementById('sig').placeholder='HMAC-SHA256 signature REQUIRED (64 hex)';
-  const rb=document.getElementById('rbBtn');
-  if(d.altValid){rb.textContent='Rollback -> '+(d.altVersion||d.altSlot);}
+  needSha=!!d.sha256Required;
+  hasDualOta=!!d.hasDualOta;
+  altValid=!!d.altValid;
+  activeSlot=d.slot||'';
+  activeVer=d.version||'';
+  const altTxt=altValid?(' | Alt '+d.altSlot+': '+(d.altVersion||'?')+(d.altDate?' ('+d.altDate+')':'')):(d.altSlot?(' | Alt '+d.altSlot+': empty'):'');
+  $('slot').textContent='Active: '+d.slot+' | '+d.version+altTxt+(hasDualOta?'':' (No Dual-OTA)');
+  if(needSha)$('sha').placeholder='SHA-256 hex REQUIRED (64 chars)';
+  if(needSig)$('sig').placeholder='HMAC-SHA256 signature REQUIRED (64 hex)';
+  const rb=$('rbBtn');
+  if(altValid){rb.textContent='Rollback -> '+(d.altVersion||d.altSlot);}
   else{rb.disabled=true;rb.title='Alternate OTA slot has no valid image';}
-  if(!d.hasDualOta){document.querySelectorAll('button').forEach(b=>b.disabled=true);document.getElementById('st').textContent='OTA disabled: single-partition layout';}
+  if(!hasDualOta){setBusy(true);$('st').textContent='OTA disabled: single-partition layout';}
+  else if(d.otaState==='error'&&d.otaError){$('st').textContent='Last OTA error: '+d.otaError;}
 }).catch(()=>{});
-document.getElementById('ghBtn').onclick=async()=>{
-  const st=document.getElementById('st');
+$('ghBtn').onclick=async()=>{
+  const st=$('st');st.style.color='var(--cyan)';
   st.textContent='Checking GitHub releases...';
   try{
     const r=await fetch('https://api.github.com/repos/aetherwraith/cyd-miner-rs/releases/latest');
@@ -73,48 +152,45 @@ document.getElementById('ghBtn').onclick=async()=>{
     const assets=rel.assets||[];
     const bin=assets.find(a=>a.name.endsWith('.bin')&&!a.name.includes('merged'))||assets.find(a=>a.name.endsWith('.bin'));
     const shaAsset=assets.find(a=>a.name.endsWith('.sha256'));
-    if(bin)document.getElementById('url').value=bin.browser_download_url;
+    if(bin)$('url').value=bin.browser_download_url;
     let sha='';
     if(bin&&typeof bin.digest==='string'){const m=bin.digest.match(/[a-fA-F0-9]{64}/);if(m)sha=m[0];}
     if(!sha&&rel.body){const m=rel.body.match(/[a-fA-F0-9]{64}/);if(m)sha=m[0];}
     if(!sha&&shaAsset){
       try{const sr=await fetch(shaAsset.browser_download_url);if(sr.ok){const m=(await sr.text()).match(/[a-fA-F0-9]{64}/);if(m)sha=m[0];}}catch(_){}
     }
-    if(sha)document.getElementById('sha').value=sha;
+    if(sha)$('sha').value=sha;
     st.textContent='Latest '+rel.tag_name+(bin?' ready — click Pull & Flash URL':' (no .bin asset in release)');
   }catch(e){st.textContent='GitHub check failed: '+e.message;}
 };
-document.getElementById('f').onsubmit=e=>{
+$('f').onsubmit=async e=>{
   e.preventDefault();
-  const btn=document.querySelector('#f button');
-  const file=document.getElementById('bin').files[0];if(!file)return;
+  const file=$('bin').files[0];if(!file)return;
   if(needAuth&&!lsGet('cyd_tok')){
     const t=prompt('Admin password required:');
     if(!t)return;
     lsSet('cyd_tok',t);
   }
-  const st=document.getElementById('st'),pg=document.getElementById('pg');
-  let sha=document.getElementById('sha').value.trim();
-  const sha256Hex=u8=>{
-    const K=[];for(let p=2;K.length<64;p++){let ok=1;for(let d=2;d*d<=p;d++)if(p%d===0){ok=0;break;}if(ok)K.push(((Math.cbrt(p)%1)*4294967296)|0);}
-    let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
-    const l=u8.length,pl=(((l+9)+63)>>6)<<6,b=new Uint8Array(pl);
-    b.set(u8);b[l]=0x80;const dv=new DataView(b.buffer);dv.setUint32(pl-8,Math.floor(l/536870912),false);dv.setUint32(pl-4,(l<<3)>>>0,false);
-    const w=new Int32Array(64);
-    for(let o=0;o<pl;o+=64){
-      for(let i=0;i<16;i++)w[i]=dv.getInt32(o+i*4,false);
-      for(let i=16;i<64;i++){const s0=((w[i-15]>>>7)|(w[i-15]<<25))^((w[i-15]>>>18)|(w[i-15]<<14))^(w[i-15]>>>3),s1=((w[i-2]>>>17)|(w[i-2]<<15))^((w[i-2]>>>19)|(w[i-2]<<13))^(w[i-2]>>>10);w[i]=(w[i-16]+s0+w[i-7]+s1)|0;}
-      let [a,bb,c,d,e,f,g,h]=H;
-      for(let i=0;i<64;i++){const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7)),ch=(e&f)^(~e&g),t1=(h+S1+ch+K[i]+w[i])|0,S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10)),mj=(a&bb)^(a&c)^(bb&c),t2=(S0+mj)|0;h=g;g=f;f=e;e=(d+t1)|0;d=c;c=bb;bb=a;a=(t1+t2)|0;}
-      H=[(H[0]+a)|0,(H[1]+bb)|0,(H[2]+c)|0,(H[3]+d)|0,(H[4]+e)|0,(H[5]+f)|0,(H[6]+g)|0,(H[7]+h)|0];
-    }
-    return H.map(v=>(v>>>0).toString(16).padStart(8,'0')).join('');
-  };
+  const st=$('st'),pg=$('pg');st.style.color='var(--cyan)';
+  let sha=$('sha').value.trim();
+  const sig=$('sig').value.trim();
+  if(needSig&&!sig){st.textContent='HMAC-SHA256 signature required before upload';return;}
+  setBusy(true);
+  st.textContent='Validating .bin header...';
+  let u8;
+  try{u8=new Uint8Array(await file.arrayBuffer());}catch(_){setBusy(false);st.textContent='File read error';return;}
+  const info=validateEsp32Bin(u8);
+  if(info.err){setBusy(false);st.style.color='var(--err)';st.textContent=info.err;return;}
+  if(info.project&&info.project!=='cyd-miner-rs'&&!confirm('WARNING: firmware project is "'+info.project+'" (expected cyd-miner-rs). Continue anyway?')){
+    setBusy(false);st.textContent='Upload cancelled';return;
+  }
+  if(!sha){
+    st.textContent='Computing SHA-256 ('+(info.version||'ESP32')+')...';
+    sha=sha256Hex(u8);
+    $('sha').value=sha;
+  }
   const sendUpload=allowRetry=>{
-    const sig=document.getElementById('sig').value.trim();
-    if(needSig&&!sig){btn.disabled=false;st.textContent='HMAC-SHA256 signature required before upload';return;}
-    btn.disabled=true;
-    st.textContent='Uploading '+file.size+' bytes...';
+    st.textContent='Uploading '+file.size+' bytes ('+(info.version||'ESP32')+')...';
     const fd=new FormData();fd.append('update',file,file.name);
     const xhr=new XMLHttpRequest();
     xhr.open('POST','/update',true);
@@ -124,45 +200,34 @@ document.getElementById('f').onsubmit=e=>{
     if(sig)xhr.setRequestHeader('X-Firmware-Sig',sig);
     xhr.upload.onprogress=ev=>{if(ev.lengthComputable){const p=Math.round((ev.loaded/ev.total)*100);pg.style.width=p+'%';st.textContent='Flashing... '+p+'%';}};
     xhr.onload=()=>{
-      if(xhr.status===200){pg.style.width='100%';st.textContent='Success! Rebooting (redirecting in 8s)...';setTimeout(()=>location.href='/',8000);}
+      if(xhr.status===200){waitReboot(activeSlot,'Flashed!');}
       else if(xhr.status===401&&allowRetry){
         const t=prompt('Admin password required:');
         if(t){lsSet('cyd_tok',t);sendUpload(false);return;}
-        btn.disabled=false;st.textContent='Auth cancelled';
-      }else{btn.disabled=false;let err=xhr.responseText;try{err=JSON.parse(err).error||err;}catch(ex){}st.textContent='Failed: '+err;}
+        setBusy(false);st.textContent='Auth cancelled';
+      }else{setBusy(false);st.style.color='var(--err)';let err=xhr.responseText;try{err=JSON.parse(err).error||err;}catch(ex){}st.textContent='Failed: '+err;}
     };
-    xhr.onerror=()=>{btn.disabled=false;st.textContent='Upload error';};
+    xhr.onerror=()=>{setBusy(false);st.style.color='var(--err)';st.textContent='Upload error';};
     xhr.send(fd);
   };
-  if(!sha){
-    btn.disabled=true;
-    st.textContent='Computing SHA-256...';
-    file.arrayBuffer().then(ab=>{sha=sha256Hex(new Uint8Array(ab));sendUpload(true);}).catch(()=>{btn.disabled=false;st.textContent='File read error';});
-  }else{sendUpload(true);}
+  sendUpload(true);
 };
-document.getElementById('fu').onsubmit=async e=>{
+$('fu').onsubmit=async e=>{
   e.preventDefault();
-  const url=document.getElementById('url').value.trim();if(!url)return;
+  const url=$('url').value.trim();if(!url)return;
+  const st=$('st'),pg=$('pg');st.style.color='var(--cyan)';
+  const sha=$('sha').value.trim();
+  const sig=$('sig').value.trim();
+  if(needSha&&!sha){st.style.color='var(--err)';st.textContent='SHA-256 digest required by device config';return;}
+  if(needSig&&!sig){st.style.color='var(--err)';st.textContent='HMAC-SHA256 signature required by device config';return;}
   if(needAuth&&!lsGet('cyd_tok')){
     const t=prompt('Admin password required:');
     if(!t)return;
     lsSet('cyd_tok',t);
   }
-  const btns=[document.querySelector('#fu button'),document.querySelector('#f button'),document.getElementById('rbBtn')];
-  btns.forEach(b=>b.disabled=true);
-  const st=document.getElementById('st'),pg=document.getElementById('pg');
-  st.textContent='Pulling firmware from URL...';pg.style.width='5%';
-  const sha=document.getElementById('sha').value.trim();
-  const sig=document.getElementById('sig').value.trim();
+  setBusy(true);
+  st.textContent='Queueing URL OTA...';pg.style.width='5%';
   const payload={url};if(sha)payload.sha256=sha;if(sig)payload.sig=sig;
-  let poll=setInterval(()=>{
-    fetch('/api/system/update').then(r=>r.json()).then(d=>{
-      if(d.otaActive&&typeof d.otaProgressPct==='number'){
-        pg.style.width=Math.max(5,d.otaProgressPct)+'%';
-        st.textContent='Pulling & flashing... '+d.otaProgressPct+'%';
-      }
-    }).catch(()=>{});
-  },1000);
   try{
     const h={'Content-Type':'application/json'};
     let tok=lsGet('cyd_tok');if(tok)h['Authorization']='Bearer '+tok;
@@ -171,50 +236,51 @@ document.getElementById('fu').onsubmit=async e=>{
     const txt=await r.text();let d={};try{d=JSON.parse(txt);}catch(_){}
     if((r.status===202||d.queued)&&d.ok){
       st.textContent='URL OTA queued — downloading & flashing...';
-      let sawActive=false,done=false;
+      let sawActive=false,rebooting=false,errMsg='';
       for(let t=0;t<90;t++){
         await new Promise(rs=>setTimeout(rs,1500));
         try{
           const sr=await fetch('/api/system/update');
           if(sr.ok){
             const sd=await sr.json();
-            if(sd.otaActive){
+            if(sd.otaState==='error'){errMsg=sd.otaError||'URL OTA failed';break;}
+            if(sd.otaState==='rebooting'){rebooting=true;pg.style.width='100%';break;}
+            if(sd.otaState==='queued'){st.textContent='Queued for download...';continue;}
+            if(sd.otaActive||sd.otaState==='active'){
               sawActive=true;
               if(typeof sd.otaProgressPct==='number'){
                 pg.style.width=Math.max(5,sd.otaProgressPct)+'%';
                 st.textContent='Pulling & flashing... '+sd.otaProgressPct+'%';
-                if(sd.otaProgressPct>=100){done=true;break;}
+                if(sd.otaProgressPct>=100){rebooting=true;break;}
               }
-            }else if(sawActive){done=true;break;}
+            }else if(sawActive){rebooting=true;break;}
           }
-        }catch(_){if(sawActive){done=true;break;}}
+        }catch(_){if(sawActive){rebooting=true;break;}}
       }
-      clearInterval(poll);poll=null;
-      if(done){pg.style.width='100%';st.textContent='OTA complete! Rebooting (redirecting in 8s)...';setTimeout(()=>location.href='/',8000);return;}
-      pg.style.width='0%';st.textContent='URL OTA timed out — check device logs';
+      if(errMsg){pg.style.width='0%';st.style.color='var(--err)';st.textContent='Failed: '+errMsg;setBusy(false);return;}
+      if(rebooting){await waitReboot(activeSlot,'URL OTA complete!');return;}
+      pg.style.width='0%';st.style.color='var(--err)';st.textContent='URL OTA timed out — check device logs';
     }else{
-      clearInterval(poll);poll=null;
-      if(r.ok&&d.ok){pg.style.width='100%';st.textContent='Pulled '+d.written+'B! Rebooting...';setTimeout(()=>location.href='/',8000);return;}
-      pg.style.width='0%';st.textContent='Failed: '+(d.error||txt||r.status);
+      if(r.ok&&d.ok){await waitReboot(activeSlot,'Pulled '+d.written+'B!');return;}
+      pg.style.width='0%';st.style.color='var(--err)';st.textContent='Failed: '+(d.error||txt||r.status);
     }
-  }catch(ex){if(poll)clearInterval(poll);pg.style.width='0%';st.textContent='Pull OTA error: '+(ex&&ex.message?ex.message:'network');}
-  btns.forEach(b=>b.disabled=false);
+  }catch(ex){pg.style.width='0%';st.style.color='var(--err)';st.textContent='Pull OTA error: '+(ex&&ex.message?ex.message:'network');}
+  setBusy(false);
 };
-document.getElementById('rbBtn').onclick=async()=>{
-  if(!confirm('Switch boot partition to the alternate OTA slot and reboot?'))return;
-  const rbBtn=document.getElementById('rbBtn');
-  rbBtn.disabled=true;
-  const st=document.getElementById('st');
+$('rbBtn').onclick=async()=>{
+  if(!altValid||!confirm('Switch boot partition to the alternate OTA slot and reboot?'))return;
+  setBusy(true);
+  const st=$('st');st.style.color='var(--cyan)';
   st.textContent='Validating alternate OTA slot...';
   try{
     const sendRb=()=>{const h={};const tok=lsGet('cyd_tok');if(tok)h['Authorization']='Bearer '+tok;return fetch('/api/ota/rollback',{method:'POST',headers:h});};
     let r=await sendRb();
     if(r.status===401){const t=prompt('Admin password required:');if(t){lsSet('cyd_tok',t);r=await sendRb();}}
     const d=await r.json().catch(()=>({}));
-    if(r.ok&&d.ok){st.textContent='Rolled back to '+d.slot+'! Rebooting...';setTimeout(()=>location.href='/',8000);return;}
-    st.textContent='Rollback failed: '+(d.error||r.status);
-  }catch(e){st.textContent='Rollback error';}
-  rbBtn.disabled=false;
+    if(r.ok&&d.ok){await waitReboot(activeSlot,'Rolled back to '+d.slot+'!');return;}
+    st.style.color='var(--err)';st.textContent='Rollback failed: '+(d.error||r.status);
+  }catch(e){st.style.color='var(--err)';st.textContent='Rollback error';}
+  setBusy(false);
 };
 </script>
 </body>

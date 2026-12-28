@@ -25,3 +25,7 @@ host_tests/target/
 
 # Ignore .DS_Store file in mac
 **/.DS_Store
+
+# Python bytecode caches
+**/__pycache__/
+*.pyc

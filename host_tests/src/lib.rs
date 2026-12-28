@@ -2,6 +2,8 @@
 
 #[path = "../../src/net_util.rs"]
 pub mod net_util;
+#[path = "../../src/logs.rs"]
+pub mod logs;
 #[path = "../../src/time.rs"]
 pub mod time;
 #[path = "../../src/config.rs"]
@@ -171,17 +173,21 @@ pub fn write_json_str(out: &mut dyn core::fmt::Write, s: &str) -> core::fmt::Res
     out.write_char('"')
 }
 
-pub fn hstr<const N: usize>(s: &str) -> heapless::String<N> {
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     let mut end = 0usize;
     for (i, ch) in s.char_indices() {
         let next = i + ch.len_utf8();
-        if next > N {
+        if next > max_bytes {
             break;
         }
         end = next;
     }
+    &s[..end]
+}
+
+pub fn hstr<const N: usize>(s: &str) -> heapless::String<N> {
     let mut out = heapless::String::new();
-    let _ = out.push_str(&s[..end]);
+    let _ = out.push_str(truncate_utf8(s, N));
     out
 }
 
@@ -376,18 +382,19 @@ mod roundtrip_tests {
         cfg.co2_alert_ppm = 5000;
         cfg.mold_alert = true;
         cfg.ina_shunt_mohm = 5000;
+        cfg.tls_pin = crate::hstr("a".repeat(64).as_str());
         cfg.best_diff = 1.23e18;
         cfg.shares_ok_total = u32::MAX;
         cfg.shares_rej_total = u32::MAX;
         cfg.shares_stale_total = u32::MAX;
-        let mut raw = [0u8; 3584 - 16];
+        let mut raw = [0u8; 4096 - 16];
         let mut sw = crate::SliceWriter::new(&mut raw);
         cfg.write_json(false, &mut sw)
-            .expect("worst-case MinerConfig must fit in 3584 - 16 bytes");
+            .expect("worst-case MinerConfig must fit in 4096 - 16 bytes");
         assert!(!sw.overflowed);
-        assert!(sw.len < 3450, "unexpectedly huge config JSON: {} B", sw.len);
+        assert!(sw.len < 3600, "unexpectedly huge config JSON: {} B", sw.len);
 
-        // Masked AND unmasked /api/config must fit comfortably in web.rs's 3200 B lazy io_buf
+        // Masked /api/config must fit comfortably in web.rs's 3200 B lazy io_buf
         let mut web_raw = [0u8; 3200];
         let mut wsw = crate::SliceWriter::new(&mut web_raw);
         cfg.write_json(true, &mut wsw)
@@ -887,5 +894,88 @@ mod roundtrip_tests {
         let sht3_rh = (100.0f32 * (0x8000u16 as f32) / 65535.0).clamp(0.0, 100.0);
         assert!((sht3_t - 25.0).abs() < 0.05);
         assert!((sht3_rh - 50.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn v150_real_logs_ring_wrap_and_incidents() {
+        use super::logs;
+
+        logs::clear_logs_for_test();
+        // Fill past 3072 B ring boundary with multi-byte UTF-8 to exercise wrap & seam handling
+        let line = "LOG-ENTRY-café-€-0123456789abcdef\n";
+        for _ in 0..120 {
+            logs::push_log_bytes_for_test(line.as_bytes());
+        }
+        let mut out = alloc::string::String::new();
+        logs::read_logs(&mut out);
+        assert!(out.len() <= 2048 && out.len() > 1900, "unexpected len {}", out.len());
+        assert!(out.ends_with(line));
+        assert!(out.contains("café-€"));
+
+        // IncidentRing > 8 entries keeps newest 8 and emits valid JSON with `tag`
+        for i in 0..11u32 {
+            let tag = alloc::format!("event_num_{}", i);
+            logs::record_incident(100 + i * 10, &tag);
+        }
+        let mut inc_js = alloc::string::String::new();
+        logs::write_incidents_json(&mut inc_js);
+        assert!(inc_js.starts_with('[') && inc_js.ends_with(']'));
+        assert!(!inc_js.contains("event_num_0"));
+        assert!(!inc_js.contains("event_num_2"));
+        assert!(inc_js.contains(r#"{"up":130,"tag":"event_num_3"}"#));
+        assert!(inc_js.contains(r#"{"up":200,"tag":"event_num_10"}"#));
+    }
+
+    #[test]
+    fn v150_config_strict_tls_pin_led_order_and_url_tz_hardening() {
+        let mut cfg = MinerConfig::default();
+        // led_enabled / led_mode key-order independence: explicit led_mode always wins over legacy led_enabled
+        cfg.apply_json(r#"{"led_mode":"steady","led_enabled":false}"#, true)
+            .unwrap();
+        assert!(cfg.led_enabled && cfg.led_mode.as_str() == "steady");
+        cfg.apply_json(r#"{"led_enabled":false,"led_mode":"steady"}"#, true)
+            .unwrap();
+        assert!(cfg.led_enabled && cfg.led_mode.as_str() == "steady");
+        cfg.apply_json(r#"{"led_enabled":false}"#, true).unwrap();
+        assert!(!cfg.led_enabled && cfg.led_mode.as_str() == "off");
+        cfg.apply_json(r#"{"led_enabled":true}"#, true).unwrap();
+        assert!(cfg.led_enabled && cfg.led_mode.as_str() == "status");
+
+        // Strict web rejections for invalid enum / hex fields
+        assert!(cfg.apply_json(r#"{"currency":"doge"}"#, true).is_err());
+        assert!(cfg.apply_json(r#"{"coin":"eth"}"#, true).is_err());
+        assert!(cfg.apply_json(r#"{"led_mode":"rainbow"}"#, true).is_err());
+        assert!(cfg.apply_json(r#"{"accent":"nothex"}"#, true).is_err());
+        assert!(cfg.apply_json(r#"{"city":"Atlantis"}"#, true).is_err());
+        assert!(cfg.apply_json(r#"{"tls_pin":"short"}"#, true).is_err());
+
+        // Valid 64-hex TLS pin roundtrips & parses into [u8; 32]
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let patch = alloc::format!(r#"{{"tls_pin":"{}"}}"#, pin);
+        cfg.apply_json(&patch, true).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.active_tls_pin().is_some());
+        assert_eq!(cfg.active_tls_pin().unwrap()[0], 0x01);
+        assert_eq!(cfg.active_tls_pin().unwrap()[31], 0xEF);
+
+        // URL parser hardening (query/fragment split, IPv6 bracket tail, extra colons)
+        assert!(crate::is_valid_http_url("http://192.168.4.1?a=1", false));
+        assert!(crate::is_valid_http_url("https://[::1]:8443/fw.bin#frag", true));
+        assert!(!crate::is_valid_http_url("http://[::1]evil/a", false));
+        assert!(!crate::is_valid_http_url("http://host:80:90/a", false));
+        assert!(!crate::is_valid_http_url("http://host:/a", false));
+
+        // Constant-time eq handles differing lengths safely
+        assert!(crate::ct_eq(b"secret123", b"secret123"));
+        assert!(!crate::ct_eq(b"secret123", b"secret124"));
+        assert!(!crate::ct_eq(b"secret", b"secret123"));
+
+        // Timezone validation & strict POSIX offset parsing (rejects malformed "EST5:xx")
+        assert!(super::time::is_valid_tz("Europe/London"));
+        assert!(super::time::is_valid_tz("EST5EDT,M3.2.0,M11.1.0"));
+        assert!(super::time::is_valid_tz("-5"));
+        assert!(!super::time::is_valid_tz("EST5:xx"));
+        assert!(!super::time::is_valid_tz("Not/A_Zone"));
+        assert_eq!(super::time::local_offset_secs(1_780_000_000, "EST5:xx", 60), 3600);
     }
 }

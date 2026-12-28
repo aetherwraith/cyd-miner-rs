@@ -6,7 +6,7 @@ All HTTP endpoints are served on **port `80`** with `HEAD` support. Cross-origin
 - `Authorization: Basic <base64(user:password)>`
 - `X-Api-Key: <password>`
 
-*(Mutating `POST` endpoints, `GET /api/config`, `GET /api/logs`, and `GET /api/diag?scan=1` require auth when `auth_enabled: true`; `/probe`, `/api/status`, `/api/env`, `/api/sensor`, `/metrics`, and static pages remain readable for fleet scanners and monitors.)*
+*(Mutating `POST` endpoints, `GET /api/config`, `GET /api/logs`, `GET /api/sd/csv`, and `GET /api/diag?scan=1` require auth when `auth_enabled: true`, with global brute-force exponential backoff returning `429 Too Many Requests` + `Retry-After` after 5 consecutive failures; `/probe`, `/api/status`, `/api/env`, `/api/sensor`, `/metrics`, and static pages remain readable for fleet scanners and monitors.)*
 
 ---
 
@@ -18,7 +18,7 @@ All HTTP endpoints are served on **port `80`** with `HEAD` support. Cross-origin
 | --- | --- | --- | --- |
 | `GET` | `/` | No | Main Web Dashboard (gzipped, FNV-1a `ETag` / `304 Not Modified`) |
 | `GET` | `/update` | No | Standalone OTA Upload / URL Pull / GitHub Release / Rollback page |
-| `GET` | `/probe` | No | Lightweight identity JSON (`version`, `boardModel`, `hostname`, `worker`, `ip`, `rate_khs`, `coin`, `accent`, `mining_enabled`, etc.) for fleet scanners & Wotcha |
+| `GET` | `/probe` | No | Lightweight identity JSON (`version`, `boardModel`, `hostname`, `ip`, `rate_khs`, `coin`, `mining_enabled`, `mine_window_paused`, `has_env`, etc.) for fleet scanners & Wotcha |
 | `GET` | `/api/peers` | No | 16-slot passive LAN peer cache populated from UDP `33339` packets |
 | `GET` | `/api/cities` | No | Pre-gzipped list of built-in City/Timezone/Lat/Lon presets |
 | `GET` | `/api/captive` | No | RFC 8910 Captive Portal API JSON (`captive: true` in AP mode) |
@@ -31,11 +31,11 @@ All HTTP endpoints are served on **port `80`** with `HEAD` support. Cross-origin
 | `GET` | `/api/status` | No | Full miner + environmental telemetry JSON (`rate_khs`, `rate_1m_khs`, `rate_15m_khs`, `rate_1h_khs`, `hw_khs`, `sw_khs`, shares, `best_diff`, `pool_diff`, `net_diff`, `blocks_found`, `heap_free`, `heap_min_free`, `temp_c`, `wifi_rssi`, `hw_false_hits`, `hw_stalls`, `ota_slot`, `env`, etc.) |
 | `GET` | `/events` | No | Server-Sent Events stream pushing 2 s telemetry frames + share/block events |
 | `GET` | `/api/history` | No | 1-hour rolling hashrate history (`2m`, `15m`, `1h` series) |
-| `GET` | `/metrics` | No | Prometheus text exposition format (`cyd_hashrate_khs`, `cyd_shares_*`, `cyd_heap_*`, `cyd_temp_celsius`, `cyd_env_*` including `cyd_env_tvoc_ppb`, etc.) |
-| `GET` | `/api/diag` | Optional* | Hardware diagnostics: `hw_loop_tier`, `hw_loop_name`, `hw_false_hits`, `hw_stalls`, `ldr_raw`, `heap_free`, `heap_min_free`, `last_crash`, `incidents` (8-slot fault ring), `sd_present`, `sd_rows`, `sd_bytes`, `i2c_addrs`. Append `?scan=1` (*requires auth if enabled*) to trigger a fresh I²C scan |
+| `GET` | `/metrics` | No | Prometheus text exposition format (`cyd_hashrate_khs`, `cyd_shares_*`, `cyd_heap_*`, `cyd_temp_celsius`, `cyd_env_*`, `cyd_power_volts`, `cyd_power_min_volts`, `cyd_power_daily_mwh`, `cyd_efficiency_khs_per_watt`, etc.) |
+| `GET` | `/api/diag` | Optional* | Hardware diagnostics: `hw_loop_tier`, `hw_loop_name`, `hw_false_hits`, `hw_stalls`, `ldr_raw`, `heap_free`, `heap_min_free`, `config_flash_seq`, `i2c_khz`, `touch_chip`, `ota_state`, `ota_error`, `last_crash`, `incidents` (8-slot fault ring with `up` & `tag`), `sd_present`, `sd_rows`, `sd_bytes`, `i2c_addrs`. Append `?scan=1` (*requires auth if enabled*) to trigger a fresh I²C scan |
 | `POST` | `/api/diag/i2c_scan` | Yes | Trigger an on-demand `0x08..=0x77` I²C bus scan and return discovered addresses |
 | `GET` | `/api/logs` | Yes | In-memory UTF-8-safe ring buffer of recent firmware logs |
-| `GET` | `/api/sd/csv` | Yes | Stream `/CYDLOG.CSV` from an attached FAT32 microSD card in 512 B chunks (`text/csv`, `404` if no card, `503` if busy) |
+| `GET` | `/api/sd/csv` | Yes | Stream `/CYDLOG.CSV` from an attached FAT32 microSD card in 512 B chunks (`text/csv`, supports resumable `Range: bytes=<off>-` -> `206 Partial Content` / `416`, `404` if no card, `503` if busy) |
 | `POST` | `/api/sd/clear` | Yes | Truncate `/CYDLOG.CSV`, free extra FAT32 clusters, and re-write the CSV header |
 
 ### Environmental Sensor Endpoints
@@ -52,8 +52,8 @@ All HTTP endpoints are served on **port `80`** with `HEAD` support. Cross-origin
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/config` | Yes | Current configuration JSON (passwords & `ota_hmac_key` masked as `"********"` when set) |
-| `POST` | `/api/config` | Yes | Partial JSON patch update; persists immediately to ping-pong flash and applies live without rebooting (except Wi-Fi/static IP changes) |
+| `GET` | `/api/config` | Yes | Current configuration JSON (passwords & `ota_hmac_key` masked as `"********"` when set); emits `ETag: "cfg-<gen>"` and supports `If-None-Match` -> `304 Not Modified` |
+| `POST` | `/api/config` | Yes | Partial JSON patch update; persists immediately to ping-pong flash and applies live without rebooting (except Wi-Fi/static IP/ST7789 changes). Append `?dry_run=1` to validate a patch without saving or applying |
 | `POST` | `/api/screen` | Yes | Turn screen on/off (`{"on": true|false}`) |
 | `POST` | `/api/preview` | Yes | Live transient preview without flash write (`{"brightness": 50, "accent": "#00d4ff"}`) |
 | `POST` | `/api/identify` | Yes | Trigger 10-second RGB LED strobe & on-screen locator banner |
@@ -70,9 +70,9 @@ All HTTP endpoints are served on **port `80`** with `HEAD` support. Cross-origin
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/system/update` | No | Dual-OTA status: `version`, `slot`, `altSlot`, `altValid`, `altVersion`, `altDate`, `otaActive`, `otaProgressPct`, `authEnabled`, `hmacRequired` |
+| `GET` | `/api/system/update` | No | Dual-OTA status: `version`, `slot`, `altSlot`, `altValid`, `altVersion`, `altDate`, `otaActive`, `otaProgressPct`, `otaState` (`"idle"|"queued"|"active"|"rebooting"|"error"`), `otaError`, `authEnabled`, `hmacRequired`, `sha256Required` |
 | `POST` | `/update` | Yes | Stream multipart or raw ESP32 `.bin` to inactive OTA slot. Supports `Expect: 100-continue`, optional `X-Firmware-Sha256: <64 hex>`, and `X-Firmware-Sig: <64 hex>` (HMAC-SHA256 using `ota_hmac_key`). Always verifies ESP-IDF header + appended 32-byte image SHA-256 before activating |
-| `POST` | `/api/ota_url` | Yes | Async URL OTA pull (`{"url": "...", "sha256": "...", "sig": "..."}`): returns **`202 Accepted`** immediately so the HTTP slot stays free while `ota_url_worker_task` downloads with redirect handling (`301`/`302`/`307`/`308`), atomic sector-0-last writing, and resumable `Range` retries. Poll `GET /api/system/update` for `otaActive` / `otaProgressPct` |
+| `POST` | `/api/ota_url` | Yes | Async URL OTA pull (`{"url": "...", "sha256": "...", "sig": "..."}`): returns **`202 Accepted`** immediately so the HTTP slot stays free while `ota_url_worker_task` downloads with redirect handling (`301`/`302`/`307`/`308`), atomic sector-0-last writing, and resumable `Range` retries. Poll `GET /api/system/update` for `otaState` / `otaProgressPct` / `otaError` |
 | `POST` | `/api/ota/rollback` | Yes | Verify the inactive OTA partition's ESP-IDF header, XOR checksum, and appended SHA-256, then switch boot slot and reboot |
 
 ---
@@ -81,10 +81,10 @@ All HTTP endpoints are served on **port `80`** with `HEAD` support. Cross-origin
 
 When `mqtt_host` is configured (default port `1883` for plain TCP, or prefix with `mqtts://` / `tls://` / `ssl://` and port `8883` for encrypted TLS; base topic default `cyd-miner/<hostname>`):
 
-- **State topic**: `<topic>/state` (JSON published periodically with hashrate, shares, best diff, temp, RSSI, screen/mining/brightness state, plus all active sensor readings).
+- **State topic**: `<topic>/state` (JSON published periodically with hashrate, shares, best diff, temp, RSSI, `using_backup`, screen/mining/brightness state, plus all active sensor readings including `pwr_min_v` & `pwr_mwh`).
 - **Availability (LWT)**: `<topic>/status` (`online` / `offline`, with clean `offline` goodbye on reboot).
 - **Instant Event Pulses**: `<topic>/event` (non-retained JSON on `block_found`, `storm_alert`, `pool_failover`, `thermal_throttle`, `hw_stall`).
-- **Home Assistant Discovery**: Publishes `homeassistant/<component>/<id>/config` entities automatically on connect and whenever `homeassistant/status` sends `online` (including diagnostic entity categories and `cu: "http://<ip>/"` device links).
+- **Home Assistant Discovery**: Publishes `homeassistant/<component>/<id>/config` entities automatically on connect and whenever `homeassistant/status` sends `online` (including diagnostic entity categories, backup-pool `switch`, power `min_v`/`mwh` sensors, and `cu: "http://<ip>/"` device links).
 - **Command topic**: `<topic>/cmd` accepts plain-text payloads (retained boot commands are ignored for safety):
   - `identify` — 10 s RGB strobe + locator
   - `screen_on` / `screen_off` — display power toggle

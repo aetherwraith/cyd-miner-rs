@@ -1,24 +1,20 @@
 //! Unified CYD touchscreen driver with automatic boot-time detection:
-//! - `CST820` / `CST816` capacitive touch (`ESP32-2432S028C`) over bit-banged I2C (`0x15`) on
-//!   `SDA=GPIO33, SCL=GPIO32, RST=GPIO25, INT=GPIO36`.
+//! - `CST820` / `CST816` capacitive touch (`ESP32-2432S028C`) over hardware `I2C1` @ 400 kHz (`0x15`)
+//!   on `SDA=GPIO33, SCL=GPIO32, RST=GPIO25, INT=GPIO36` (with `DisAutoSleep` + direct `0x02` polling).
 //! - `XPT2046` resistive touch (`ESP32-2432S028R`) over paced bit-banged SPI (`<= 2 MHz`) on
 //!   `CLK=GPIO25, CS=GPIO33, MOSI=GPIO32, MISO=GPIO39, IRQ=GPIO36` with 3-sample median filter.
 
+use esp_hal::Blocking;
 use esp_hal::delay::Delay;
-use esp_hal::gpio::{AnyPin, DriveMode, Flex, Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::gpio::{AnyPin, Flex, Input, InputConfig, Level, Output, OutputConfig};
+use esp_hal::i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout};
+use esp_hal::peripherals::I2C1;
+use esp_hal::time::{Duration as HalDuration, Rate};
 
 #[inline(always)]
 fn pace_half_clock() {
     // ~240 MHz CPU: ~60 NOP cycles keeps XPT2046 DCLK <= 2 MHz under -Os.
     for _ in 0..60 {
-        unsafe { core::arch::asm!("nop", options(nomem, nostack, preserves_flags)) };
-    }
-}
-
-#[inline(always)]
-fn i2c_delay() {
-    // ~2.5 us quarter-period (~100 kHz bit-banged I2C for CST820).
-    for _ in 0..150 {
         unsafe { core::arch::asm!("nop", options(nomem, nostack, preserves_flags)) };
     }
 }
@@ -125,117 +121,29 @@ impl<'d> TouchXpt2046<'d> {
 
 pub struct TouchCst820<'d> {
     _rst: Output<'d>,
-    sda: Flex<'d>,
-    scl: Flex<'d>,
+    i2c: I2c<'d, Blocking>,
     _miso: Input<'d>,
-    irq: Input<'d>,
+    _irq: Input<'d>,
     chip_id: u8,
 }
 
 impl<'d> TouchCst820<'d> {
     const ADDR: u8 = 0x15;
 
-    fn i2c_start(sda: &mut Flex<'d>, scl: &mut Flex<'d>) {
-        sda.set_high();
-        scl.set_high();
-        i2c_delay();
-        sda.set_low();
-        i2c_delay();
-        scl.set_low();
-        i2c_delay();
-    }
-
-    fn i2c_stop(sda: &mut Flex<'d>, scl: &mut Flex<'d>) {
-        sda.set_low();
-        i2c_delay();
-        scl.set_high();
-        i2c_delay();
-        sda.set_high();
-        i2c_delay();
-    }
-
-    fn i2c_write_byte(sda: &mut Flex<'d>, scl: &mut Flex<'d>, byte: u8) -> bool {
-        for bit in (0..8).rev() {
-            if (byte >> bit) & 1 != 0 {
-                sda.set_high();
-            } else {
-                sda.set_low();
-            }
-            i2c_delay();
-            scl.set_high();
-            i2c_delay();
-            scl.set_low();
-            i2c_delay();
-        }
-        sda.set_high(); // release SDA for ACK
-        i2c_delay();
-        scl.set_high();
-        i2c_delay();
-        let ack = sda.is_low();
-        scl.set_low();
-        i2c_delay();
-        ack
-    }
-
-    fn i2c_read_byte(sda: &mut Flex<'d>, scl: &mut Flex<'d>, send_ack: bool) -> u8 {
-        sda.set_high();
-        let mut val = 0u8;
-        for _ in 0..8 {
-            i2c_delay();
-            scl.set_high();
-            i2c_delay();
-            val = (val << 1) | u8::from(sda.is_high());
-            scl.set_low();
-        }
-        if send_ack {
-            sda.set_low();
-        } else {
-            sda.set_high();
-        }
-        i2c_delay();
-        scl.set_high();
-        i2c_delay();
-        scl.set_low();
-        sda.set_high();
-        i2c_delay();
-        val
-    }
-
-    fn read_regs(sda: &mut Flex<'d>, scl: &mut Flex<'d>, reg: u8, out: &mut [u8]) -> bool {
-        Self::i2c_start(sda, scl);
-        if !Self::i2c_write_byte(sda, scl, Self::ADDR << 1)
-            || !Self::i2c_write_byte(sda, scl, reg)
-        {
-            Self::i2c_stop(sda, scl);
-            return false;
-        }
-        Self::i2c_start(sda, scl);
-        if !Self::i2c_write_byte(sda, scl, (Self::ADDR << 1) | 1) {
-            Self::i2c_stop(sda, scl);
-            return false;
-        }
-        let last = out.len().saturating_sub(1);
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = Self::i2c_read_byte(sda, scl, i < last);
-        }
-        Self::i2c_stop(sda, scl);
-        true
-    }
-
     pub fn chip_id(&self) -> u8 {
         self.chip_id
     }
 
+    /// Poll `0x02..0x06` directly over hardware `I2C1` (400 kHz, ~150 us) instead of gating on the
+    /// ~1 ms `TP_INT` pulse, so 25 Hz polling catches 100% of taps and 750 ms long-presses cleanly.
     pub fn poll(&mut self, flip: bool) -> Option<(i32, i32)> {
-        if self.irq.is_high() {
-            return None;
-        }
         let mut buf = [0u8; 5];
-        if !Self::read_regs(&mut self.sda, &mut self.scl, 0x02, &mut buf) {
+        if self.i2c.write_read(Self::ADDR, &[0x02], &mut buf).is_err() {
             return None;
         }
         let points = buf[0] & 0x0F;
-        if points == 0 {
+        let event = buf[1] >> 6; // 0=Down, 1=LiftUp, 2=Contact
+        if points == 0 || event == 1 {
             return None;
         }
         // Native CST820 portrait coordinates: px in 0..239, py in 0..319.
@@ -254,67 +162,80 @@ pub enum CydTouch<'d> {
 }
 
 impl<'d> CydTouch<'d> {
-    /// Auto-detect `CST820` (`ESP32-2432S028C`) vs `XPT2046` (`ESP32-2432S028R`) on the shared CYD touch pins.
+    /// Auto-detect `CST820` (`ESP32-2432S028C` over hardware `I2C1` @ 400 kHz) vs `XPT2046`
+    /// (`ESP32-2432S028R` over bit-banged SPI) on the shared CYD touch pins.
     pub fn detect(
+        mut i2c1: I2C1<'d>,
         clk_rst: AnyPin<'d>,
-        cs_sda: AnyPin<'d>,
-        mosi_scl: AnyPin<'d>,
+        mut cs_sda: AnyPin<'d>,
+        mut mosi_scl: AnyPin<'d>,
         miso_pin: AnyPin<'d>,
         irq_pin: AnyPin<'d>,
     ) -> Self {
         let mut rst = Output::new(clk_rst, Level::High, OutputConfig::default());
-        let od_cfg = OutputConfig::default()
-            .with_drive_mode(DriveMode::OpenDrain)
-            .with_pull(Pull::Up);
-        let mut sda = Flex::new(cs_sda);
-        sda.set_high();
-        sda.apply_output_config(&od_cfg);
-        sda.set_output_enable(true);
-        sda.set_input_enable(true);
-
-        let mut scl = Flex::new(mosi_scl);
-        scl.set_high();
-        scl.apply_output_config(&od_cfg);
-        scl.set_output_enable(true);
-        scl.set_input_enable(true);
-
         let miso = Input::new(miso_pin, InputConfig::default());
         let irq = Input::new(irq_pin, InputConfig::default());
 
-        // Reset pulse for CST820 (harmless for XPT2046 since CS/SDA stays high).
+        // Reset pulse for CST820 (>=50 ms post-reset settle per CST816/CST820 spec).
         let delay = Delay::new();
         rst.set_low();
         delay.delay_millis(5);
         rst.set_high();
-        delay.delay_millis(40);
+        delay.delay_millis(55);
 
-        let mut cid = [0u8; 1];
-        if TouchCst820::read_regs(&mut sda, &mut scl, 0xA7, &mut cid)
-            && matches!(cid[0], 0xB4..=0xB7)
+        let i2c_cfg = I2cConfig::default()
+            .with_frequency(Rate::from_khz(400))
+            .with_software_timeout(SoftwareTimeout::Transaction(HalDuration::from_millis(10)));
+
+        let detected_cid = {
+            let mut cid = [0u8; 1];
+            if let Ok(mut probe) = I2c::new(i2c1.reborrow(), i2c_cfg) {
+                probe = probe.with_sda(cs_sda.reborrow()).with_scl(mosi_scl.reborrow());
+                if probe
+                    .write_read(TouchCst820::ADDR, &[0xA7], &mut cid)
+                    .is_ok()
+                    && matches!(cid[0], 0xB4..=0xB7)
+                {
+                    // Disable auto-sleep (`0xFE = 0x01`) and configure touch IRQ mode (`0xFA = 0x70`)
+                    let _ = probe.write(TouchCst820::ADDR, &[0xFE, 0x01]);
+                    let _ = probe.write(TouchCst820::ADDR, &[0xFA, 0x70]);
+                    Some(cid[0])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(chip_id) = detected_cid
+            && let Ok(i2c) = I2c::new(i2c1, i2c_cfg)
         {
+            let i2c = i2c.with_sda(cs_sda).with_scl(mosi_scl);
             return Self::Cst820(TouchCst820 {
                 _rst: rst,
-                sda,
-                scl,
+                i2c,
                 _miso: miso,
-                irq,
-                chip_id: cid[0],
+                _irq: irq,
+                chip_id,
             });
         }
 
         // Fall back cleanly to XPT2046 resistive SPI (push-pull CS/MOSI/CLK).
         let pp_cfg = OutputConfig::default();
         rst.set_low();
-        sda.set_high();
-        sda.apply_output_config(&pp_cfg);
-        sda.set_output_enable(true);
-        scl.set_low();
-        scl.apply_output_config(&pp_cfg);
-        scl.set_output_enable(true);
+        let mut cs = Flex::new(cs_sda);
+        cs.set_high();
+        cs.apply_output_config(&pp_cfg);
+        cs.set_output_enable(true);
+        let mut mosi = Flex::new(mosi_scl);
+        mosi.set_low();
+        mosi.apply_output_config(&pp_cfg);
+        mosi.set_output_enable(true);
         Self::Xpt2046(TouchXpt2046 {
             clk: rst,
-            cs: sda,
-            mosi: scl,
+            cs,
+            mosi,
             miso,
             irq,
         })

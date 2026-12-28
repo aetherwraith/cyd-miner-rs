@@ -4,7 +4,7 @@ use crate::sha256_miner::{Sha256State, sha256, sha256d};
 use core::fmt::Write;
 use heapless::{String, Vec};
 
-pub const MAX_MERKLE_BRANCHES: usize = 24;
+pub const MAX_MERKLE_BRANCHES: usize = 16;
 
 /// Parse an optional Stratum URI scheme prefix (`stratum+ssl://`, `stratum+tls://`, `tls://`,
 /// `ssl://`, `stratum+tcp://`, `tcp://`), returning `(clean_host, use_tls)`.
@@ -372,6 +372,9 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
                         let mut hs = String::new();
                         if hs.push_str(h).is_ok() {
                             host = Some(hs);
+                        } else {
+                            // Oversized redirect host: ignore entire reconnect so we never dial old host on new port.
+                            return StratumEvent::Unknown;
                         }
                     }
                     // Preserve positional commas so `["pool.x", "", 10]` doesn't shift wait_s into port.
@@ -926,6 +929,32 @@ impl StratumLineDecoder {
         self.notify_tail_mode = false;
         self.tail_len = 0;
         self.discard = false;
+    }
+
+    /// Release heap-boxed `NotifyStream` / `StratumJob` buffers (~2.9 KB) across disconnects and OTA.
+    pub fn release_buffers(&mut self) {
+        self.clear();
+        self.notify = None;
+    }
+
+    /// Recycle a previously taken `Box<StratumJob>` back into the decoder so the next `mining.notify`
+    /// reuses its ~1.8 KB heap allocation instead of malloc/free on every job.
+    pub fn recycle_job(&mut self, mut job: alloc::boxed::Box<StratumJob>) {
+        if let Some(ref mut ns) = self.notify
+            && ns.job.is_none()
+        {
+            job.job_id.clear();
+            job.prevhash = [0u8; 32];
+            job.coinb1_state = Sha256State::new();
+            job.coinb2.clear();
+            job.merkle_branches.clear();
+            job.version = [0u8; 4];
+            job.nbits = [0u8; 4];
+            job.ntime = [0u8; 4];
+            job.ntime_hex.clear();
+            job.clean_jobs = false;
+            ns.job = Some(job);
+        }
     }
 
     pub fn feed_byte(&mut self, b: u8, conf_id: u32, sub_id: u32) -> Option<StratumEvent> {

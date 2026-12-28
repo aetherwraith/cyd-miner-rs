@@ -37,6 +37,27 @@ pub static TLS_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 /// Reference-counted active TLS/OTA guard so Core 0 yields SW mining for snappy I/O.
 pub static TLS_ACTIVE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// Count of long-lived persistent TLS sessions (`stratum+ssl://` / `mqtts://`) currently holding 17.6 KB buffers.
+/// OTA waits for this to reach 0 (up to 600 ms) after signalling pause instead of a blind 150 ms sleep.
+pub static ACTIVE_PERSISTENT_TLS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub struct PersistentTlsGuard;
+impl PersistentTlsGuard {
+    pub fn enter() -> Self {
+        ACTIVE_PERSISTENT_TLS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for PersistentTlsGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_PERSISTENT_TLS.try_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |v| Some(v.saturating_sub(1)),
+        );
+    }
+}
+
 #[inline]
 pub fn tls_active() -> bool {
     TLS_ACTIVE.load(core::sync::atomic::Ordering::Acquire) > 0
@@ -63,18 +84,23 @@ impl Drop for TlsActiveGuard {
 pub const TLS_RX_BUF_LEN: usize = 16640;
 pub const TLS_TX_BUF_LEN: usize = 1024;
 
-/// Construct a bounded `heapless::String` truncated safely at UTF-8 byte & char boundaries.
-pub fn hstr<const N: usize>(s: &str) -> heapless::String<N> {
-    let mut end = 0usize;
-    for (i, ch) in s.char_indices() {
-        let next = i + ch.len_utf8();
-        if next > N {
-            break;
-        }
-        end = next;
+/// Non-generic UTF-8 byte-boundary truncator backing `hstr<N>` (avoids 10× monomorphization).
+pub fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
     }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Construct a bounded `heapless::String` truncated safely at UTF-8 byte & char boundaries.
+#[inline]
+pub fn hstr<const N: usize>(s: &str) -> heapless::String<N> {
     let mut out = heapless::String::new();
-    let _ = out.push_str(&s[..end]);
+    let _ = out.push_str(truncate_utf8(s, N));
     out
 }
 
@@ -88,6 +114,7 @@ pub fn prefix_chars(s: &str, max_chars: usize) -> &str {
 
 /// Write a JSON-escaped string (without surrounding quotes) into any `core::fmt::Write`.
 pub fn write_json_escaped(out: &mut dyn core::fmt::Write, s: &str) -> core::fmt::Result {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     for c in s.chars() {
         match c {
             '"' => out.write_str("\\\"")?,
@@ -95,7 +122,19 @@ pub fn write_json_escaped(out: &mut dyn core::fmt::Write, s: &str) -> core::fmt:
             '\n' => out.write_str("\\n")?,
             '\r' => out.write_str("\\r")?,
             '\t' => out.write_str("\\t")?,
-            c if (c as u32) < 0x20 => out.write_fmt(format_args!("\\u{:04x}", c as u32))?,
+            c if (c as u32) < 0x20 => {
+                let v = c as u8;
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(v >> 4) as usize],
+                    HEX[(v & 0x0F) as usize],
+                ];
+                let esc = core::str::from_utf8(&buf).unwrap();
+                out.write_str(esc)?;
+            }
             c => out.write_char(c)?,
         }
     }

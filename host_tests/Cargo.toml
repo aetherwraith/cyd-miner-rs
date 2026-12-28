@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+critical-section = { version = "1.2.0", features = ["std"] }
 heapless = "0.8.0"
 log = "0.4.27"
 esp-hal = { path = "esp_hal_stub" }

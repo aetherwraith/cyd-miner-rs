@@ -99,6 +99,7 @@ pub struct MqttConnCfg {
     pub user: String<32>,
     pub pass: String<64>,
     pub hostname: String<24>,
+    pub tls_pin: Option<[u8; 32]>,
 }
 
 pub enum MqttCmd {
@@ -266,6 +267,7 @@ const HA_ENTITIES: &[HaEntity] = &[
     ("switch", "night_clock", "Night Clock", "{{ 'ON' if value_json.night_clock else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"night_clock:true\",\"pl_off\":\"night_clock:false\""),
     ("switch", "auto_brightness", "Auto Brightness", "{{ 'ON' if value_json.auto_brightness else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"auto_brightness:true\",\"pl_off\":\"auto_brightness:false\""),
     ("switch", "mining", "Mining", "{{ 'ON' if value_json.mining_enabled else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"mining:true\",\"pl_off\":\"mining:false\""),
+    ("switch", "backup_pool", "Backup Pool", "{{ 'ON' if value_json.using_backup else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"pool:backup\",\"pl_off\":\"pool:primary\""),
     ("number", "brightness", "Brightness", "{{ value_json.brightness }}", "%", "", "", ",\"cmd_t\":\"~/cmd\",\"cmd_tpl\":\"brightness:{{ value | int }}\",\"min\":1,\"max\":100"),
     ("button", "identify", "Identify LED", "", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"identify\""),
     ("button", "reboot", "Reboot", "", "", "restart", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"reboot\""),
@@ -305,8 +307,10 @@ const HA_ENV_LUX_ENTITIES: &[HaEntity] = &[
 
 const HA_ENV_PWR_ENTITIES: &[HaEntity] = &[
     ("sensor", "pwr_v", "Supply Voltage", "{{ value_json.pwr_v | default(none) }}", "V", "voltage", "measurement", ""),
+    ("sensor", "pwr_min_v", "Min Supply Voltage", "{{ value_json.pwr_min_v | default(none) }}", "V", "voltage", "measurement", ",\"ent_cat\":\"diagnostic\""),
     ("sensor", "pwr_ma", "Supply Current", "{{ value_json.pwr_ma | default(none) }}", "mA", "current", "measurement", ""),
     ("sensor", "pwr_w", "Power Draw", "{{ value_json.pwr_w | default(none) }}", "W", "power", "measurement", ""),
+    ("sensor", "pwr_mwh", "Daily Energy", "{{ value_json.pwr_mwh | default(none) }}", "mWh", "", "total_increasing", ""),
     ("sensor", "pwr_eff", "Mining Efficiency", "{{ value_json.pwr_eff | default(none) }}", "kH/s/W", "", "measurement", ""),
 ];
 
@@ -515,40 +519,13 @@ where
         return false;
     };
 
-    // Acquire TLS_GATE BEFORE heap floor check, TLS buffer allocation, and TCP connect
-    // so concurrent TLS callers never race on the 44 KB heap floor or peak together.
-    let tls_gate = if use_tls {
-        let g = crate::TLS_GATE.lock().await;
-        if is_paused() {
-            return false;
-        }
-        Some(g)
-    } else {
-        None
-    };
-
-    let mut tls_bufs = if use_tls {
-        if esp_alloc::HEAP.free() < 44_000 {
-            warn!("MQTT TLS: heap below 44 KB safety floor");
-            return false;
-        }
-        match crate::https::alloc_tls_bufs() {
-            Some(b) => Some(b),
-            None => {
-                warn!("MQTT TLS: low heap for TLS buffers");
-                return false;
-            }
-        }
-    } else {
-        None
-    };
-
     let mut rx_buf = [0u8; 512];
     let mut tx_buf = [0u8; 512];
     let mut rx_stream = [0u8; 256];
     let mut topic_buf: String<80> = String::new();
     let mut payload_buf: String<768> = String::new();
 
+    // Connect TCP BEFORE locking TLS_GATE so a down/firewalled broker never blocks OTA/chain for 8 s!
     let mut raw_sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
     raw_sock.set_timeout(Some(Duration::from_secs(30)));
     raw_sock.set_keep_alive(Some(Duration::from_secs(30)));
@@ -566,22 +543,47 @@ where
     let tcp_rx_cell = core::cell::RefCell::new(tcp_rx_raw);
     let tcp_tx_cell = core::cell::RefCell::new(tcp_tx_raw);
 
-    let mut tls_conn = if let Some((ref mut tls_rx, ref mut tls_tx)) = tls_bufs {
+    let mut _persist_tls_guard: Option<crate::PersistentTlsGuard> = None;
+    let mut tls_bufs: Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>;
+    let mut tls_conn = if use_tls {
+        let _tls_gate = crate::TLS_GATE.lock().await;
+        if is_paused() {
+            return false;
+        }
+        if esp_alloc::HEAP.free() < 44_000 {
+            warn!("MQTT TLS: heap below 44 KB safety floor");
+            return false;
+        }
+        let Some(bufs) = crate::https::alloc_tls_bufs() else {
+            warn!("MQTT TLS: low heap for TLS buffers");
+            return false;
+        };
+        tls_bufs = Some(bufs);
+        let (tls_rx, tls_tx) = tls_bufs.as_mut().unwrap();
         let split_io = crate::https::SplitTcp::new(&tcp_rx_cell, &tcp_tx_cell);
         let tls_res = {
             let _tls_act = crate::TlsActiveGuard::enter();
-            crate::https::open_tls_io(split_io, dial_host, tls_rx, tls_tx, 8).await
+            crate::https::open_tls_io_pinned(
+                split_io,
+                dial_host,
+                tls_rx,
+                tls_tx,
+                8,
+                conn_cfg.tls_pin,
+            )
+            .await
         };
-        drop(tls_gate);
         match tls_res {
-            Ok(t) => Some(t),
+            Ok(t) => {
+                _persist_tls_guard = Some(crate::PersistentTlsGuard::enter());
+                Some(t)
+            }
             Err(e) => {
                 warn!("MQTT TLS handshake failed ({}:{}): {}", dial_host, conn_cfg.port, e);
                 return false;
             }
         }
     } else {
-        drop(tls_gate);
         None
     };
 
@@ -685,7 +687,7 @@ where
     topic_buf.clear();
     let _ = write!(topic_buf, "{}/cmd", base_topic);
     if let Some(n_sub) = build_subscribe(1, &topic_buf, &mut rx_stream)
-        && tx_io.write_and_flush(&rx_stream[..n_sub]).await.is_err()
+        && tx_io.write_raw(&rx_stream[..n_sub]).await.is_err()
     {
         return true;
     }
@@ -699,7 +701,7 @@ where
     let mut drain_rem = 0usize;
     let mut last_ping = Instant::now();
     let mut last_rx = Instant::now();
-    let mut read_chunk = [0u8; 256];
+    let mut read_chunk = [0u8; 128];
 
     'mqtt: loop {
         // Keep `read_fut` pinned across timers & event pulses so split TLS records are never cancelled!
@@ -734,13 +736,12 @@ where
 
                 if last_pub.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                     last_pub = Some(Instant::now());
-                    let cur_env = {
-                        let t = get_tel();
-                        if t.env.connected {
-                            (t.env.sensor, t.env.has_tvoc, t.env.has_lux, t.env.has_power)
-                        } else {
-                            (crate::env::SensorKind::None, false, false, false)
-                        }
+                    // Fetch telemetry ONCE per 30 s tick (avoids cloning ~700 B WebTelemetry twice).
+                    let tel = get_tel();
+                    let cur_env = if tel.env.connected {
+                        (tel.env.sensor, tel.env.has_tvoc, tel.env.has_lux, tel.env.has_power)
+                    } else {
+                        (crate::env::SensorKind::None, false, false, false)
                     };
                     if (cur_env.0 != crate::env::SensorKind::None || cur_env.1 || cur_env.2 || cur_env.3)
                         && cur_env != published_env
@@ -766,11 +767,10 @@ where
                     topic_buf.clear();
                     let _ = write!(topic_buf, "{}/state", base_topic);
                     let fmt_ok = {
-                        let tel = get_tel();
                         payload_buf.clear();
                         let mut ok = write!(
                             payload_buf,
-                            "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"pool_luck_pct\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"screen_on\":{},\"night_dim\":{},\"night_clock\":{},\"auto_brightness\":{},\"mining_enabled\":{},\"brightness\":{}",
+                            "{{\"rate_khs\":{:.1},\"shares_ok\":{},\"shares_rej\":{},\"shares_stale\":{},\"best_diff\":{:.3},\"blocks_found\":{},\"pool_ping_ms\":{},\"pool_luck_pct\":{},\"block_height\":{},\"temp_c\":{:.1},\"thermal_throttle\":{},\"wifi_rssi\":{},\"uptime_s\":{},\"jobs\":{},\"pool\":{},\"using_backup\":{},\"screen_on\":{},\"night_dim\":{},\"night_clock\":{},\"auto_brightness\":{},\"mining_enabled\":{},\"brightness\":{}",
                             tel.total_khs,
                             tel.shares_ok,
                             tel.shares_rej,
@@ -786,6 +786,7 @@ where
                             tel.uptime_secs,
                             tel.jobs_recv,
                             tel.pool_connected,
+                            tel.using_backup,
                             tel.screen_on,
                             tel.night_dim_cfg,
                             tel.night_clock_cfg,
@@ -844,8 +845,13 @@ where
                                 };
                                 ok = write!(
                                     payload_buf,
-                                    ",\"pwr_v\":{:.2},\"pwr_ma\":{:.1},\"pwr_w\":{:.2},\"pwr_eff\":{:.1}",
-                                    tel.env.bus_v, tel.env.current_ma, tel.env.power_w, eff
+                                    ",\"pwr_v\":{:.2},\"pwr_min_v\":{:.2},\"pwr_ma\":{:.1},\"pwr_w\":{:.2},\"pwr_mwh\":{:.1},\"pwr_eff\":{:.1}",
+                                    tel.env.bus_v,
+                                    tel.env.min_bus_v,
+                                    tel.env.current_ma,
+                                    tel.env.power_w,
+                                    tel.env.daily_mwh,
+                                    eff
                                 )
                                 .is_ok();
                             }
@@ -893,11 +899,18 @@ where
                     .min(Duration::from_secs(2))
                     .max(Duration::from_millis(50));
 
+                let ota_wait = async {
+                    if use_tls {
+                        ota_pause_sig.wait().await;
+                    } else {
+                        core::future::pending::<()>().await;
+                    }
+                };
                 match embassy_futures::select::select(
                     embassy_futures::select::select4(
                         MQTT_GOODBYE_SIG.wait(),
                         MQTT_EVENT_QUEUE.receive(),
-                        ota_pause_sig.wait(),
+                        ota_wait,
                         Timer::after(wait_for),
                     ),
                     &mut read_fut,

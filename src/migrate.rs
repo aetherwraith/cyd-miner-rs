@@ -155,6 +155,7 @@ fn read_spiffs_file_from_hdr<F: FlashRead>(
 }
 
 /// Read `/config.json` (or `/config.json.tmp` fallback) from a legacy SPIFFS partition.
+#[inline(never)]
 pub fn read_spiffs_config_json<'a, F: FlashRead>(
     flash: &mut F,
     part_off: u32,
@@ -207,15 +208,19 @@ pub fn read_spiffs_config_json<'a, F: FlashRead>(
     None
 }
 
-fn unescape_json_str<const N: usize>(raw: &str) -> String<N> {
-    let mut buf = [0u8; N];
-    let mut out = String::new();
-    if let Ok(len) = crate::unescape_json_bytes(raw, &mut buf, false)
+fn unescape_to_str<'a>(raw: &str, buf: &'a mut [u8], max_len: usize) -> &'a str {
+    let cap = max_len.min(buf.len());
+    if let Ok(len) = crate::unescape_json_bytes(raw, &mut buf[..cap], false)
         && let Ok(s) = core::str::from_utf8(&buf[..len])
     {
-        let _ = out.push_str(s);
+        return s;
     }
-    out
+    ""
+}
+
+fn unescape_json_str<const N: usize>(raw: &str) -> String<N> {
+    let mut buf = [0u8; 128];
+    crate::hstr(unescape_to_str(raw, &mut buf, N))
 }
 
 fn is_masked_secret(s: &str) -> bool {
@@ -755,6 +760,7 @@ fn walk_nvs_written_items(page: &[u8], mut on_item: impl FnMut(&[u8], usize)) {
 }
 
 /// Scan ESP-IDF NVS partition for `NerdMiner-Modded` stats in namespace `"state"`.
+#[inline(never)]
 pub fn scan_nvs_stats<F: FlashRead>(
     flash: &mut F,
     nvs_off: u32,
@@ -863,6 +869,7 @@ pub fn scan_nvs_stats<F: FlashRead>(
     best_slot.or_else(|| legacy.verify_and_extract())
 }
 
+#[inline(never)]
 fn find_legacy_partitions<F: FlashRead>(flash: &mut F) -> ((u32, u32), (u32, u32)) {
     let mut spiffs: Option<(u32, u32)> = None;
     let mut nvs: Option<(u32, u32)> = None;
@@ -909,6 +916,7 @@ fn find_legacy_partitions<F: FlashRead>(flash: &mut F) -> ((u32, u32), (u32, u32
 
 /// Scan ESP-IDF NVS for `nvs.net80211` Wi-Fi credentials (`sta.ssid`/`sta.pswd`) and/or
 /// legacy `AltiTemp` Preferences (`altitemp` namespace), populating a `MinerConfig`.
+#[inline(never)]
 pub fn scan_nvs_altitemp_and_wifi<F: FlashRead>(
     flash: &mut F,
     nvs_off: u32,

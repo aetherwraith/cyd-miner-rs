@@ -2,13 +2,16 @@
 //! plus lightweight outbound webhook alerts (`ntfy.sh` / Discord / custom HTTP(S)).
 
 use crate::https::{
-    BufferedStream, alloc_tls_bufs, http_get_many, https_get_many_ip, open_tcp_with_timeout,
-    open_tls, parse_http_url, read_http_head, send_all, try_alloc_vec,
+    BufferedStream, HttpStream, alloc_tls_bufs, http_get_many, https_get_many_ip,
+    open_tcp_with_timeout, open_tls, parse_http_url, read_http_head, try_alloc_vec,
 };
 use core::fmt::Write;
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
+use embedded_io_async::Write as AsyncWrite;
 use heapless::String;
 use log::{info, warn};
 
@@ -88,13 +91,17 @@ fn is_discord_host(host: &str) -> bool {
         || h.ends_with(".discordapp.com")
 }
 
-async fn post_webhook_stream<S: embedded_io_async::Read + embedded_io_async::Write>(
-    stream: &mut S,
+async fn post_webhook_stream(
+    stream: &mut HttpStream<'_, '_>,
     req: &[u8],
     payload: &[u8],
     title: &str,
 ) -> bool {
-    if send_all(stream, req).await.is_ok() && send_all(stream, payload).await.is_ok() {
+    // Coalesce headers + body into a single flush (1 TLS record / 1 TCP write).
+    let wrote = stream.write_all(req).await.is_ok()
+        && stream.write_all(payload).await.is_ok()
+        && stream.flush().await.is_ok();
+    if wrote {
         let mut bs = BufferedStream::new(stream, Duration::from_secs(4));
         if let Ok(head) = read_http_head(&mut bs, None).await {
             if head.status >= 200 && head.status < 300 {
@@ -112,17 +119,29 @@ async fn post_webhook_stream<S: embedded_io_async::Read + embedded_io_async::Wri
 /// Send a lightweight webhook POST alert (`ntfy.sh`-compatible plain text or Discord JSON webhook).
 /// Callers should `Box::pin(...)` this future so it never bloats permanent task `.bss`.
 #[inline(never)]
-pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, body: &str) -> bool {
+pub async fn send_webhook_alert<P: Fn() -> bool>(
+    stack: Stack<'static>,
+    url: &str,
+    title: &str,
+    body: &str,
+    is_paused: &P,
+) -> bool {
     let Ok(u) = parse_http_url(url) else {
         warn!("Alert webhook URL invalid");
         return false;
     };
+    if is_paused() {
+        return false;
+    }
     let Ok(Some(ip)) =
         embassy_time::with_timeout(Duration::from_secs(5), crate::resolve_host(stack, u.host)).await
     else {
         warn!("Alert webhook DNS failed for {}", u.host);
         return false;
     };
+    if is_paused() {
+        return false;
+    }
     let Some(mut rx_buf) = try_alloc_vec(1024, 0u8) else {
         return false;
     };
@@ -143,7 +162,7 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
         let _ = payload.push_str(&esc_body);
         let _ = payload.push_str("\"}");
     } else {
-        let _ = payload.push_str(body);
+        let _ = payload.push_str(crate::truncate_utf8(body, 256));
     }
 
     let hdr_host = u.header_host();
@@ -213,6 +232,9 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
 
     if u.is_tls {
         let _gate = crate::TLS_GATE.lock().await;
+        if is_paused() {
+            return false;
+        }
         let _tls_active = crate::TlsActiveGuard::enter();
         let Some((mut tls_rx, mut tls_tx)) = alloc_tls_bufs() else {
             return false;
@@ -226,14 +248,16 @@ pub async fn send_webhook_alert(stack: Stack<'static>, url: &str, title: &str, b
             warn!("Alert webhook TLS failed ({})", u.host);
             return false;
         };
-        post_webhook_stream(&mut tls, req.as_bytes(), payload.as_bytes(), title).await
+        let mut stream = HttpStream::Tls(&mut tls);
+        post_webhook_stream(&mut stream, req.as_bytes(), payload.as_bytes(), title).await
     } else {
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         if open_tcp_with_timeout(&mut sock, ip, u.port, 4, 6).await.is_err() {
             warn!("Alert webhook connect failed ({})", u.host);
             return false;
         }
-        post_webhook_stream(&mut sock, req.as_bytes(), payload.as_bytes(), title).await
+        let mut stream = HttpStream::Tcp(&mut sock);
+        post_webhook_stream(&mut stream, req.as_bytes(), payload.as_bytes(), title).await
     }
 }
 
@@ -371,7 +395,7 @@ async fn poll_chain_once<P: Fn() -> bool>(
             },
         )
         .await;
-        if (!got_h || !got_fee) && !is_paused() {
+        if alloc_ok && (!got_h || !got_fee) && !is_paused() {
             let mempool_paths: &[&str] = match (got_h, got_fee) {
                 (false, false) => &["/api/blocks/tip/height", "/api/v1/fees/recommended"],
                 (false, true) => &["/api/blocks/tip/height"],
@@ -401,7 +425,7 @@ async fn poll_chain_once<P: Fn() -> bool>(
     }
 
     let mut got_price = false;
-    if !is_paused() {
+    if alloc_ok && !is_paused() {
         let mut path: String<48> = String::new();
         let _ = write!(path, "/v2/prices/{}-{}/spot", coin_upper, cur_upper);
         alloc_ok &= gated_https_get_many(
@@ -420,7 +444,7 @@ async fn poll_chain_once<P: Fn() -> bool>(
         )
         .await;
     }
-    if !got_price && !is_paused() {
+    if alloc_ok && !got_price && !is_paused() {
         let cg_id = if coin == "bch" { "bitcoin-cash" } else { "bitcoin" };
         let cg_cur = if cur_upper == "USD" {
             "usd"
@@ -467,6 +491,7 @@ pub async fn run_chain_task<F, C, U, L, A, W, P, G>(
     get_local_only: L,
     get_alert_url: A,
     mut pop_alert: W,
+    alert_sig: &'static Signal<CriticalSectionRawMutex, ()>,
     is_paused: P,
     mut on_update: G,
 ) -> !
@@ -503,6 +528,7 @@ where
                     url.as_str(),
                     title.as_str(),
                     body.as_str(),
+                    is_paused,
                 ))
                 .await;
                 if !sent && !is_paused() && stack.is_link_up() {
@@ -514,6 +540,7 @@ where
                             url.as_str(),
                             title.as_str(),
                             body.as_str(),
+                            is_paused,
                         ))
                         .await;
                     }
@@ -541,7 +568,11 @@ where
         let chain_url = get_chain_url();
         let local_only = get_local_only();
         if local_only && (chain_url.is_empty() || coin == "bch") {
-            Timer::after(Duration::from_secs(5)).await;
+            let _ = embassy_futures::select::select(
+                Timer::after(Duration::from_secs(5)),
+                alert_sig.wait(),
+            )
+            .await;
             continue;
         }
         if !cur.as_str().eq_ignore_ascii_case(last_cur.as_str()) || coin != last_coin {
@@ -580,7 +611,11 @@ where
             None => {
                 if !is_paused() {
                     warn!("TLS chain: low heap, skipping poll");
-                    Timer::after(Duration::from_secs(10)).await;
+                    let _ = embassy_futures::select::select(
+                        Timer::after(Duration::from_secs(10)),
+                        alert_sig.wait(),
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -589,26 +624,32 @@ where
         if !get_currency().as_str().eq_ignore_ascii_case(cur.as_str()) || get_coin() != coin {
             continue;
         }
-        let total_steps = if round_ok && (stats.block_height > 0 || stats.btc_price > 0) {
+        let total_secs = if round_ok && (stats.block_height > 0 || stats.btc_price > 0) {
             fail_streak = 0;
             info!(
                 "Chain stats ({}): height={} fee={} sat/vB price={}",
                 coin_upper, stats.block_height, stats.fast_fee_sat, stats.btc_price
             );
             on_update(stats.clone());
-            if stats.block_height > 0 && (stats.btc_price > 0 || local_only) { 60 } else { 15 }
+            if stats.block_height > 0 && (stats.btc_price > 0 || local_only) { 120 } else { 30 }
         } else {
             fail_streak = fail_streak.saturating_add(1);
             match fail_streak {
-                1 => 5,
-                2 => 10,
-                3 => 30,
-                _ => 60,
+                1 => 10,
+                2 => 20,
+                3 => 60,
+                _ => 120,
             }
         };
-        for _ in 0..total_steps {
+        let deadline = embassy_time::Instant::now() + Duration::from_secs(total_secs);
+        loop {
             drain_alerts(stack, &get_alert_url, &mut pop_alert, &is_paused).await;
-            Timer::after(Duration::from_secs(2)).await;
+            let now = embassy_time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_secs(5));
+            let _ = embassy_futures::select::select(Timer::after(step), alert_sig.wait()).await;
             let now_cur = get_currency();
             let now_coin = get_coin();
             if !now_cur.as_str().eq_ignore_ascii_case(last_cur.as_str()) || now_coin != last_coin {

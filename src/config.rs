@@ -15,11 +15,16 @@ const MAGIC_V1: [u8; 4] = *b"CYDR";
 const MAGIC_V2: [u8; 4] = *b"CYD2";
 const SCHEMA_VERSION: u16 = 1;
 const SECTOR_SIZE: usize = 4096;
-const CONFIG_BUF_WORDS: usize = 896; // 3584 B stack buffer (covers worst-case serialized MinerConfig with headroom)
+const CONFIG_BUF_WORDS: usize = 1024; // Full 4096 B flash sector (4080 B JSON payload capacity)
 const CONFIG_BUF_BYTES: usize = CONFIG_BUF_WORDS * 4;
 
 static ACTIVE_SLOT: AtomicU8 = AtomicU8::new(0);
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1);
+
+/// Monotonic ping-pong config flash write counter (lifetime wear indicator for `/api/diag`).
+pub fn config_flash_seq() -> u32 {
+    NEXT_SEQ.load(Ordering::Relaxed)
+}
 
 const DEFAULT_ACCENT_RGB: u32 = 0x0000_F2FE; // Wotcha electric cyan (#00F2FE)
 
@@ -124,6 +129,7 @@ pub struct MinerConfig {
     pub night_clock_color: u8,
     pub co2_alert_ppm: u16,
     pub mold_alert: bool,
+    pub tls_pin: String<64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -222,6 +228,7 @@ impl Default for MinerConfig {
             night_clock_color: 0,
             co2_alert_ppm: 0,
             mold_alert: false,
+            tls_pin: String::new(),
         }
     }
 }
@@ -519,7 +526,10 @@ impl MinerConfig {
     pub fn apply_json(&mut self, body: &str, from_web: bool) -> Result<PatchApplied, &'static str> {
         let mut res = PatchApplied::default();
         let mut best_diff_milli: u32 = 0;
+        let mut saw_led_mode = false;
+        let mut led_en_patch: Option<bool> = None;
         let strict = from_web;
+        let mut sbuf = [0u8; 160];
 
         crate::walk_json_object(body, |key, raw| {
             if raw == "null" {
@@ -527,30 +537,28 @@ impl MinerConfig {
             }
             match key {
                 "ssid" => {
-                    let v: String<32> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.ssid, &v) {
+                    let v = unescape_json_into(raw, &mut sbuf, 32, strict)?;
+                    if set_str_bounded(&mut self.ssid, v) {
                         res.wifi = true;
                         res.any = true;
                     }
                 }
                 "wifi_pw" => {
-                    let v: String<64> = json_val_str(raw, strict)?;
-                    if (!from_web || v.as_str() != "********")
-                        && set_str_bounded(&mut self.wifi_pw, &v)
-                    {
+                    let v = unescape_json_into(raw, &mut sbuf, 64, strict)?;
+                    if (!from_web || v != "********") && set_str_bounded(&mut self.wifi_pw, v) {
                         res.wifi = true;
                         res.any = true;
                     }
                 }
                 "pool_host" | "stratumURL" => {
-                    let v: String<64> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.pool_host, v.trim_ascii()) {
+                    let v = unescape_json_into(raw, &mut sbuf, 64, strict)?.trim_ascii();
+                    if set_str_bounded(&mut self.pool_host, v) {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "pool_port" | "stratumPort" => {
-                    let v: u16 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, 0, 65535)? as u16;
                     if self.pool_port != v {
                         self.pool_port = v;
                         res.pool = true;
@@ -558,37 +566,35 @@ impl MinerConfig {
                     }
                 }
                 "wallet" => {
-                    let v: String<96> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.wallet, &v) {
+                    let v = unescape_json_into(raw, &mut sbuf, 96, strict)?;
+                    if set_str_bounded(&mut self.wallet, v) {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "worker" => {
-                    let v: String<24> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.worker, &v) {
+                    let v = unescape_json_into(raw, &mut sbuf, 24, strict)?;
+                    if set_str_bounded(&mut self.worker, v) {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "stratumUser" | "stratum_user" => {
-                    let v: String<128> = json_val_str(raw, strict)?;
-                    if split_user_worker(&mut self.wallet, &mut self.worker, &v) {
+                    let v = unescape_json_into(raw, &mut sbuf, 128, strict)?;
+                    if split_user_worker(&mut self.wallet, &mut self.worker, v) {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "pool_pw" | "stratumPassword" => {
-                    let v: String<32> = json_val_str(raw, strict)?;
-                    if (!from_web || v.as_str() != "********")
-                        && set_str_bounded(&mut self.pool_pw, &v)
-                    {
+                    let v = unescape_json_into(raw, &mut sbuf, 32, strict)?;
+                    if (!from_web || v != "********") && set_str_bounded(&mut self.pool_pw, v) {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "pool_suggest_diff" | "stratumSuggestedDifficulty" => {
-                    let v: u32 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, 0, u32::MAX as i64)? as u32;
                     if self.pool_suggest_diff != v {
                         self.pool_suggest_diff = v;
                         res.pool = true;
@@ -604,14 +610,14 @@ impl MinerConfig {
                     }
                 }
                 "backup_pool_host" | "fallbackStratumURL" => {
-                    let v: String<64> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.backup_pool_host, v.trim_ascii()) {
+                    let v = unescape_json_into(raw, &mut sbuf, 64, strict)?.trim_ascii();
+                    if set_str_bounded(&mut self.backup_pool_host, v) {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "backup_pool_port" | "fallbackStratumPort" => {
-                    let v: u16 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, 0, 65535)? as u16;
                     if self.backup_pool_port != v {
                         self.backup_pool_port = v;
                         res.pool = true;
@@ -619,37 +625,37 @@ impl MinerConfig {
                     }
                 }
                 "backup_wallet" => {
-                    let v: String<96> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.backup_wallet, &v) {
+                    let v = unescape_json_into(raw, &mut sbuf, 96, strict)?;
+                    if set_str_bounded(&mut self.backup_wallet, v) {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "backup_worker" => {
-                    let v: String<24> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.backup_worker, &v) {
+                    let v = unescape_json_into(raw, &mut sbuf, 24, strict)?;
+                    if set_str_bounded(&mut self.backup_worker, v) {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "fallbackStratumUser" | "fallback_stratum_user" => {
-                    let v: String<128> = json_val_str(raw, strict)?;
-                    if split_user_worker(&mut self.backup_wallet, &mut self.backup_worker, &v) {
+                    let v = unescape_json_into(raw, &mut sbuf, 128, strict)?;
+                    if split_user_worker(&mut self.backup_wallet, &mut self.backup_worker, v) {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "backup_pool_pw" | "fallbackStratumPassword" => {
-                    let v: String<32> = json_val_str(raw, strict)?;
-                    if (!from_web || v.as_str() != "********")
-                        && set_str_bounded(&mut self.backup_pool_pw, &v)
+                    let v = unescape_json_into(raw, &mut sbuf, 32, strict)?;
+                    if (!from_web || v != "********")
+                        && set_str_bounded(&mut self.backup_pool_pw, v)
                     {
                         res.pool = true;
                         res.any = true;
                     }
                 }
                 "backup_suggest_diff" | "fallbackStratumSuggestedDifficulty" => {
-                    let v: u32 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, 0, u32::MAX as i64)? as u32;
                     if self.backup_suggest_diff != v {
                         self.backup_suggest_diff = v;
                         res.pool = true;
@@ -665,71 +671,69 @@ impl MinerConfig {
                     }
                 }
                 "brightness" => {
-                    let v = json_val_num::<u8>(raw)?.clamp(1, 100);
+                    let v = (parse_i64_json(raw, 0, 255)? as u8).clamp(1, 100);
                     if self.brightness != v {
                         self.brightness = v;
                         res.any = true;
                     }
                 }
                 "tz_offset_mins" => {
-                    let v = json_val_num::<i16>(raw)?.clamp(-720, 840);
+                    let v = (parse_i64_json(raw, -32768, 32767)? as i16).clamp(-720, 840);
                     if self.tz_offset_mins != v {
                         self.tz_offset_mins = v;
                         res.any = true;
                     }
                 }
                 "screen_timeout_mins" => {
-                    let v: u8 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, 0, 255)? as u8;
                     if self.screen_timeout_mins != v {
                         self.screen_timeout_mins = v;
                         res.any = true;
                     }
                 }
                 "led_enabled" => {
-                    let v = json_val_bool(raw)?;
-                    if self.led_enabled != v {
-                        self.led_enabled = v;
-                        if !v {
-                            let _ = self.set_led_mode("off");
-                        } else if self.led_mode.as_str() == "off" {
-                            let _ = self.set_led_mode("status");
-                        }
-                        res.any = true;
-                    }
+                    led_en_patch = Some(json_val_bool(raw)?);
                 }
                 "mqtt_host" => {
-                    let v: String<64> = json_val_str(raw, strict)?;
-                    res.any |= set_str_bounded(&mut self.mqtt_host, v.trim_ascii());
+                    let v = unescape_json_into(raw, &mut sbuf, 64, strict)?.trim_ascii();
+                    res.any |= set_str_bounded(&mut self.mqtt_host, v);
                 }
                 "mqtt_port" => {
-                    let v: u16 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, 0, 65535)? as u16;
                     if self.mqtt_port != v {
                         self.mqtt_port = v;
                         res.any = true;
                     }
                 }
                 "mqtt_topic" => {
-                    let v: String<40> = json_val_str(raw, strict)?;
-                    let clean = Self::sanitize_mqtt_topic(&v);
+                    let v = unescape_json_into(raw, &mut sbuf, 40, strict)?;
+                    let clean = Self::sanitize_mqtt_topic(v);
                     res.any |= set_str_bounded(&mut self.mqtt_topic, &clean);
                 }
                 "currency" => {
-                    let v: String<8> = json_val_str(raw, strict)?;
+                    let v = unescape_json_into(raw, &mut sbuf, 8, strict)?;
                     let prev = self.currency.clone();
-                    if self.set_currency(&v) && self.currency != prev {
+                    if !self.set_currency(v) {
+                        if strict {
+                            return Err("invalid currency (gbp/usd/eur)");
+                        }
+                    } else if self.currency != prev {
                         res.any = true;
                     }
                 }
                 "accent_rgb" => {
-                    let v = json_val_num::<u32>(raw)? & 0x00FF_FFFF;
+                    let v = (parse_i64_json(raw, 0, u32::MAX as i64)? as u32) & 0x00FF_FFFF;
                     if self.accent_rgb != v {
                         self.accent_rgb = v;
                         res.any = true;
                     }
                 }
                 "accent" => {
-                    let v: String<12> = json_val_str(raw, strict)?;
-                    res.any |= self.set_accent_hex(&v);
+                    let v = unescape_json_into(raw, &mut sbuf, 12, strict)?;
+                    if crate::parse_hex_rgb(v).is_none() && strict {
+                        return Err("invalid accent hex");
+                    }
+                    res.any |= self.set_accent_hex(v);
                 }
                 "auto_brightness" => {
                     let v = json_val_bool(raw)?;
@@ -739,9 +743,13 @@ impl MinerConfig {
                     }
                 }
                 "coin" => {
-                    let v: String<8> = json_val_str(raw, strict)?;
+                    let v = unescape_json_into(raw, &mut sbuf, 8, strict)?;
                     let prev = self.coin.clone();
-                    if self.set_coin(&v) && self.coin != prev {
+                    if !self.set_coin(v) {
+                        if strict {
+                            return Err("invalid coin (auto/btc/bch)");
+                        }
+                    } else if self.coin != prev {
                         res.any = true;
                     }
                 }
@@ -760,8 +768,8 @@ impl MinerConfig {
                     }
                 }
                 "timezone" => {
-                    let v: String<48> = json_val_str(raw, strict)?;
-                    res.any |= self.set_tz(&v, false);
+                    let v = unescape_json_into(raw, &mut sbuf, 48, strict)?;
+                    res.any |= self.set_tz(v, false);
                 }
                 "night_dim" | "nightDim" => {
                     let v = json_val_bool(raw)?;
@@ -771,14 +779,14 @@ impl MinerConfig {
                     }
                 }
                 "night_brightness" | "nightBrightness" => {
-                    let v = json_val_num::<u8>(raw)?.min(100);
+                    let v = (parse_i64_json(raw, 0, 255)? as u8).min(100);
                     if self.night_brightness != v {
                         self.night_brightness = v;
                         res.any = true;
                     }
                 }
                 "night_fade_mins" | "nightFade" => {
-                    let v = json_val_num::<u8>(raw)?.min(120);
+                    let v = (parse_i64_json(raw, 0, 255)? as u8).min(120);
                     if self.night_fade_mins != v {
                         self.night_fade_mins = v;
                         res.any = true;
@@ -799,12 +807,17 @@ impl MinerConfig {
                     }
                 }
                 "city" => {
-                    let v: String<24> = json_val_str(raw, strict)?;
-                    res.any |= self.set_city(&v, true);
+                    let v = unescape_json_into(raw, &mut sbuf, 24, strict)?;
+                    if !v.trim_ascii().is_empty() {
+                        if crate::time::lookup_city(v).is_none() && strict {
+                            return Err("unknown city preset");
+                        }
+                        res.any |= self.set_city(v, true);
+                    }
                 }
                 "hostname" => {
-                    let v: String<24> = json_val_str(raw, strict)?;
-                    let clean = Self::sanitize_hostname(&v);
+                    let v = unescape_json_into(raw, &mut sbuf, 24, strict)?;
+                    let clean = Self::sanitize_hostname(v);
                     res.any |= set_str_bounded(&mut self.hostname, &clean);
                 }
                 "mqtt_enabled" | "mqttEnabled" => {
@@ -815,28 +828,33 @@ impl MinerConfig {
                     }
                 }
                 "mqtt_user" | "mqttUser" => {
-                    let v: String<32> = json_val_str(raw, strict)?;
-                    res.any |= set_str_bounded(&mut self.mqtt_user, &v);
+                    let v = unescape_json_into(raw, &mut sbuf, 32, strict)?;
+                    res.any |= set_str_bounded(&mut self.mqtt_user, v);
                 }
                 "mqtt_pass" | "mqttPass" => {
-                    let v: String<64> = json_val_str(raw, strict)?;
-                    if !from_web || v.as_str() != "********" {
-                        res.any |= set_str_bounded(&mut self.mqtt_pass, &v);
+                    let v = unescape_json_into(raw, &mut sbuf, 64, strict)?;
+                    if !from_web || v != "********" {
+                        res.any |= set_str_bounded(&mut self.mqtt_pass, v);
                     }
                 }
                 "led_mode" | "ledMode" => {
-                    let v: String<12> = json_val_str(raw, strict)?;
+                    let v = unescape_json_into(raw, &mut sbuf, 12, strict)?;
                     let prev = self.led_mode.clone();
-                    if self.set_led_mode(&v) && self.led_mode != prev {
+                    saw_led_mode = true;
+                    if !self.set_led_mode(v) {
+                        if strict {
+                            return Err("invalid led_mode (off/status/steady)");
+                        }
+                    } else if self.led_mode != prev {
                         res.any = true;
                     }
                 }
                 "led_color" | "ledColor" => {
                     let v = if raw.starts_with('"') {
-                        let s: String<12> = json_val_str(raw, strict)?;
-                        crate::parse_hex_rgb(&s).ok_or("invalid led_color hex")?
+                        let s = unescape_json_into(raw, &mut sbuf, 12, strict)?;
+                        crate::parse_hex_rgb(s).ok_or("invalid led_color hex")?
                     } else {
-                        json_val_num::<u32>(raw)? & 0x00FF_FFFF
+                        (parse_i64_json(raw, 0, u32::MAX as i64)? as u32) & 0x00FF_FFFF
                     };
                     if self.led_color != v {
                         self.led_color = v;
@@ -844,7 +862,7 @@ impl MinerConfig {
                     }
                 }
                 "led_brightness" | "ledBrightness" => {
-                    let v = json_val_num::<u8>(raw)?.clamp(1, 100);
+                    let v = (parse_i64_json(raw, 0, 255)? as u8).clamp(1, 100);
                     if self.led_brightness != v {
                         self.led_brightness = v;
                         res.any = true;
@@ -858,11 +876,11 @@ impl MinerConfig {
                     }
                 }
                 "temp_limit" | "tempLimit" => {
-                    let v = json_val_num::<u8>(raw)?;
+                    let v = parse_i64_json(raw, 0, 255)? as u8;
                     res.any |= self.set_temp_limit(v);
                 }
                 "temp_offset" | "tempOffset" => {
-                    let v = json_val_num::<i8>(raw)?;
+                    let v = parse_i64_json(raw, -128, 127)? as i8;
                     res.any |= self.set_temp_offset(v);
                 }
                 "touch_cal" => {
@@ -876,29 +894,29 @@ impl MinerConfig {
                     }
                 }
                 "static_ip" => {
-                    let v: String<16> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.static_ip, v.trim_ascii()) {
+                    let v = unescape_json_into(raw, &mut sbuf, 16, strict)?.trim_ascii();
+                    if set_str_bounded(&mut self.static_ip, v) {
                         res.ip = true;
                         res.any = true;
                     }
                 }
                 "static_gw" => {
-                    let v: String<16> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.static_gw, v.trim_ascii()) {
+                    let v = unescape_json_into(raw, &mut sbuf, 16, strict)?.trim_ascii();
+                    if set_str_bounded(&mut self.static_gw, v) {
                         res.ip = true;
                         res.any = true;
                     }
                 }
                 "static_mask" => {
-                    let v: String<16> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.static_mask, v.trim_ascii()) {
+                    let v = unescape_json_into(raw, &mut sbuf, 16, strict)?.trim_ascii();
+                    if set_str_bounded(&mut self.static_mask, v) {
                         res.ip = true;
                         res.any = true;
                     }
                 }
                 "static_dns" => {
-                    let v: String<16> = json_val_str(raw, strict)?;
-                    if set_str_bounded(&mut self.static_dns, v.trim_ascii()) {
+                    let v = unescape_json_into(raw, &mut sbuf, 16, strict)?.trim_ascii();
+                    if set_str_bounded(&mut self.static_dns, v) {
                         res.ip = true;
                         res.any = true;
                     }
@@ -911,9 +929,9 @@ impl MinerConfig {
                     }
                 }
                 "auth_pass" => {
-                    let v: String<32> = json_val_str(raw, strict)?;
-                    if !from_web || v.as_str() != "********" {
-                        res.any |= set_str_bounded(&mut self.auth_pass, v.trim_ascii());
+                    let v = unescape_json_into(raw, &mut sbuf, 32, strict)?.trim_ascii();
+                    if !from_web || v != "********" {
+                        res.any |= set_str_bounded(&mut self.auth_pass, v);
                     }
                 }
                 "env_temp_offset" | "temp_offset_c" => {
@@ -974,25 +992,24 @@ impl MinerConfig {
                     }
                 }
                 "env_cycle_secs" | "cycle_sec" => {
-                    let v = json_val_num::<u16>(raw)?.clamp(3, 300);
+                    let v = (parse_i64_json(raw, 0, 65535)? as u16).clamp(3, 300);
                     if self.env_cycle_secs != v {
                         self.env_cycle_secs = v;
                         res.any = true;
                     }
                 }
                 "chain_api_url" | "chainApiUrl" => {
-                    let v: String<96> = json_val_str(raw, strict)?;
-                    res.any |= set_str_bounded(
-                        &mut self.chain_api_url,
-                        v.trim_ascii().trim_end_matches('/'),
-                    );
+                    let v = unescape_json_into(raw, &mut sbuf, 96, strict)?
+                        .trim_ascii()
+                        .trim_end_matches('/');
+                    res.any |= set_str_bounded(&mut self.chain_api_url, v);
                 }
                 "alert_url" | "alertUrl" => {
-                    let v: String<160> = json_val_str(raw, strict)?;
-                    res.any |= set_str_bounded(&mut self.alert_url, v.trim_ascii());
+                    let v = unescape_json_into(raw, &mut sbuf, 160, strict)?.trim_ascii();
+                    res.any |= set_str_bounded(&mut self.alert_url, v);
                 }
                 "night_start_mins" => {
-                    let v: i16 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, -32768, 32767)? as i16;
                     let c = if (0..1440).contains(&v) { v } else { -1 };
                     if self.night_start_mins != c {
                         self.night_start_mins = c;
@@ -1000,7 +1017,7 @@ impl MinerConfig {
                     }
                 }
                 "night_end_mins" => {
-                    let v: i16 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, -32768, 32767)? as i16;
                     let c = if (0..1440).contains(&v) { v } else { -1 };
                     if self.night_end_mins != c {
                         self.night_end_mins = c;
@@ -1008,11 +1025,11 @@ impl MinerConfig {
                     }
                 }
                 "night_start" | "nightStart" => {
-                    let s: String<8> = json_val_str(raw, strict)?;
+                    let s = unescape_json_into(raw, &mut sbuf, 8, strict)?;
                     let c = if s.trim_ascii().is_empty() {
                         -1
                     } else {
-                        crate::time::parse_hhmm_mins(&s).ok_or("invalid night_start HH:MM")?
+                        crate::time::parse_hhmm_mins(s).ok_or("invalid night_start HH:MM")?
                     };
                     if self.night_start_mins != c {
                         self.night_start_mins = c;
@@ -1020,11 +1037,11 @@ impl MinerConfig {
                     }
                 }
                 "night_end" | "nightEnd" => {
-                    let s: String<8> = json_val_str(raw, strict)?;
+                    let s = unescape_json_into(raw, &mut sbuf, 8, strict)?;
                     let c = if s.trim_ascii().is_empty() {
                         -1
                     } else {
-                        crate::time::parse_hhmm_mins(&s).ok_or("invalid night_end HH:MM")?
+                        crate::time::parse_hhmm_mins(s).ok_or("invalid night_end HH:MM")?
                     };
                     if self.night_end_mins != c {
                         self.night_end_mins = c;
@@ -1039,7 +1056,7 @@ impl MinerConfig {
                     }
                 }
                 "mine_start_mins" => {
-                    let v: i16 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, -32768, 32767)? as i16;
                     let c = if (0..1440).contains(&v) { v } else { -1 };
                     if self.mine_start_mins != c {
                         self.mine_start_mins = c;
@@ -1047,7 +1064,7 @@ impl MinerConfig {
                     }
                 }
                 "mine_end_mins" => {
-                    let v: i16 = json_val_num(raw)?;
+                    let v = parse_i64_json(raw, -32768, 32767)? as i16;
                     let c = if (0..1440).contains(&v) { v } else { -1 };
                     if self.mine_end_mins != c {
                         self.mine_end_mins = c;
@@ -1055,11 +1072,11 @@ impl MinerConfig {
                     }
                 }
                 "mine_start" | "mineStart" => {
-                    let s: String<8> = json_val_str(raw, strict)?;
+                    let s = unescape_json_into(raw, &mut sbuf, 8, strict)?;
                     let c = if s.trim_ascii().is_empty() {
                         -1
                     } else {
-                        crate::time::parse_hhmm_mins(&s).ok_or("invalid mine_start HH:MM")?
+                        crate::time::parse_hhmm_mins(s).ok_or("invalid mine_start HH:MM")?
                     };
                     if self.mine_start_mins != c {
                         self.mine_start_mins = c;
@@ -1067,11 +1084,11 @@ impl MinerConfig {
                     }
                 }
                 "mine_end" | "mineEnd" => {
-                    let s: String<8> = json_val_str(raw, strict)?;
+                    let s = unescape_json_into(raw, &mut sbuf, 8, strict)?;
                     let c = if s.trim_ascii().is_empty() {
                         -1
                     } else {
-                        crate::time::parse_hhmm_mins(&s).ok_or("invalid mine_end HH:MM")?
+                        crate::time::parse_hhmm_mins(s).ok_or("invalid mine_end HH:MM")?
                     };
                     if self.mine_end_mins != c {
                         self.mine_end_mins = c;
@@ -1079,13 +1096,29 @@ impl MinerConfig {
                     }
                 }
                 "ntp_host" | "ntpHost" => {
-                    let v: String<48> = json_val_str(raw, strict)?;
-                    res.any |= set_str_bounded(&mut self.ntp_host, v.trim_ascii());
+                    let v = unescape_json_into(raw, &mut sbuf, 48, strict)?.trim_ascii();
+                    res.any |= set_str_bounded(&mut self.ntp_host, v);
                 }
                 "ota_hmac_key" | "otaHmacKey" => {
-                    let v: String<32> = json_val_str(raw, strict)?;
-                    if !from_web || v.as_str() != "********" {
-                        res.any |= set_str_bounded(&mut self.ota_hmac_key, v.trim_ascii());
+                    let v = unescape_json_into(raw, &mut sbuf, 32, strict)?.trim_ascii();
+                    if !from_web || v != "********" {
+                        res.any |= set_str_bounded(&mut self.ota_hmac_key, v);
+                    }
+                }
+                "tls_pin" | "tlsPin" => {
+                    let v = unescape_json_into(raw, &mut sbuf, 66, strict)?.trim_ascii();
+                    let clean = v
+                        .strip_prefix("0x")
+                        .or_else(|| v.strip_prefix("0X"))
+                        .unwrap_or(v);
+                    if !clean.is_empty() && crate::stratum::hex_to_bytes(clean, &mut [0u8; 32]) != Ok(32)
+                    {
+                        if strict {
+                            return Err("tls_pin must be empty or 64 hex chars (SHA-256)");
+                        }
+                    } else if set_str_bounded(&mut self.tls_pin, clean) {
+                        res.pool = true;
+                        res.any = true;
                     }
                 }
                 "dac_chime" | "dacChime" => {
@@ -1124,7 +1157,7 @@ impl MinerConfig {
                     }
                 }
                 "ina_shunt_mohm" | "inaShuntMohm" => {
-                    let v = json_val_num::<u16>(raw)?.clamp(1, 5000);
+                    let v = (parse_i64_json(raw, 0, 65535)? as u16).clamp(1, 5000);
                     if self.ina_shunt_mohm != v {
                         self.ina_shunt_mohm = v;
                         res.any = true;
@@ -1138,14 +1171,14 @@ impl MinerConfig {
                     }
                 }
                 "night_clock_color" | "nightClockColor" => {
-                    let v = json_val_num::<u8>(raw)?.min(3);
+                    let v = (parse_i64_json(raw, 0, 255)? as u8).min(3);
                     if self.night_clock_color != v {
                         self.night_clock_color = v;
                         res.any = true;
                     }
                 }
                 "co2_alert_ppm" | "co2AlertPpm" => {
-                    let v = json_val_num::<u16>(raw)?;
+                    let v = parse_i64_json(raw, 0, 65535)? as u16;
                     let c = if v < 600 { 0 } else { v.min(5000) };
                     if self.co2_alert_ppm != c {
                         self.co2_alert_ppm = c;
@@ -1160,16 +1193,40 @@ impl MinerConfig {
                     }
                 }
                 // Flash-only persistent stats (ignored when `from_web = true`)
-                "best_diff_milli" if !from_web => best_diff_milli = json_val_num(raw)?,
-                "blocks_found" if !from_web => self.blocks_found = json_val_num(raw)?,
+                "best_diff_milli" if !from_web => {
+                    best_diff_milli = parse_i64_json(raw, 0, u32::MAX as i64)? as u32;
+                }
+                "blocks_found" if !from_web => {
+                    self.blocks_found = parse_i64_json(raw, 0, u32::MAX as i64)? as u32;
+                }
                 "best_diff" if !from_web => self.best_diff = json_val_f64(raw)?,
-                "shares_ok_total" if !from_web => self.shares_ok_total = json_val_num(raw)?,
-                "shares_rej_total" if !from_web => self.shares_rej_total = json_val_num(raw)?,
-                "shares_stale_total" if !from_web => self.shares_stale_total = json_val_num(raw)?,
+                "shares_ok_total" if !from_web => {
+                    self.shares_ok_total = parse_i64_json(raw, 0, u32::MAX as i64)? as u32;
+                }
+                "shares_rej_total" if !from_web => {
+                    self.shares_rej_total = parse_i64_json(raw, 0, u32::MAX as i64)? as u32;
+                }
+                "shares_stale_total" if !from_web => {
+                    self.shares_stale_total = parse_i64_json(raw, 0, u32::MAX as i64)? as u32;
+                }
                 _ => {}
             }
             Ok(())
         })?;
+
+        // Apply `led_enabled` mode sync only if `led_mode` was not explicitly supplied in the same JSON object.
+        if let Some(v) = led_en_patch
+            && !saw_led_mode
+            && self.led_enabled != v
+        {
+            self.led_enabled = v;
+            if !v {
+                let _ = self.set_led_mode("off");
+            } else if self.led_mode.as_str() == "off" {
+                let _ = self.set_led_mode("status");
+            }
+            res.any = true;
+        }
 
         if !from_web && self.best_diff == 0.0 && best_diff_milli > 0 {
             self.best_diff = (best_diff_milli as f64) / 1000.0;
@@ -1179,6 +1236,22 @@ impl MinerConfig {
 
     /// Validate all cross-field configuration invariants (called before accepting `POST /api/config`).
     pub fn validate(&self) -> Result<(), &'static str> {
+        let ph = self.pool_host.trim_ascii();
+        if ph.is_empty() || ph.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return Err("pool_host must be non-empty printable ASCII");
+        }
+        let bph = self.backup_pool_host.trim_ascii();
+        if !bph.is_empty() && bph.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return Err("backup_pool_host must be printable ASCII");
+        }
+        let mh = self.mqtt_host.trim_ascii();
+        if !mh.is_empty() && mh.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return Err("mqtt_host must be printable ASCII");
+        }
+        let tp = self.tls_pin.trim_ascii();
+        if !tp.is_empty() && crate::stratum::hex_to_bytes(tp, &mut [0u8; 32]) != Ok(32) {
+            return Err("tls_pin must be empty or 64 hex chars (SHA-256)");
+        }
         if self.pool_port == 0 {
             return Err("pool_port must be 1..=65535");
         }
@@ -1415,6 +1488,7 @@ impl MinerConfig {
         w_str(out, false, "alert_url", &self.alert_url)?;
         w_str(out, false, "ntp_host", &self.ntp_host)?;
         w_str(out, false, "ota_hmac_key", mask_or(masked_web, &self.ota_hmac_key))?;
+        w_str(out, false, "tls_pin", &self.tls_pin)?;
         if !masked_web {
             let bd = if self.best_diff.is_finite()
                 && self.best_diff >= 0.0
@@ -1438,6 +1512,19 @@ impl MinerConfig {
         let k = self.ota_hmac_key.trim_ascii();
         if k.is_empty() { None } else { Some(k) }
     }
+
+    /// Active optional SHA-256 TLS leaf-certificate pin (`None` if empty/invalid).
+    pub fn active_tls_pin(&self) -> Option<[u8; 32]> {
+        let p = self.tls_pin.trim_ascii();
+        if p.is_empty() {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        crate::stratum::hex_to_bytes(p, &mut out)
+            .ok()
+            .filter(|&n| n == 32)
+            .map(|_| out)
+    }
 }
 
 pub(crate) fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
@@ -1460,20 +1547,53 @@ pub(crate) fn esp_rom_crc32_le(init: u32, data: &[u8]) -> u32 {
     !crc32_update(!init, data)
 }
 
-pub(crate) fn json_val_str<const N: usize>(
+/// Non-generic JSON string unescaper into a shared caller buffer (avoids 11× `json_val_str<N>` codegen).
+fn unescape_json_into<'a>(
     raw: &str,
+    buf: &'a mut [u8],
+    max_len: usize,
     strict_len: bool,
-) -> Result<String<N>, &'static str> {
+) -> Result<&'a str, &'static str> {
     let inner = raw
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .ok_or("expected json string")?;
-    let mut buf = [0u8; N];
-    let len = crate::unescape_json_bytes(inner, &mut buf, strict_len)?;
-    let s = core::str::from_utf8(&buf[..len]).map_err(|_| "invalid utf-8")?;
-    let mut out = String::new();
-    let _ = out.push_str(s);
-    Ok(out)
+    let cap = max_len.min(buf.len());
+    let len = crate::unescape_json_bytes(inner, &mut buf[..cap], strict_len)?;
+    core::str::from_utf8(&buf[..len]).map_err(|_| "invalid utf-8")
+}
+
+/// Non-generic integer parser with inclusive range check (avoids 5× `json_val_num<T>` codegen).
+fn parse_i64_json(raw: &str, min: i64, max: i64) -> Result<i64, &'static str> {
+    let b = raw.as_bytes();
+    if b.is_empty() {
+        return Err("expected json number");
+    }
+    let (neg, digits) = if b[0] == b'-' {
+        (true, &b[1..])
+    } else {
+        (false, b)
+    };
+    if digits.is_empty() {
+        return Err("expected json number");
+    }
+    let mut v: i64 = 0;
+    for &c in digits {
+        if !c.is_ascii_digit() {
+            return Err("expected json number");
+        }
+        v = v
+            .checked_mul(10)
+            .and_then(|x| x.checked_add((c - b'0') as i64))
+            .ok_or("integer overflow")?;
+    }
+    if neg {
+        v = -v;
+    }
+    if v < min || v > max {
+        return Err("integer out of range");
+    }
+    Ok(v)
 }
 
 pub(crate) fn json_val_bool(raw: &str) -> Result<bool, &'static str> {
@@ -1482,10 +1602,6 @@ pub(crate) fn json_val_bool(raw: &str) -> Result<bool, &'static str> {
         "false" => Ok(false),
         _ => Err("expected json boolean"),
     }
-}
-
-pub(crate) fn json_val_num<T: core::str::FromStr>(raw: &str) -> Result<T, &'static str> {
-    raw.parse::<T>().map_err(|_| "expected json number")
 }
 
 pub(crate) fn json_val_f32(raw: &str) -> Result<f32, &'static str> {
@@ -1508,10 +1624,7 @@ pub(crate) fn json_val_u16_4(raw: &str) -> Result<[u16; 4], &'static str> {
         if count >= 4 {
             return Err("expected 4-element array");
         }
-        out[count] = part
-            .trim_ascii()
-            .parse::<u16>()
-            .map_err(|_| "invalid u16 element")?;
+        out[count] = parse_i64_json(part.trim_ascii(), 0, 65535)? as u16;
         count += 1;
     }
     if count == 4 {
@@ -1521,18 +1634,15 @@ pub(crate) fn json_val_u16_4(raw: &str) -> Result<[u16; 4], &'static str> {
     }
 }
 
-/// Read and verify header + CRC32 + UTF-8 payload of a config flash slot into `words`.
-fn read_verified_slot<'a>(
-    flash: &mut Flash<'_, Blocking>,
-    offset: u32,
-    words: &'a mut [u32; CONFIG_BUF_WORDS],
-) -> Option<(u32, &'a str)> {
-    if flash.read(offset, &mut words[..3]).is_err() {
+/// Fast 12-byte slot header probe returning `(seq, hdr_len, payload_len)`.
+fn read_slot_header(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32, usize, usize)> {
+    let mut w = [0u32; 3];
+    if flash.read(offset, &mut w).is_err() {
         return None;
     }
     let mut hdr = [0u8; 12];
-    for (dst, &w) in hdr.as_chunks_mut::<4>().0.iter_mut().zip(words[..3].iter()) {
-        *dst = w.to_le_bytes();
+    for (dst, &val) in hdr.as_chunks_mut::<4>().0.iter_mut().zip(w.iter()) {
+        *dst = val.to_le_bytes();
     }
     let (seq, hdr_len) = if hdr[0..4] == MAGIC_V2 {
         (u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 12usize)
@@ -1547,6 +1657,17 @@ fn read_verified_slot<'a>(
     if ver != SCHEMA_VERSION || len == 0 || total_bytes > CONFIG_BUF_BYTES {
         return None;
     }
+    Some((seq, hdr_len, len))
+}
+
+/// Read and verify header + CRC32 + UTF-8 payload of a config flash slot into `words`.
+fn read_verified_slot<'a>(
+    flash: &mut Flash<'_, Blocking>,
+    offset: u32,
+    words: &'a mut [u32; CONFIG_BUF_WORDS],
+) -> Option<(u32, &'a str)> {
+    let (seq, hdr_len, len) = read_slot_header(flash, offset)?;
+    let total_bytes = hdr_len + len + 4;
     let total_words = total_bytes.div_ceil(4);
     if flash.read(offset, &mut words[..total_words]).is_err() {
         return None;
@@ -1574,40 +1695,27 @@ pub fn is_valid_wifi_pw(pw: &str) -> bool {
 #[inline(never)]
 pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
     {
+        // Peek 12-byte headers first so the winning slot is read & CRC-verified only once.
+        let hdr_a = read_slot_header(flash, CONFIG_FLASH_OFFSET).map(|(s, _, _)| s);
+        let hdr_b = read_slot_header(flash, CONFIG_FLASH_OFFSET_B).map(|(s, _, _)| s);
+        let order: [(u8, u32); 2] = match (hdr_a, hdr_b) {
+            (Some(sa), Some(sb)) if (sb.wrapping_sub(sa) as i32) >= 0 => {
+                [(1, CONFIG_FLASH_OFFSET_B), (0, CONFIG_FLASH_OFFSET)]
+            }
+            (None, Some(_)) => [(1, CONFIG_FLASH_OFFSET_B), (0, CONFIG_FLASH_OFFSET)],
+            _ => [(0, CONFIG_FLASH_OFFSET), (1, CONFIG_FLASH_OFFSET_B)],
+        };
         let mut words = [0u32; CONFIG_BUF_WORDS];
-        let seq_a = read_verified_slot(flash, CONFIG_FLASH_OFFSET, &mut words).map(|(s, _)| s);
-        let mut tried_b = false;
-        let b_wins =
-            if let Some((sb, s_b)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET_B, &mut words) {
-                let prefer_b = seq_a.is_none_or(|sa| (sb.wrapping_sub(sa) as i32) >= 0);
-                if prefer_b {
-                    tried_b = true;
-                    if let Ok(cfg) = MinerConfig::from_json(s_b) {
-                        ACTIVE_SLOT.store(1, Ordering::Relaxed);
-                        NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
-                        return cfg;
-                    }
-                }
-                true
-            } else {
-                false
-            };
-        if seq_a.is_some()
-            && let Some((sa, s_a)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET, &mut words)
-            && let Ok(cfg) = MinerConfig::from_json(s_a)
-        {
-            ACTIVE_SLOT.store(0, Ordering::Relaxed);
-            NEXT_SEQ.store(sa.wrapping_add(1), Ordering::Relaxed);
-            return cfg;
-        }
-        if b_wins
-            && !tried_b
-            && let Some((sb, s_b)) = read_verified_slot(flash, CONFIG_FLASH_OFFSET_B, &mut words)
-            && let Ok(cfg) = MinerConfig::from_json(s_b)
-        {
-            ACTIVE_SLOT.store(1, Ordering::Relaxed);
-            NEXT_SEQ.store(sb.wrapping_add(1), Ordering::Relaxed);
-            return cfg;
+        for (slot, off) in order {
+            let present = if slot == 0 { hdr_a.is_some() } else { hdr_b.is_some() };
+            if present
+                && let Some((seq, s)) = read_verified_slot(flash, off, &mut words)
+                && let Ok(cfg) = MinerConfig::from_json(s)
+            {
+                ACTIVE_SLOT.store(slot, Ordering::Relaxed);
+                NEXT_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+                return cfg;
+            }
         }
     }
     if let Some(cfg) = crate::migrate::try_migrate_legacy(flash) {
@@ -1621,6 +1729,7 @@ pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
     MinerConfig::default()
 }
 
+#[inline(never)]
 #[allow(clippy::result_unit_err)]
 pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
     let next_slot = 1 - ACTIVE_SLOT.load(Ordering::Relaxed);

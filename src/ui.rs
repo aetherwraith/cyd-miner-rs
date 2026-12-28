@@ -10,7 +10,7 @@ use embedded_graphics::{
     },
     pixelcolor::Rgb565,
     prelude::*,
-    primitives::{Line, PrimitiveStyle, Rectangle, Triangle},
+    primitives::{Line, PrimitiveStyle, Rectangle},
     text::{Alignment, Baseline, Text},
 };
 use heapless::String;
@@ -185,6 +185,14 @@ pub struct UiSnapshot {
     pub mine_window_paused: bool,
     pub spark_window: u8,
     pub show_qr: bool,
+    pub show_hw_diag: bool,
+    pub touch_chip: &'static str,
+    pub hw_loop_name: &'static str,
+    pub heap_free: usize,
+    pub heap_min_free: usize,
+    pub sd_present: bool,
+    pub sd_rows: u32,
+    pub sd_bytes: u32,
     pub night_clock_active: bool,
     pub clock_12h: bool,
     pub night_clock_color: u8,
@@ -267,6 +275,14 @@ impl Default for UiSnapshot {
             mine_window_paused: false,
             spark_window: 0,
             show_qr: false,
+            show_hw_diag: false,
+            touch_chip: "XPT2046",
+            hw_loop_name: "fast (247c)",
+            heap_free: 0,
+            heap_min_free: 0,
+            sd_present: false,
+            sd_rows: 0,
+            sd_bytes: 0,
             night_clock_active: false,
             clock_12h: false,
             night_clock_color: 0,
@@ -596,6 +612,8 @@ pub fn draw_full<D: DrawTarget<Color = Rgb565>>(
     draw_header(disp, snap)?;
     if snap.show_qr && !snap.ap_mode {
         draw_ip_qr(disp, snap)?;
+    } else if snap.show_hw_diag && !snap.ap_mode {
+        draw_hw_diag(disp, snap)?;
     } else {
         match snap.tab {
             ScreenTab::Dash if snap.ap_mode => draw_ap_setup(disp, snap)?,
@@ -839,7 +857,7 @@ pub fn draw_update_diff<D: DrawTarget<Color = Rgb565>>(
         draw_footer(disp, snap)?;
     }
 
-    if snap.show_qr && !snap.ap_mode {
+    if (snap.show_qr || snap.show_hw_diag) && !snap.ap_mode {
         return Ok(());
     }
     match snap.tab {
@@ -1234,7 +1252,7 @@ fn draw_header<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -
     Ok(())
 }
 
-/// Fast 1px-bordered box using 5 contiguous `fill_rect` DMA transfers (vs ~1,000 for RoundedRectangle).
+/// Fast 1px-bordered box using 3 (solid) or 5 (bordered) contiguous `fill_rect` DMA transfers.
 fn draw_box<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     x: i32,
@@ -1246,6 +1264,11 @@ fn draw_box<D: DrawTarget<Color = Rgb565>>(
 ) -> Result<(), D::Error> {
     if w < 3 || h < 3 {
         return fill_rect(disp, x, y, w, h, fill);
+    }
+    if fill == border {
+        fill_rect(disp, x + 1, y, w - 2, 1, fill)?;
+        fill_rect(disp, x, y + 1, w, h - 2, fill)?;
+        return fill_rect(disp, x + 1, y + (h as i32) - 1, w - 2, 1, fill);
     }
     fill_rect(disp, x + 1, y, w - 2, 1, border)?;
     fill_rect(disp, x + 1, y + (h as i32) - 1, w - 2, 1, border)?;
@@ -1405,18 +1428,6 @@ fn format_page_badge(page: EnvPage, auto: bool, pinned: bool, out: &mut String<1
     }
 }
 
-fn draw_rounded_box<D: DrawTarget<Color = Rgb565>>(
-    disp: &mut D,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    _radius: u32,
-    fill: Rgb565,
-) -> Result<(), D::Error> {
-    draw_box(disp, x, y, w, h, fill, CARD_BORDER)
-}
-
 /// Extract chronological 24h sparkline ring + current value and compute `[lo, hi]` with `min_span` applied.
 fn collect_spark_24h(
     env_hist: Option<&crate::env::EnvHistory>,
@@ -1499,7 +1510,7 @@ fn draw_env_sparkline_inner<D: DrawTarget<Color = Rgb565>>(
                 .draw(disp)?;
         }
     }
-    let ms = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
+    let ms = txt_style(&FONT_6X10, TEXT_MUTED, CARD_TOP);
     Text::new(label_hi, Point::new(x + 4, y + 10), ms).draw(disp)?;
     Text::new(label_lo, Point::new(x + 4, y + (h as i32) - 3), ms).draw(disp)?;
     Ok(())
@@ -1560,19 +1571,19 @@ fn draw_env<D: DrawTarget<Color = Rgb565>>(
             draw_card(disp, 6, 34, 308, 162)?;
             fill_rect(disp, 7, 42, 3, 146, AMBER)?;
             Text::new("TEMPERATURE & 24H TREND", Point::new(16, 48), lbl_style).draw(disp)?;
-            draw_rounded_box(disp, 16, 138, 288, 50, 4, CARD_TOP)?;
+            draw_box(disp, 16, 138, 288, 50, CARD_TOP, CARD_BORDER)?;
         }
         EnvPage::Barometer => {
             draw_card(disp, 6, 34, 308, 162)?;
             fill_rect(disp, 7, 42, 3, 146, CYAN)?;
             Text::new("BAROMETER & FORECAST", Point::new(16, 48), lbl_style).draw(disp)?;
-            draw_rounded_box(disp, 16, 99, 288, 32, 5, CARD_TOP)?;
+            draw_box(disp, 16, 99, 288, 32, CARD_TOP, CARD_BORDER)?;
             // Static 970..1050 hPa color zones (x=20..300, w=280)
             fill_rect(disp, 20, 143, 105, 6, AMBER)?;
             fill_rect(disp, 125, 143, 46, 6, GOLD)?;
             fill_rect(disp, 171, 143, 31, 6, BLUE)?;
             fill_rect(disp, 202, 143, 98, 6, EMERALD)?;
-            draw_rounded_box(disp, 16, 154, 168, 36, 4, CARD_TOP)?;
+            draw_box(disp, 16, 154, 168, 36, CARD_TOP, CARD_BORDER)?;
         }
         EnvPage::Extremes => {
             draw_card(disp, 6, 34, 308, 50)?;
@@ -1692,7 +1703,10 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
             || q_f32(disp_temp(p.env.max_temp_c), 10.0) != q_f32(disp_temp(e.max_temp_c), 10.0)
             || p.env.extremes_valid != e.extremes_valid
             || p.env.co2_ppm != e.co2_ppm
+            || p.env.tvoc_ppb != e.tvoc_ppb
             || q_f32(p.env.power_w, 100.0) != q_f32(e.power_w, 100.0)
+            || q_f32(p.env.bus_v, 100.0) != q_f32(e.bus_v, 100.0)
+            || q_f32(p.env.current_ma, 1.0) != q_f32(e.current_ma, 1.0)
             || q_f32(p.env.lux, 1.0) != q_f32(e.lux, 1.0)
     });
     if hero_left_dirty {
@@ -2294,13 +2308,11 @@ fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
     let nx = calc_nx(e.pressure_hpa);
     if prev.is_none_or(|p| calc_nx(p.env.pressure_hpa) != nx) {
         fill_rect(disp, 14, 134, 292, 9, CARD_BG)?;
-        Triangle::new(
-            Point::new(nx, 142),
-            Point::new(nx - 4, 135),
-            Point::new(nx + 4, 135),
-        )
-        .into_styled(PrimitiveStyle::with_fill(TEXT_PRIMARY))
-        .draw(disp)?;
+        // Downward-pointing 9x5 pointer using 5 contiguous horizontal strips (replaces embedded_graphics Triangle, saving ~3.5 KB .text!)
+        for row in 0..5i32 {
+            let half = 4 - row;
+            fill_rect(disp, nx - half, 136 + row, (half * 2 + 1) as u32, 1, TEXT_PRIMARY)?;
+        }
     }
 
     let baro_chart_dirty = press_dirty || prev.is_none_or(|p| p.env_spark_sig != snap.env_spark_sig);
@@ -2384,10 +2396,10 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
         .draw(disp)?;
     }
 
-    let fmt_hm = |hm: (u8, u8), out: &mut String<8>| {
+    let fmt_hm = |hm: (u8, u8), out: &mut String<12>| {
         out.clear();
         if hm != crate::env::NO_HHMM {
-            let _ = write!(out, "{:02}:{:02}", hm.0, hm.1);
+            format_hhmm(hm.0, hm.1, snap.clock_12h, out);
         } else {
             let _ = out.push_str("--:--");
         }
@@ -2395,12 +2407,13 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
 
     let mut t1: String<32> = String::new();
     let mut t2: String<46> = String::new();
-    let mut h_lo: String<8> = String::new();
-    let mut h_hi: String<8> = String::new();
+    let mut h_lo: String<12> = String::new();
+    let mut h_hi: String<12> = String::new();
 
     // Card 1: Temp extremes
     let t_dirty = prev.is_none_or(|p| {
         p.env.extremes_valid != e.extremes_valid
+            || p.clock_12h != snap.clock_12h
             || q_f32(p.env.min_temp_c, 10.0) != q_f32(e.min_temp_c, 10.0)
             || q_f32(p.env.max_temp_c, 10.0) != q_f32(e.max_temp_c, 10.0)
             || p.env.min_temp_hhmm != e.min_temp_hhmm
@@ -2600,6 +2613,8 @@ fn draw_env_clock_values<D: DrawTarget<Color = Rgb565>>(
             || p.env.tvoc_ppb != e.tvoc_ppb
             || p.env.has_power != e.has_power
             || q_f32(p.env.power_w, 100.0) != q_f32(e.power_w, 100.0)
+            || q_f32(p.env.bus_v, 100.0) != q_f32(e.bus_v, 100.0)
+            || q_f32(p.env.current_ma, 1.0) != q_f32(e.current_ma, 1.0)
             || p.env.has_lux != e.has_lux
             || q_f32(p.env.lux, 1.0) != q_f32(e.lux, 1.0)
     });
@@ -2705,9 +2720,9 @@ fn draw_bench<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) ->
     Text::new("SW Core (Rust):", Point::new(16, 110), txt).draw(disp)?;
     Text::new("Combined Rate :", Point::new(16, 134), txt_style(&FONT_7X13_BOLD, EMERALD, CARD_BG)).draw(disp)?;
     let gtxt = if snap.genesis_ok {
-        "Genesis Vector: VERIFIED"
+        "Genesis: VERIFIED"
     } else {
-        "Genesis Vector: FAILED"
+        "Genesis: FAILED"
     };
     Text::new(gtxt, Point::new(16, 162), txt_style(&FONT_7X13_BOLD, snap.accent, CARD_BG)).draw(disp)?;
     draw_bench_values(disp, snap)
@@ -2729,40 +2744,58 @@ fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnaps
     let _ = write!(line, "{:>6.1} KH/s", snap.total_khs);
     Text::new(line.as_str(), Point::new(132, 134), txt_style(&FONT_7X13_BOLD, EMERALD, CARD_BG)).draw(disp)?;
 
+    // Power line positioned below pills (y=184) so it never collides with [PRI]/[BKUP] at y=154..180.
+    fill_rect(disp, 14, 178, 294, 14, CARD_BG)?;
     if snap.env.has_power {
-        fill_rect(disp, 14, 172, 200, 16, CARD_BG)?;
         let eff = if snap.env.power_w > 0.05 {
             snap.total_khs / snap.env.power_w
         } else {
             0.0
         };
-        let mut pl: String<32> = String::new();
+        let mut pl: String<46> = String::new();
         let _ = write!(
             pl,
-            "{:.2}V {:.0}mA {:.2}W ({:.0}K/W)",
-            snap.env.bus_v, snap.env.current_ma, snap.env.power_w, eff
+            "{:.2}V(min{:.2}) {:.0}mA {:.2}W {:.0}K/W {:.0}mWh",
+            snap.env.bus_v,
+            snap.env.min_bus_v,
+            snap.env.current_ma,
+            snap.env.power_w,
+            eff,
+            snap.env.daily_mwh
         );
-        Text::new(pl.as_str(), Point::new(16, 184), txt_style(&FONT_6X10, GOLD, CARD_BG)).draw(disp)?;
+        let pcol = if snap.env.min_bus_v > 0.5 && snap.env.min_bus_v < 4.65 {
+            AMBER
+        } else {
+            GOLD
+        };
+        Text::new(
+            crate::prefix_chars(pl.as_str(), 46),
+            Point::new(16, 189),
+            txt_style(&FONT_6X10, pcol, CARD_BG),
+        )
+        .draw(disp)?;
     }
 
-    // Interactive Pool Profile pill (tap x=150..212, y=154..180) when backup pool configured
+    // Interactive Pool Profile pill (tap x=150..214, y=150..176) when backup pool configured
     if snap.has_backup_pool {
         let (p_bg, p_txt) = if snap.using_backup {
             (AMBER, "BKUP")
         } else {
             (BLUE, "PRI")
         };
-        draw_box(disp, 152, 154, 62, 26, p_bg, p_bg)?;
+        draw_box(disp, 152, 150, 62, 24, p_bg, p_bg)?;
         Text::with_alignment(
             p_txt,
-            Point::new(183, 171),
+            Point::new(183, 166),
             txt_style(&FONT_7X13_BOLD, BG, p_bg),
             Alignment::Center,
         )
         .draw(disp)?;
+    } else {
+        fill_rect(disp, 152, 150, 62, 24, CARD_BG)?;
     }
 
-    // Interactive Mining Pause / Resume pill (tap x=216..306, y=152..184)
+    // Interactive Mining Pause / Resume pill (tap x=216..306, y=150..176)
     let (pill_bg, pill_fg, pill_txt) = if snap.mine_window_paused {
         (GOLD, BG, "SCHED")
     } else if snap.mining_enabled {
@@ -2770,10 +2803,10 @@ fn draw_bench_values<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnaps
     } else {
         (AMBER, BG, "PAUSED")
     };
-    draw_box(disp, 220, 154, 84, 26, pill_bg, pill_bg)?;
+    draw_box(disp, 220, 150, 84, 24, pill_bg, pill_bg)?;
     Text::with_alignment(
         pill_txt,
-        Point::new(262, 171),
+        Point::new(262, 166),
         txt_style(&FONT_7X13_BOLD, pill_fg, pill_bg),
         Alignment::Center,
     )
@@ -2943,6 +2976,97 @@ fn draw_ip_qr<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) ->
         txt_style(&FONT_6X10, GOLD, CARD_BG),
     )
     .draw(disp)?;
+    Ok(())
+}
+
+/// On-screen Hardware Diagnostics overlay (toggled by tapping top version/sensor header on `[INFO]`).
+fn draw_hw_diag<D: DrawTarget<Color = Rgb565>>(disp: &mut D, snap: &UiSnapshot) -> Result<(), D::Error> {
+    draw_card(disp, 6, 34, 308, 162)?;
+    fill_rect(disp, 7, 42, 3, 146, snap.accent)?;
+    Text::new(
+        "HARDWARE DIAGNOSTICS",
+        Point::new(16, 52),
+        txt_style(&FONT_9X15_BOLD, snap.accent, CARD_BG),
+    )
+    .draw(disp)?;
+    let t_pri = txt_style(&FONT_6X10, TEXT_PRIMARY, CARD_BG);
+    let t_mut = txt_style(&FONT_6X10, TEXT_MUTED, CARD_BG);
+    let mut line: String<48> = String::new();
+
+    let _ = write!(
+        line,
+        "SHA: {} | FalseHits: {} | Slot: {}",
+        snap.hw_loop_name, snap.hw_false_hits, snap.ota_slot
+    );
+    Text::new(crate::prefix_chars(&line, 47), Point::new(16, 72), t_pri).draw(disp)?;
+
+    line.clear();
+    let _ = write!(
+        line,
+        "Touch: {} | Reset: {} | RSSI: {}dBm",
+        snap.touch_chip, snap.reset_reason, snap.wifi_rssi
+    );
+    Text::new(crate::prefix_chars(&line, 47), Point::new(16, 88), t_pri).draw(disp)?;
+
+    line.clear();
+    let _ = write!(
+        line,
+        "Heap: {:.1}KB free / {:.1}KB min | FlashSeq: {}",
+        snap.heap_free as f32 / 1024.0,
+        snap.heap_min_free as f32 / 1024.0,
+        crate::config::config_flash_seq()
+    );
+    Text::new(crate::prefix_chars(&line, 47), Point::new(16, 104), t_pri).draw(disp)?;
+
+    line.clear();
+    let (addrs, alen) = crate::env::read_i2c_scan_addrs();
+    let khz = crate::env::ENV_I2C_KHZ.load(core::sync::atomic::Ordering::Relaxed);
+    if snap.env.connected {
+        let _ = write!(
+            line,
+            "I2C0: {} {}kHz SDA{} SCL{} [",
+            snap.env.sensor.as_str(),
+            khz,
+            snap.env.sda_pin,
+            snap.env.scl_pin
+        );
+        for (i, &a) in addrs.iter().take(alen as usize).enumerate() {
+            if i > 0 {
+                let _ = line.push(',');
+            }
+            let _ = write!(line, "{:02X}", a);
+        }
+        let _ = line.push(']');
+    } else {
+        let _ = line.push_str("I2C0: no sensors detected (GPIO22/27)");
+    }
+    Text::new(crate::prefix_chars(&line, 47), Point::new(16, 120), t_pri).draw(disp)?;
+
+    line.clear();
+    if snap.sd_present {
+        let _ = write!(
+            line,
+            "SD: CYDLOG.CSV {} rows ({:.1} KB)",
+            snap.sd_rows,
+            snap.sd_bytes as f32 / 1024.0
+        );
+    } else {
+        let _ = line.push_str("SD: no microSD card detected (SPI3)");
+    }
+    Text::new(crate::prefix_chars(&line, 47), Point::new(16, 136), t_pri).draw(disp)?;
+
+    if snap.env.has_power {
+        line.clear();
+        let _ = write!(
+            line,
+            "PWR: {:.2}V (min {:.2}V) | {:.2}W | {:.1} mWh",
+            snap.env.bus_v, snap.env.min_bus_v, snap.env.power_w, snap.env.daily_mwh
+        );
+        Text::new(crate::prefix_chars(&line, 47), Point::new(16, 152), txt_style(&FONT_6X10, GOLD, CARD_BG))
+            .draw(disp)?;
+    }
+
+    Text::new("Tap anywhere to close", Point::new(16, 182), t_mut).draw(disp)?;
     Ok(())
 }
 

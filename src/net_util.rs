@@ -16,13 +16,27 @@ pub fn is_valid_http_url(url: &str, allow_https: bool) -> bool {
     } else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let (host, port_opt) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
+    let (host, port_opt) = if let Some(b) = authority.strip_prefix('[') {
+        let Some((h, tail)) = b.split_once(']') else {
+            return false;
+        };
+        if tail.is_empty() {
+            (h, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (h, Some(p))
+        } else {
+            return false;
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) if !p.contains(':') => (h, Some(p)),
+            Some(_) => return false,
+            None => (authority, None),
+        }
     };
     if host.is_empty() {
         return false;
@@ -108,13 +122,13 @@ pub fn is_valid_ipv4(s: &str) -> bool {
         .is_ok_and(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
 }
 
-/// Constant-time byte comparison to avoid timing side-channels on auth tokens.
+/// Constant-time, constant-work byte comparison to avoid length/content timing side-channels on auth tokens.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let max_len = a.len().max(b.len());
+    let mut diff = u8::from(a.len() != b.len());
+    for i in 0..max_len {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
         diff |= x ^ y;
     }
     diff == 0
@@ -455,9 +469,17 @@ pub fn unescape_json_bytes(
 
 /// Walk a flat or nested top-level JSON object `{ "k": raw_val, ... }` in a single O(N) pass,
 /// validating braces, brackets, colons, commas, quotes, and nesting.
+#[inline]
 pub fn walk_json_object<'a>(
     body: &'a str,
     mut on_kv: impl FnMut(&'a str, &'a str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    walk_json_object_dyn(body, &mut on_kv)
+}
+
+fn walk_json_object_dyn<'a>(
+    body: &'a str,
+    on_kv: &mut dyn FnMut(&'a str, &'a str) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let b = body.as_bytes();
     let skip_ws = |mut i: usize| -> usize {

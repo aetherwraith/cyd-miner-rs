@@ -135,7 +135,7 @@ pub fn take_prev_crash_summary(reason: &str) -> String<48> {
 
 // --- `rtc_fast` Environmental history & daily extremes backup (survives OTA & sw_reset) ---
 
-const RTC_ENV_MAGIC: u32 = 0xE47B_0150;
+const RTC_ENV_MAGIC: u32 = 0xE47B_0151;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -160,12 +160,14 @@ pub struct RtcEnvBackup {
     pub min_hum_pct: f32,
     pub max_hum_pct: f32,
     pub voc_baseline_kohm: f32,
+    pub min_bus_v: f32,
+    pub daily_mwh: f32,
     pub press_5m: [u16; 36],
     pub temp_24h: [i16; 48],
     pub press_24h: [u16; 48],
 }
 
-const _: () = assert!(core::mem::size_of::<RtcEnvBackup>() == 316);
+const _: () = assert!(core::mem::size_of::<RtcEnvBackup>() == 324);
 const RTC_ENV_DATA_WORDS: usize = core::mem::size_of::<RtcEnvBackup>().div_ceil(4);
 const RTC_ENV_SLOT_WORDS: usize = 2 + RTC_ENV_DATA_WORDS;
 

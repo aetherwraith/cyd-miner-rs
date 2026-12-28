@@ -10,6 +10,13 @@ pub struct CliStatus {
     pub shares_rej: u32,
     pub best_diff: f64,
     pub reset_reason: &'static str,
+    pub hw_loop_tier: u8,
+    pub hw_loop_name: &'static str,
+    pub hw_false_hits: u32,
+    pub hw_stalls: u32,
+    pub heap_free: u32,
+    pub heap_min_free: u32,
+    pub touch_chip: &'static str,
     pub env: crate::env::EnvSnapshot,
 }
 
@@ -25,6 +32,7 @@ pub struct CliEffects {
     pub qnh_sync: bool,
     pub env_reset: bool,
     pub test_alert: bool,
+    pub ota_rollback: bool,
     pub reboot: bool,
 }
 
@@ -58,7 +66,7 @@ fn print_logs() {
 
 const HELP_TEXT: &str = concat!(
     "Commands (quote args containing spaces):\n",
-    "  status | show | logs | env [qnh|reset] | pool <primary|backup> | alert test | save | calibrate | reboot\n",
+    "  status | show | diag | logs | env [qnh|reset] | pool <primary|backup> | ota rollback | alert test | save | calibrate | reboot\n",
     "  set wifi <ssid> <password> | set static <ip> <gw> <mask> [dns] | set static off\n",
     "  set mining <on|off> | set minewindow <HH:MM> <HH:MM> | set minewindow off\n",
     "  set qnh <hpa|auto> | set envoffset <-20..20> | set envidleoffset <-20..20> | set envlimit <0|15..50>\n",
@@ -74,8 +82,67 @@ const HELP_TEXT: &str = concat!(
     "  set led <off|status|steady> [br] | set templimit <0-95> | set tempoffset <-30..30>\n",
     "  set mqtt <host> <port> [topic] | set mqtt off | set auth <pass|on|off>\n",
     "  set chainurl <http://host[:port]|off> | set localchain <on|off> | set alerturl <url|off>\n",
-    "  set otasha <on|off> | set otahmac <key|off>"
+    "  set otasha <on|off> | set otahmac <key|off> | set tlspin <64hex|off>"
 );
+
+fn is_printable_ascii_host(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b <= 0x20 || b >= 0x7F)
+}
+
+fn mask_url_secret(url: &str, out: &mut heapless::String<64>) {
+    if url.is_empty() {
+        return;
+    }
+    if let Some(pos) = url.find("://") {
+        let rest = &url[pos + 3..];
+        let host_end = rest.find('/').map(|i| pos + 3 + i).unwrap_or(url.len());
+        let _ = out.push_str(&url[..host_end.min(56)]);
+        if host_end < url.len() {
+            let _ = out.push_str("/***");
+        }
+    } else {
+        let _ = out.push_str("***");
+    }
+}
+
+#[inline(never)]
+fn print_diag(st: &CliStatus) {
+    use core::sync::atomic::Ordering;
+    say_fmt(format_args!(
+        "HW: tier={}({}) false_hits={} stalls={} touch={} flash_seq={}",
+        st.hw_loop_tier,
+        st.hw_loop_name,
+        st.hw_false_hits,
+        st.hw_stalls,
+        st.touch_chip,
+        crate::config::config_flash_seq()
+    ));
+    say_fmt(format_args!(
+        "Heap: free={}B min_free={}B | Reset: {}",
+        st.heap_free, st.heap_min_free, st.reset_reason
+    ));
+    let (addrs, n_addrs) = crate::env::read_i2c_scan_addrs();
+    let mut addr_s: heapless::String<96> = heapless::String::new();
+    for (i, &a) in addrs.iter().take((n_addrs as usize).min(addrs.len())).enumerate() {
+        if i > 0 {
+            let _ = addr_s.push(',');
+        }
+        let _ = core::fmt::write(&mut addr_s, format_args!("0x{:02X}", a));
+    }
+    say_fmt(format_args!(
+        "I2C: {}kHz sensor={} addr=0x{:02X} bus=[{}] | SD: present={} rows={} bytes={}",
+        crate::env::ENV_I2C_KHZ.load(Ordering::Relaxed),
+        st.env.sensor.as_str(),
+        st.env.i2c_addr,
+        if addr_s.is_empty() { "none" } else { addr_s.as_str() },
+        crate::sdlog::SD_PRESENT.load(Ordering::Relaxed),
+        crate::sdlog::SD_ROWS_WRITTEN.load(Ordering::Relaxed),
+        crate::sdlog::SD_FILE_BYTES.load(Ordering::Relaxed)
+    ));
+    let mut inc_s: heapless::String<384> = heapless::String::new();
+    crate::logs::write_incidents_json(&mut inc_s);
+    say_fmt(format_args!("Incidents: {}", inc_s));
+}
 
 fn parse_set_window(
     first: Option<&str>,
@@ -159,98 +226,83 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 _ if e.connected => {
                     if e.has_power {
                         say_fmt(format_args!(
-                            "Power={} addr=0x{:02X} Bus={:.2}V Cur={:.1}mA Power={:.2}W Shunt={}mOhm",
+                            "Power={} addr=0x{:02X} Bus={:.2}V(min={:.2}V) Cur={:.1}mA Power={:.2}W Daily={:.1}mWh Shunt={}mOhm",
                             if e.power_is_226 { "INA226" } else { "INA219" },
                             e.power_addr,
                             e.bus_v,
+                            e.min_bus_v,
                             e.current_ma,
                             e.power_w,
+                            e.daily_mwh,
                             cfg.ina_shunt_mohm
                         ));
                     }
-                    if !e.sensor.has_temp() && !e.has_lux && e.has_power {
-                        // Power-only sensor already printed above
-                    } else if e.sensor.has_gas() {
-                        say_fmt(format_args!(
-                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) Gas={:.1}kOhm IAQ={}({}) Dew={:.1}C 3h={:+.2}hPa Mining={}",
-                            e.sensor.as_str(),
-                            e.i2c_addr,
-                            e.sda_pin,
-                            e.scl_pin,
-                            e.temp_c,
-                            e.raw_temp_c,
-                            e.humidity_pct,
-                            e.pressure_hpa,
-                            e.altitude_m,
-                            e.qnh_hpa,
-                            e.qnh_synced,
-                            e.gas_kohm,
-                            e.iaq_score,
-                            crate::env::iaq_rating_desc(e.gas_kohm, e.iaq_score),
-                            e.dew_point_c,
-                            e.pressure_delta_3h,
-                            cfg.mining_enabled
-                        ));
-                    } else if e.has_co2_reading() {
-                        say_fmt(format_args!(
-                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C Hum={:.1}% CO2={}ppm({}) TVOC={}ppb IAQ={} Lux={:.1} Mining={}",
-                            e.sensor.as_str(),
-                            e.i2c_addr,
-                            e.sda_pin,
-                            e.scl_pin,
-                            e.temp_c,
-                            e.humidity_pct,
-                            e.co2_ppm,
-                            crate::env::co2_rating_desc(e.co2_ppm),
-                            e.tvoc_ppb,
-                            e.iaq_score,
-                            e.lux,
-                            cfg.mining_enabled
-                        ));
-                    } else if e.sensor.has_humidity() {
-                        say_fmt(format_args!(
-                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Hum={:.1}% Dew={:.1}C Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) Lux={:.1} Mining={}",
-                            e.sensor.as_str(),
-                            e.i2c_addr,
-                            e.sda_pin,
-                            e.scl_pin,
-                            e.temp_c,
-                            e.raw_temp_c,
-                            e.humidity_pct,
-                            e.dew_point_c,
-                            e.pressure_hpa,
-                            e.altitude_m,
-                            e.qnh_hpa,
-                            e.qnh_synced,
-                            e.lux,
-                            cfg.mining_enabled
-                        ));
-                    } else if e.has_lux && !e.sensor.has_temp() {
-                        say_fmt(format_args!(
-                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Lux={:.1}lx Mining={}",
-                            e.sensor.as_str(),
-                            e.i2c_addr,
-                            e.sda_pin,
-                            e.scl_pin,
-                            e.lux,
-                            cfg.mining_enabled
-                        ));
-                    } else {
-                        say_fmt(format_args!(
-                            "Sensor={} addr=0x{:02X} SDA=GPIO{} SCL=GPIO{} Temp={:.2}C (raw={:.2}C) Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) 3h={:+.2}hPa Mining={}",
-                            e.sensor.as_str(),
-                            e.i2c_addr,
-                            e.sda_pin,
-                            e.scl_pin,
-                            e.temp_c,
-                            e.raw_temp_c,
-                            e.pressure_hpa,
-                            e.altitude_m,
-                            e.qnh_hpa,
-                            e.qnh_synced,
-                            e.pressure_delta_3h,
-                            cfg.mining_enabled
-                        ));
+                    if e.sensor.has_temp() || e.has_lux || e.has_co2_reading() || !e.has_power {
+                        let mut line: heapless::String<320> = heapless::String::new();
+                        let _ = core::fmt::write(
+                            &mut line,
+                            format_args!(
+                                "Sensor={} addr=0x{:02X} {}kHz SDA=GPIO{} SCL=GPIO{}",
+                                e.sensor.as_str(),
+                                e.i2c_addr,
+                                e.bus_khz,
+                                e.sda_pin,
+                                e.scl_pin
+                            ),
+                        );
+                        if e.sensor.has_temp() {
+                            let _ = core::fmt::write(
+                                &mut line,
+                                format_args!(" Temp={:.2}C(raw={:.2}C)", e.temp_c, e.raw_temp_c),
+                            );
+                        }
+                        if e.sensor.has_humidity() {
+                            let _ = core::fmt::write(
+                                &mut line,
+                                format_args!(" Hum={:.1}% Dew={:.1}C", e.humidity_pct, e.dew_point_c),
+                            );
+                        }
+                        if e.sensor.has_pressure() {
+                            let _ = core::fmt::write(
+                                &mut line,
+                                format_args!(
+                                    " Press={:.2}hPa Alt={:.1}m QNH={:.2}hPa(sync={}) 3h={:+.2}hPa",
+                                    e.pressure_hpa, e.altitude_m, e.qnh_hpa, e.qnh_synced, e.pressure_delta_3h
+                                ),
+                            );
+                        }
+                        if e.sensor.has_gas() {
+                            let _ = core::fmt::write(
+                                &mut line,
+                                format_args!(
+                                    " Gas={:.1}kOhm IAQ={}({})",
+                                    e.gas_kohm,
+                                    e.iaq_score,
+                                    crate::env::iaq_rating_desc(e.gas_kohm, e.iaq_score)
+                                ),
+                            );
+                        }
+                        if e.has_co2_reading() {
+                            let _ = core::fmt::write(
+                                &mut line,
+                                format_args!(
+                                    " CO2={}ppm({})",
+                                    e.co2_ppm,
+                                    crate::env::co2_rating_desc(e.co2_ppm)
+                                ),
+                            );
+                        }
+                        if e.has_tvoc {
+                            let _ = core::fmt::write(
+                                &mut line,
+                                format_args!(" TVOC={}ppb IAQ={}", e.tvoc_ppb, e.iaq_score),
+                            );
+                        }
+                        if e.has_lux {
+                            let _ = core::fmt::write(&mut line, format_args!(" Lux={:.1}lx", e.lux));
+                        }
+                        let _ = core::fmt::write(&mut line, format_args!(" Mining={}", cfg.mining_enabled));
+                        say(line.as_str());
                     }
                 }
                 _ => say("Env sensor: not detected"),
@@ -328,6 +380,8 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 cfg.latitude,
                 cfg.longitude
             ));
+            let mut alert_masked: heapless::String<64> = heapless::String::new();
+            mask_url_secret(&cfg.alert_url, &mut alert_masked);
             say_fmt(format_args!(
                 "MQTT: en={} {}:{} topic='{}' | ChainURL='{}' LocalOnly={} NTP='{}' AlertURL='{}'",
                 cfg.mqtt_enabled,
@@ -337,7 +391,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 cfg.chain_api_url,
                 cfg.local_only_chain,
                 cfg.ntp_host,
-                cfg.alert_url
+                alert_masked
             ));
             let mut mw_s: heapless::String<16> = heapless::String::new();
             if (0..1440).contains(&cfg.mine_start_mins)
@@ -358,9 +412,10 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 let _ = mw_s.push_str("24/7");
             }
             say_fmt(format_args!(
-                "Sec/HW: OtaSha={} OtaHmac={} Auth={} Chime={} MineWin={}",
+                "Sec/HW: OtaSha={} OtaHmac={} TlsPin={} Auth={} Chime={} MineWin={}",
                 cfg.ota_require_sha256,
                 cfg.active_ota_hmac_key().is_some(),
+                cfg.active_tls_pin().is_some(),
                 cfg.active_auth_pass().is_some(),
                 cfg.dac_chime,
                 mw_s
@@ -380,6 +435,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 cfg.env_cycle_secs
             ));
         }
+        "diag" => print_diag(st),
         "logs" => print_logs(),
         "status" => {
             let dot = if cfg.worker.is_empty() { "" } else { "." };
@@ -432,7 +488,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                         _ => cfg.mold_alert = on,
                     }
                     fx.config_dirty = true;
-                    let note = if matches!(flag, "st7789" | "bgr") {
+                    let note = if flag == "st7789" {
                         " (reboot to apply)"
                     } else {
                         ""
@@ -573,11 +629,11 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     let bad_user = worker_opt.is_none()
                         && wallet
                             .rsplit_once('.')
-                            .map_or(wallet.len() > cfg.wallet.capacity(), |(w, _)| {
-                                w.len() > cfg.wallet.capacity()
+                            .map_or(wallet.len() > cfg.wallet.capacity(), |(w, wk)| {
+                                w.len() > cfg.wallet.capacity() || wk.len() > cfg.worker.capacity()
                             });
-                    if host.is_empty() {
-                        say("ERR: pool host cannot be empty");
+                    if !is_printable_ascii_host(host) {
+                        say("ERR: pool host must be non-empty printable ASCII");
                     } else if host.len() > cfg.pool_host.capacity()
                         || (worker_opt.is_some() && wallet.len() > cfg.wallet.capacity())
                         || bad_user
@@ -667,16 +723,17 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     let sd_opt = next_arg();
                     let bad_user = user_opt.is_some_and(|u| {
                         u.rsplit_once('.')
-                            .map_or(u.len() > cfg.backup_wallet.capacity(), |(w, _)| {
+                            .map_or(u.len() > cfg.backup_wallet.capacity(), |(w, wk)| {
                                 w.len() > cfg.backup_wallet.capacity()
+                                    || wk.len() > cfg.backup_worker.capacity()
                             })
                     });
                     let parsed_sd = match sd_opt {
                         None => Ok(None),
                         Some(s) => s.parse::<u32>().map(Some).map_err(|_| ()),
                     };
-                    if host.is_empty() {
-                        say("ERR: backup pool host cannot be empty");
+                    if !is_printable_ascii_host(host) {
+                        say("ERR: backup pool host must be non-empty printable ASCII");
                     } else if host.len() > cfg.backup_pool_host.capacity()
                         || bad_user
                         || pw_opt.is_some_and(|p| p.len() > cfg.backup_pool_pw.capacity())
@@ -726,7 +783,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
             }
             Some("tz") => {
                 if let Some(v) = next_arg() {
-                    if v.len() <= cfg.timezone.capacity() {
+                    if v.len() <= cfg.timezone.capacity() && crate::time::is_valid_tz(v) {
                         cfg.set_tz(v, true);
                         fx.config_dirty = true;
                         say_fmt(format_args!(
@@ -734,7 +791,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                             cfg.timezone, cfg.tz_offset_mins
                         ));
                     } else {
-                        say("ERR: timezone too long");
+                        say("ERR: invalid timezone (use IANA, POSIX TZ, or hours -12..14)");
                     }
                 } else {
                     say("ERR: usage: set tz <IANA|POSIX|hours>");
@@ -817,8 +874,8 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
                 Some(host_raw) => {
                     let host = host_raw.trim_ascii();
-                    if host.is_empty() {
-                        say("ERR: mqtt host cannot be empty");
+                    if !is_printable_ascii_host(host) {
+                        say("ERR: mqtt host must be non-empty printable ASCII");
                     } else if let Some(port) = next_arg()
                         .and_then(|p| p.parse::<u16>().ok())
                         .filter(|&p| p > 0)
@@ -1023,6 +1080,28 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
                 _ => say("ERR: usage: set inashunt <1..5000>"),
             },
+            Some("tlspin") => match next_arg() {
+                Some(v) if v.eq_ignore_ascii_case("off") => {
+                    cfg.tls_pin.clear();
+                    fx.config_dirty = true;
+                    say("OK: TLS certificate pinning disabled");
+                }
+                Some(h) => {
+                    let clean = h.trim_ascii();
+                    let stripped = clean
+                        .strip_prefix("0x")
+                        .or_else(|| clean.strip_prefix("0X"))
+                        .unwrap_or(clean);
+                    if crate::ota::parse_sha256_hex(clean).is_some() && stripped.len() == 64 {
+                        cfg.tls_pin = crate::hstr(stripped);
+                        fx.config_dirty = true;
+                        say("OK: TLS SHA-256 certificate pin configured");
+                    } else {
+                        say("ERR: usage: set tlspin <64-hex-sha256|off>");
+                    }
+                }
+                None => say("ERR: usage: set tlspin <64-hex-sha256|off>"),
+            },
             Some("auth") => {
                 if let Some(v) = next_arg() {
                     match parse_bool_flag(v) {
@@ -1058,6 +1137,13 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 }
             }
             _ => say("ERR: unknown set target (try 'help')"),
+        },
+        "ota" => match next_arg() {
+            Some("rollback") => {
+                fx.ota_rollback = true;
+                say("OK: OTA rollback requested");
+            }
+            _ => say("ERR: usage: ota rollback"),
         },
         "pool" => match next_arg() {
             Some(v) if v.eq_ignore_ascii_case("primary") => {

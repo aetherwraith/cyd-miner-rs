@@ -2,8 +2,9 @@
 //! and streaming `POST /update` / URL OTA handler for `cyd-miner-rs`.
 
 use crate::https::{
-    BufferedStream, ChunkedReader, CleanTls, ParsedHttpUrl, alloc_tls_bufs, open_tcp_with_timeout,
-    open_tls, parse_http_url, read_http_head, send_all, try_alloc_vec, write_get_request_range,
+    BufferedStream, ChunkedReader, HttpStream, ParsedHttpUrl, alloc_tls_bufs,
+    open_tcp_with_timeout, open_tls, parse_http_url, read_http_head, send_all, try_alloc_vec,
+    write_get_request_range,
 };
 use crate::sha256_miner::{HmacSha256, Sha256State, ct_eq_32};
 use alloc::vec::Vec;
@@ -11,7 +12,7 @@ use core::fmt::Write;
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::Duration;
-use embedded_io_async::{ErrorType, Read as AsyncRead, Write as AsyncWrite};
+use embedded_io_async::Read as AsyncRead;
 use esp_bootloader_esp_idf::ota::OtaImageState;
 use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
 use esp_bootloader_esp_idf::partitions::{
@@ -24,58 +25,6 @@ use log::info;
 
 const SECTOR_SIZE: usize = 4096;
 const SECTOR_WORDS: usize = SECTOR_SIZE / 4;
-
-/// Unified concrete stream type so `stream_ota_impl` is monomorphized once across TCP upload, HTTP URL, and HTTPS URL.
-enum OtaStream<'a, 'b> {
-    Tcp(&'a mut TcpSocket<'b>),
-    Tls(&'a mut CleanTls<'b, TcpSocket<'b>>),
-}
-
-#[derive(Debug)]
-struct OtaIoErr;
-
-impl core::fmt::Display for OtaIoErr {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("ota io")
-    }
-}
-
-impl core::error::Error for OtaIoErr {}
-
-impl embedded_io_async::Error for OtaIoErr {
-    fn kind(&self) -> embedded_io_async::ErrorKind {
-        embedded_io_async::ErrorKind::Other
-    }
-}
-
-impl ErrorType for OtaStream<'_, '_> {
-    type Error = OtaIoErr;
-}
-
-impl AsyncRead for OtaStream<'_, '_> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        match self {
-            OtaStream::Tcp(s) => s.read(buf).await.map_err(|_| OtaIoErr),
-            OtaStream::Tls(t) => t.read(buf).await.map_err(|_| OtaIoErr),
-        }
-    }
-}
-
-impl AsyncWrite for OtaStream<'_, '_> {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        match self {
-            OtaStream::Tcp(s) => s.write(buf).await.map_err(|_| OtaIoErr),
-            OtaStream::Tls(t) => t.write(buf).await.map_err(|_| OtaIoErr),
-        }
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        match self {
-            OtaStream::Tcp(s) => s.flush().await.map_err(|_| OtaIoErr),
-            OtaStream::Tls(t) => t.flush().await.map_err(|_| OtaIoErr),
-        }
-    }
-}
 
 /// Metadata extracted from the inactive OTA slot's `esp_app_desc_t` header.
 #[derive(Clone, Default)]
@@ -100,13 +49,14 @@ pub fn parse_app_desc(first_sector: &[u8]) -> Option<(String<32>, String<16>)> {
     Some((crate::hstr(ver), crate::hstr(date)))
 }
 
-/// Parse a 64-character hex string (with optional `0x` prefix and ASCII whitespace) into a 32-byte digest.
+/// Parse a 64-character hex string (with optional single `0x`/`0X` prefix and ASCII whitespace) into a 32-byte digest.
 pub fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
-    let clean = hex
-        .trim_ascii()
-        .trim_start_matches("0x")
-        .trim_start_matches("0X");
+    let t = hex.trim_ascii();
+    let clean = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
     if clean.len() != 64 {
         return None;
     }
@@ -188,7 +138,7 @@ where
     X: AsyncFnMut(),
     P: FnMut(u8),
 {
-    let mut stream = OtaStream::Tcp(sock);
+    let mut stream = HttpStream::Tcp(sock);
     stream_ota_impl(
         &mut stream,
         flash,
@@ -208,7 +158,7 @@ where
 /// Format and transmit a GET request in a tightly scoped buffer so `req: String<896>`
 /// does not stay live across the OTA streaming `.await`.
 async fn send_ota_get(
-    stream: &mut OtaStream<'_, '_>,
+    stream: &mut HttpStream<'_, '_>,
     parsed: &ParsedHttpUrl<'_>,
     range_start: Option<u32>,
 ) -> Result<(), &'static str> {
@@ -295,7 +245,7 @@ where
                             "ota tls handshake failed"
                         }
                     })?;
-                let mut stream = OtaStream::Tls(&mut tls);
+                let mut stream = HttpStream::Tls(&mut tls);
                 send_ota_get(&mut stream, &parsed, range_start).await?;
                 read_hdrs_and_stream(
                     &mut stream,
@@ -310,7 +260,7 @@ where
                 )
                 .await
             } else {
-                let mut stream = OtaStream::Tcp(&mut sock);
+                let mut stream = HttpStream::Tcp(&mut sock);
                 send_ota_get(&mut stream, &parsed, range_start).await?;
                 read_hdrs_and_stream(
                     &mut stream,
@@ -430,7 +380,7 @@ enum HdrStreamRes {
 
 #[allow(clippy::too_many_arguments)]
 async fn read_hdrs_and_stream<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
-    stream: &mut OtaStream<'_, '_>,
+    stream: &mut HttpStream<'_, '_>,
     loc_buf: &mut String<768>,
     flash: &mut Flash<'_, Blocking>,
     expected_sha256: Option<[u8; 32]>,
@@ -815,15 +765,27 @@ impl OtaWriter {
         })
     }
 
-    fn from_checkpoint(ck: &OtaCheckpoint) -> Result<Self, &'static str> {
+    fn from_checkpoint(ck: &mut OtaCheckpoint) -> Result<Self, &'static str> {
+        if ck.sector0_words.len() != SECTOR_WORDS {
+            return Err("missing sector0 checkpoint");
+        }
         let sector_words =
             try_alloc_vec(SECTOR_WORDS, 0xFFFF_FFFFu32).ok_or("low heap for sector buffer")?;
-        let mut sector0_words =
-            try_alloc_vec(SECTOR_WORDS, 0xFFFF_FFFFu32).ok_or("low heap for sector0 buffer")?;
-        if ck.sector0_words.len() == SECTOR_WORDS {
-            sector0_words.copy_from_slice(&ck.sector0_words);
-        }
+        let sector0_words = core::mem::take(&mut ck.sector0_words);
         let pct = ((ck.flash_off as u64 * 100) / (ck.total_len as u64).max(1)).min(99) as u8;
+        let last_committed = Some(OtaCheckpoint {
+            part_off: ck.part_off,
+            part_cap: ck.part_cap,
+            total_len: ck.total_len,
+            flash_off: ck.flash_off,
+            sha: ck.sha,
+            hmac: ck.hmac,
+            appended_sha: ck.appended_sha,
+            tail32: ck.tail32,
+            tail_len: ck.tail_len,
+            hash_appended: ck.hash_appended,
+            sector0_words: Vec::new(),
+        });
         Ok(Self {
             part_off: ck.part_off,
             part_cap: ck.part_cap,
@@ -840,7 +802,7 @@ impl OtaWriter {
             tail_len: ck.tail_len,
             hash_appended: ck.hash_appended,
             first_byte: false,
-            last_committed: Some(ck.clone()),
+            last_committed,
         })
     }
 
@@ -931,10 +893,7 @@ impl OtaWriter {
         embassy_futures::yield_now().await;
         self.flash_off += SECTOR_SIZE as u32;
         self.sector_fill = 0;
-        let mut s0_clone = Vec::new();
-        if s0_clone.try_reserve_exact(self.sector0_words.len()).is_ok() {
-            s0_clone.extend_from_slice(&self.sector0_words);
-        }
+        // Keep `sector0_words` in `self` (moved into checkpoint only on retryable socket drop — 0 per-sector heap churn!)
         self.last_committed = Some(OtaCheckpoint {
             part_off: self.part_off,
             part_cap: self.part_cap,
@@ -946,7 +905,7 @@ impl OtaWriter {
             tail32: self.tail32,
             tail_len: self.tail_len,
             hash_appended: self.hash_appended,
-            sector0_words: s0_clone,
+            sector0_words: Vec::new(),
         });
         let pct = ((self.flash_off as u64 * 100) / (self.est_total as u64).max(1)).min(99) as u8;
         if pct != self.last_pct {
@@ -968,15 +927,13 @@ impl OtaWriter {
         exit_flash: &mut X,
         on_progress: &mut P,
     ) -> Result<usize, &'static str> {
-        if (self.flash_off as usize) + self.sector_fill < 1024 {
+        // Require at least one full 4 KB sector so sector 0 was validated, erased, and buffered atomically.
+        if (self.flash_off as usize) < SECTOR_SIZE {
             return Err("image too small");
         }
         if self.sector_fill > 0 {
             {
                 let sbytes = sector_bytes_mut(&mut self.sector_words);
-                if self.flash_off == 0 {
-                    validate_esp32_image_header(&sbytes[..self.sector_fill])?;
-                }
                 sbytes[self.sector_fill..SECTOR_SIZE].fill(0xFF);
             }
             if (self.flash_off as usize) + SECTOR_SIZE > self.part_cap {
@@ -1026,8 +983,8 @@ impl OtaWriter {
                 return Err("ESP-IDF appended image SHA-256 mismatch");
             }
         }
-        // All cryptographic checks passed — commit sector 0 atomically now!
-        write_sector_paused(
+        // All cryptographic checks passed — sector 0 was already erased on flash_off == 0, so write directly!
+        write_erased_sector_paused(
             flash,
             part_off,
             0,
@@ -1046,7 +1003,7 @@ impl OtaWriter {
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_ota_chunked<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
-    bs: &mut BufferedStream<'_, OtaStream<'_, '_>>,
+    bs: &mut BufferedStream<'_, HttpStream<'_, '_>>,
     flash: &mut Flash<'_, Blocking>,
     expected_sha256: Option<[u8; 32]>,
     expected_hmac: Option<(&[u8], [u8; 32])>,
@@ -1105,7 +1062,7 @@ async fn stream_ota_chunked<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
-    sock: &mut OtaStream<'_, '_>,
+    sock: &mut HttpStream<'_, '_>,
     flash: &mut Flash<'_, Blocking>,
     initial_body: &[u8],
     content_length: Option<usize>,
@@ -1122,15 +1079,15 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
     {
         return Err("multipart boundary too long");
     }
-    let resuming_ck = checkpoint_slot.as_deref().and_then(|o| o.clone());
+    let mut resuming_ck = checkpoint_slot.as_deref_mut().and_then(Option::take);
     if resuming_ck.is_none()
         && let Some(cl) = content_length
-        && cl < 1024
+        && cl < SECTOR_SIZE
     {
         return Err("image too small");
     }
 
-    let (part_cap, mut w) = if let Some(ref ck) = resuming_ck {
+    let (part_cap, mut w) = if let Some(ref mut ck) = resuming_ck {
         info!("OTA resume continuing at {} KB", ck.flash_off / 1024);
         (ck.part_cap, OtaWriter::from_checkpoint(ck)?)
     } else {
@@ -1196,9 +1153,10 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
                         }
                         if let Some(slot) = checkpoint_slot.as_deref_mut()
                             && content_length.is_some()
-                            && w.last_committed.is_some()
+                            && let Some(mut ck) = w.last_committed.take()
                         {
-                            *slot = w.last_committed.clone();
+                            ck.sector0_words = core::mem::take(&mut w.sector0_words);
+                            *slot = Some(ck);
                             saved_ckpt = true;
                         }
                         return Err("unexpected EOF during upload");
@@ -1207,9 +1165,10 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
                     Ok(Err(_)) | Err(_) => {
                         if let Some(slot) = checkpoint_slot.as_deref_mut()
                             && content_length.is_some()
-                            && w.last_committed.is_some()
+                            && let Some(mut ck) = w.last_committed.take()
                         {
-                            *slot = w.last_committed.clone();
+                            ck.sector0_words = core::mem::take(&mut w.sector0_words);
+                            *slot = Some(ck);
                             saved_ckpt = true;
                         }
                         return Err("upload socket error/timeout");
@@ -1350,12 +1309,8 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
     }
     .await;
     if let Err(e) = stream_res {
-        let part_off = w.part_off;
-        let wrote_hdr = w.flash_off > 0;
+        let _ = saved_ckpt;
         drop(w);
-        if wrote_hdr && !saved_ckpt {
-            invalidate_ota_slot_header(flash, part_off, enter_flash, exit_flash).await;
-        }
         return Err(e);
     }
 
@@ -1401,6 +1356,21 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn write_erased_sector_paused<E: AsyncFnMut(), X: AsyncFnMut()>(
+    flash: &mut Flash<'_, Blocking>,
+    part_off: u32,
+    offset: u32,
+    sector_words: &[u32],
+    enter_flash: &mut E,
+    exit_flash: &mut X,
+) -> Result<(), &'static str> {
+    let abs = part_off + offset;
+    enter_flash().await;
+    let wr = unsafe { flash.write(abs, sector_words) };
+    exit_flash().await;
+    wr.map_err(|_| "flash sector write failed")
 }
 
 async fn write_sector_paused<E: AsyncFnMut(), X: AsyncFnMut()>(

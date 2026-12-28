@@ -55,12 +55,19 @@ fn gzip_asset(src: &str, out_name: &str) -> String {
     let raw = std::fs::read_to_string(src).expect("read web asset");
     let mut mini = String::with_capacity(raw.len());
     let mut in_raw = false;
+    let mut in_script = false;
     for line in raw.lines() {
         let t = line.trim();
-        if t.is_empty() || (!in_raw && (t.starts_with("<!--") && t.ends_with("-->"))) {
+        if t.is_empty()
+            || (!in_raw && t.starts_with("<!--") && t.ends_with("-->"))
+            || (in_script && t.starts_with("//"))
+        {
             continue;
         }
-        if t.contains("<script") || t.contains("<pre") || t.contains("<textarea") {
+        if t.contains("<script") {
+            in_raw = true;
+            in_script = true;
+        } else if t.contains("<pre") || t.contains("<textarea") {
             in_raw = true;
         }
         if in_raw {
@@ -79,7 +86,10 @@ fn gzip_asset(src: &str, out_name: &str) -> String {
                 }
             }
         }
-        if t.contains("</script>") || t.contains("</pre>") || t.contains("</textarea>") {
+        if t.contains("</script>") {
+            in_raw = false;
+            in_script = false;
+        } else if t.contains("</pre>") || t.contains("</textarea>") {
             in_raw = false;
         }
         mini.push('\n');
