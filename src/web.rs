@@ -1616,7 +1616,12 @@ where
         },
         "/api/config" => {
             let mut et: String<24> = String::new();
-            let _ = write!(et, "\"cfg-{}\"", get_cfg_gen());
+            let _ = write!(
+                et,
+                "\"cfg-{}-{}\"",
+                crate::config::config_flash_seq(),
+                get_cfg_gen()
+            );
             if let Some(inm) = hdr_inm
                 && inm.split(',').any(|tok| {
                     let t = tok.trim_ascii();
@@ -1908,17 +1913,12 @@ where
                         | "/fwlink"
                 ))
                 || (matches!(method, "GET" | "HEAD")
-                    && (matches!(path, "/api/config" | "/api/logs" | "/api/sd/csv")
-                        || (path == "/api/diag" && query_scan)));
+                    && matches!(
+                        path,
+                        "/api/config" | "/api/logs" | "/api/sd/csv" | "/api/diag" | "/api/wifi/scan"
+                    ));
             if protected {
-                let (auth_required, auth_ok) = {
-                    let c = get_cfg();
-                    match c.active_auth_pass() {
-                        Some(p) => (true, crate::check_http_auth(&io_buf[..hdr_end], p)),
-                        None => (false, true),
-                    }
-                };
-                if origin_blocked && !auth_required {
+                if origin_blocked {
                     write_http_response(
                         &mut sock,
                         "403 Forbidden",
@@ -1931,30 +1931,43 @@ where
                     Timer::after(Duration::from_millis(2)).await;
                     continue;
                 }
+                let (auth_required, auth_ok) = {
+                    let c = get_cfg();
+                    match c.active_auth_pass() {
+                        Some(p) => (true, crate::check_http_auth(&io_buf[..hdr_end], p)),
+                        None => (false, true),
+                    }
+                };
                 if auth_required {
                     let now_ms = Instant::now().as_millis() as u32;
-                    let until_ms = AUTH_LOCKOUT_UNTIL_MS.load(Ordering::Relaxed);
-                    let rem_ms = until_ms.wrapping_sub(now_ms) as i32;
-                    if rem_ms > 0 && !auth_ok {
-                        let wait_s = (rem_ms as u32).div_ceil(1000);
-                        let mut ra: String<24> = String::new();
-                        let _ = write!(ra, "Retry-After: {}\r\n", wait_s.max(1));
-                        write_http_response_inner(
-                            &mut sock,
-                            "429 Too Many Requests",
-                            "application/json",
-                            false,
-                            false,
-                            None,
-                            ra.as_str(),
-                            b"{\"error\":\"auth rate limited\"}",
-                            is_head,
-                            cors_origin,
-                        )
-                        .await;
-                        sock.close();
-                        Timer::after(Duration::from_millis(2)).await;
-                        continue;
+                    let streak_now = AUTH_FAIL_STREAK.load(Ordering::Relaxed);
+                    // Only consult lockout window when a failure streak is active (>= 5),
+                    // preventing 32-bit uptime wrap at 24.85 days from bricking auth.
+                    if streak_now >= 5 {
+                        let until_ms = AUTH_LOCKOUT_UNTIL_MS.load(Ordering::Relaxed);
+                        let rem_ms = until_ms.wrapping_sub(now_ms) as i32;
+                        if rem_ms > 0 {
+                            let wait_s = (rem_ms as u32).div_ceil(1000);
+                            let mut ra: String<24> = String::new();
+                            let _ = write!(ra, "Retry-After: {}\r\n", wait_s.max(1));
+                            Timer::after(Duration::from_millis(250)).await;
+                            write_http_response_inner(
+                                &mut sock,
+                                "429 Too Many Requests",
+                                "application/json",
+                                false,
+                                false,
+                                None,
+                                ra.as_str(),
+                                b"{\"error\":\"auth rate limited\"}",
+                                is_head,
+                                cors_origin,
+                            )
+                            .await;
+                            sock.close();
+                            Timer::after(Duration::from_millis(2)).await;
+                            continue;
+                        }
                     }
                     if !auth_ok {
                         let streak = AUTH_FAIL_STREAK
@@ -1972,7 +1985,7 @@ where
                         Timer::after(Duration::from_millis(2)).await;
                         continue;
                     }
-                    if AUTH_FAIL_STREAK.load(Ordering::Relaxed) != 0 {
+                    if streak_now != 0 {
                         AUTH_FAIL_STREAK.store(0, Ordering::Relaxed);
                         AUTH_LOCKOUT_UNTIL_MS.store(0, Ordering::Relaxed);
                     }

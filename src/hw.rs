@@ -336,6 +336,10 @@ pub fn dac2_chime_stop() {
                 .clear_bit()
                 .mux_sel()
                 .clear_bit()
+                .rue()
+                .clear_bit()
+                .rde()
+                .set_bit() // Pull GPIO26 low while idle so SC8002B speaker amp doesn't pick up SPI/Wi-Fi buzz
         });
     });
 }

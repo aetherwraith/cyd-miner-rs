@@ -553,9 +553,10 @@ function startLive(){
 document.addEventListener('visibilitychange',()=>{
   clearTimeout(visTimer);
   if(document.hidden){
-    visTimer=setTimeout(()=>{if(document.hidden){stopLive();$('sse_m').textContent='IDLE';}},45000);
-  }else if(!es&&!pollTimer){
-    startLive();
+    visTimer=setTimeout(()=>{if(document.hidden){stopLive();stopFleetSse();$('sse_m').textContent='IDLE';}},45000);
+  }else{
+    if((!es||es.readyState===2)&&!pollTimer)startLive();
+    if($('fl_sse')&&$('fl_sse').checked&&!$('fleet_box').style.display&&!fleetSseSources.length)toggleFleetSse();
   }
 });
 let prvT=null;
@@ -769,7 +770,10 @@ function playChime(isBlk){
 }
 async function testPool(hId,pId,wId,wkId,pwId,outId){
   const host=$(hId).value.trim(),port=+$(pId).value||3333,el=$(outId);
-  const w=$(wId).value.trim(),wk=$(wkId).value.trim(),pass=$(pwId).value.trim();
+  let w=$(wId).value.trim(),wk=$(wkId).value.trim();
+  const pass=$(pwId).value.trim();
+  if(!w&&wId==='f_bw')w=$('f_wl').value.trim();
+  if(!wk&&wkId==='f_bk')wk=$('f_wk').value.trim();
   const base=wk&&w.includes('.')?w.slice(0,w.lastIndexOf('.')):w;
   const user=base?(wk?base+'.'+wk:base):'';
   if(!host){el.textContent='(empty)';return;}
@@ -970,7 +974,7 @@ function toggleFleetSse(){
   const feed=$('fl_feed');
   if(!($('fl_sse')&&$('fl_sse').checked)||$('fleet_box').style.display){if(feed)feed.style.display='none';return;}
   if(!window.EventSource){toast('EventSource unavailable',true);return;}
-  const online=fleet.filter(d=>!d._offline&&(d._ip||d.ip)).slice(0,8);
+  const online=fleet.filter(d=>!d._offline&&(d._ip||d.ip)&&!isSelfNode(d)).slice(0,8);
   if(!online.length){if(feed)feed.style.display='none';return;}
   feed.style.display='';feed.textContent='Live share ticker connected to '+online.length+' rig(s)...';
   const pushFeed=(txt,isBlk)=>{
@@ -1118,7 +1122,7 @@ async function fleetDiffNode(d){
     const r=await fetchT('http://'+ip+'/api/config',{headers:h},4000);
     if(!r.ok){pre.textContent='HTTP '+r.status+' (set Auth token if protected)';return;}
     const peer=await r.json(),base=lastBody||buildBody();
-    const skip=new Set(['hostname','worker','backup_worker','static_ip','static_gw','static_mask','static_dns','accent_rgb','accent','led_color','touch_cal','wifi_pw','pool_pw','backup_pool_pw','mqtt_pass','auth_pass','ota_hmac_key']);
+    const skip=new Set(['hostname','worker','backup_worker','static_ip','static_gw','static_mask','static_dns','accent_rgb','accent','led_color','led_enabled','blocks_found','shares_ok_total','shares_rej_total','shares_stale_total','best_diff','touch_cal','wifi_pw','pool_pw','backup_pool_pw','mqtt_pass','auth_pass','ota_hmac_key']);
     const lines=[];
     const allKeys=[...new Set([...Object.keys(base),...Object.keys(peer)])].sort();
     for(const k of allKeys){
@@ -1217,7 +1221,8 @@ async function toggleFleet(){
 }
 async function scanFleet(){
   if(otaRunning||fleetBusy){$('fl_sum').textContent=otaRunning?'Rolling OTA in progress':'Scan busy';return;}
-  const pre=$('fl_sub').value.trim();if(!pre)return;
+  let pre=$('fl_sub').value.trim();if(!pre)return;
+  if(!pre.endsWith('.')){pre+='.';$('fl_sub').value=pre;}
   fleetBusy=true;
   try{
     fleet=[];$('fl_sum').textContent='Scanning '+pre+'1..254...';$('fl_list').textContent='';
@@ -1347,18 +1352,21 @@ async function runFleetOta(opts){
       }
       if(!flashed){failed.push(name+'('+lastErr+')');if(useCanary&&i===0){aborted=true;break;}continue;}
       if(pullUrl){
-        let pullErr='';
+        let pullErr='',sawActive=false,pollMiss=0;
         for(let p=0;p<60;p++){
           await new Promise(rs=>setTimeout(rs,1500));
           try{
             const sr=await fetchT('http://'+ip+'/api/system/update',{},2500);
             if(sr.ok){
+              pollMiss=0;
               const sd=await sr.json();
+              if(sd.otaActive||sd.otaState==='active')sawActive=true;
               if(sd.otaState==='error'){pullErr=sd.otaError||'pull failed';break;}
-              if(sd.otaState==='rebooting'||(!sd.otaActive&&sd.otaState==='idle'))break;
+              if(sd.otaState==='rebooting')break;
+              if(sawActive&&!sd.otaActive&&sd.otaState==='idle')break;
               if(typeof sd.otaProgressPct==='number')$('fl_sum').textContent='['+(i+1)+'/'+ordered.length+'] '+name+' pulling '+sd.otaProgressPct+'%...';
             }
-          }catch(_){break;}
+          }catch(_){pollMiss++;if(sawActive&&pollMiss>=2)break;if(pollMiss>=4){pullErr='poll timeout';break;}}
         }
         if(pullErr){failed.push(name+'('+pullErr+')');if(useCanary&&i===0){aborted=true;break;}continue;}
       }
@@ -1404,7 +1412,9 @@ async function runFleetOta(opts){
 async function fleetGithubOta(){
   if(otaRunning){$('fl_sum').textContent='Rolling OTA already in progress';return;}
   if(!fleet.length){$('fl_sum').textContent='Scan fleet first';return;}
+  otaRunning=true;
   $('fl_sum').textContent='Checking latest GitHub release...';
+  let nextOpts=null,nextBuf=null,nextFname='';
   try{
     const r=await fetch('https://api.github.com/repos/aetherwraith/cyd-miner-rs/releases/latest');
     if(!r.ok)throw new Error('HTTP '+r.status);
@@ -1425,10 +1435,14 @@ async function fleetGithubOta(){
     try{const dr=await fetch(bin.browser_download_url);if(dr.ok)buf=new Uint8Array(await dr.arrayBuffer());}catch(_){}
     if(buf&&buf.length>1024){
       if(expectedSha&&sha256Hex(buf)!==expectedSha)throw new Error('SHA-256 mismatch on downloaded release!');
-      return await fleetRollingOtaBuf(buf,bin.name);
+      nextBuf=buf;nextFname=bin.name;
+    }else{
+      nextOpts={label:rel.tag_name+' ('+bin.name+')',binVer,sha:expectedSha,pullUrl:bin.browser_download_url};
     }
-    await runFleetOta({label:rel.tag_name+' ('+bin.name+')',binVer,sha:expectedSha,pullUrl:bin.browser_download_url});
   }catch(e){$('fl_sum').textContent='GitHub OTA error: '+(e.message||'net');}
+  finally{otaRunning=false;}
+  if(nextBuf)await fleetRollingOtaBuf(nextBuf,nextFname);
+  else if(nextOpts)await runFleetOta(nextOpts);
 }
 async function fleetRollingOtaBuf(buf,fname){
   if(!fleet.length||otaRunning)return;

@@ -16,14 +16,14 @@ use log::{info, warn};
 use crate::state::*;
 
 #[allow(clippy::large_stack_frames)]
-async fn update_wifi_scan(controller: &mut WifiController<'static>) {
+async fn update_wifi_scan(controller: &mut WifiController<'static>) -> bool {
     if OTA_ACTIVE.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     let Ok(_gate) = cyd_miner_rs::TLS_GATE.try_lock() else {
-        return;
+        return false;
     };
-    if let Ok(aps) = controller.scan_async(&ScanConfig::default()).await {
+    if let Ok(aps) = controller.scan_async(&ScanConfig::default().with_max(16)).await {
         let mut js: String<512> = String::new();
         let _ = js.push('[');
         for ap in aps.iter().take(10) {
@@ -48,7 +48,9 @@ async fn update_wifi_scan(controller: &mut WifiController<'static>) {
         WIFI_SCAN_JSON.with_mut(|slot| {
             *slot = Some(alloc::boxed::Box::new(js));
         });
+        return true;
     }
+    false
 }
 
 #[allow(clippy::large_stack_frames)]
@@ -76,8 +78,9 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
             }
             let ap_started = Instant::now();
             while !WIFI_RECONNECT.load(Ordering::Relaxed) {
-                if WIFI_SCAN_REQ.swap(false, Ordering::AcqRel) {
-                    alloc::boxed::Box::pin(update_wifi_scan(&mut controller)).await;
+                if WIFI_SCAN_REQ.swap(false, Ordering::AcqRel)
+                    && alloc::boxed::Box::pin(update_wifi_scan(&mut controller)).await
+                {
                     WIFI_SCAN_DONE.fetch_add(1, Ordering::Release);
                 }
                 let now_s = Instant::now().as_secs() as u32;
@@ -220,8 +223,9 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                         }
                     }
                     if WIFI_SCAN_REQ.swap(false, Ordering::AcqRel) {
-                        alloc::boxed::Box::pin(update_wifi_scan(&mut controller)).await;
-                        WIFI_SCAN_DONE.fetch_add(1, Ordering::Release);
+                        if alloc::boxed::Box::pin(update_wifi_scan(&mut controller)).await {
+                            WIFI_SCAN_DONE.fetch_add(1, Ordering::Release);
+                        }
                         if !controller.is_connected() {
                             break;
                         }

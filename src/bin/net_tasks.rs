@@ -163,8 +163,11 @@ pub async fn chain_task(stack: Stack<'static>) {
         || with_config(|c| c.local_only_chain),
         || with_config(|c| c.alert_url.clone()),
         || ALERT_QUEUE.try_receive().ok().map(|b| *b),
+        |title, body| {
+            let _ = ALERT_QUEUE.try_send(alloc::boxed::Box::new((title, body)));
+        },
         &ALERT_SIG,
-        || OTA_ACTIVE.load(Ordering::Relaxed),
+        || OTA_ACTIVE.load(Ordering::Acquire),
         |st: ChainStats| {
             BLOCK_HEIGHT.set(st.block_height);
             FAST_FEE_SAT.set(st.fast_fee_sat as u32);

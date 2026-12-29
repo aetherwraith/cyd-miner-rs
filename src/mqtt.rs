@@ -262,12 +262,12 @@ const HA_ENTITIES: &[HaEntity] = &[
     ("sensor", "uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration", "total_increasing", ",\"ent_cat\":\"diagnostic\""),
     ("binary_sensor", "pool", "Pool Online", "{{ 'ON' if value_json.pool else 'OFF' }}", "", "connectivity", "", ""),
     ("binary_sensor", "thermal", "Thermal Throttle", "{{ 'ON' if value_json.thermal_throttle else 'OFF' }}", "", "problem", "", ""),
-    ("switch", "screen", "Screen", "{{ 'ON' if value_json.screen_on else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"screen_on\",\"pl_off\":\"screen_off\""),
-    ("switch", "night_dim", "Night Dimming", "{{ 'ON' if value_json.night_dim else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"night_dim:true\",\"pl_off\":\"night_dim:false\""),
-    ("switch", "night_clock", "Night Clock", "{{ 'ON' if value_json.night_clock else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"night_clock:true\",\"pl_off\":\"night_clock:false\""),
-    ("switch", "auto_brightness", "Auto Brightness", "{{ 'ON' if value_json.auto_brightness else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"auto_brightness:true\",\"pl_off\":\"auto_brightness:false\""),
-    ("switch", "mining", "Mining", "{{ 'ON' if value_json.mining_enabled else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"mining:true\",\"pl_off\":\"mining:false\""),
-    ("switch", "backup_pool", "Backup Pool", "{{ 'ON' if value_json.using_backup else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"pool:backup\",\"pl_off\":\"pool:primary\""),
+    ("switch", "screen", "Screen", "{{ 'ON' if value_json.screen_on else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"screen_on\",\"pl_off\":\"screen_off\",\"stat_on\":\"ON\",\"stat_off\":\"OFF\""),
+    ("switch", "night_dim", "Night Dimming", "{{ 'ON' if value_json.night_dim else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"night_dim:true\",\"pl_off\":\"night_dim:false\",\"stat_on\":\"ON\",\"stat_off\":\"OFF\""),
+    ("switch", "night_clock", "Night Clock", "{{ 'ON' if value_json.night_clock else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"night_clock:true\",\"pl_off\":\"night_clock:false\",\"stat_on\":\"ON\",\"stat_off\":\"OFF\""),
+    ("switch", "auto_brightness", "Auto Brightness", "{{ 'ON' if value_json.auto_brightness else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"auto_brightness:true\",\"pl_off\":\"auto_brightness:false\",\"stat_on\":\"ON\",\"stat_off\":\"OFF\""),
+    ("switch", "mining", "Mining", "{{ 'ON' if value_json.mining_enabled else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"mining:true\",\"pl_off\":\"mining:false\",\"stat_on\":\"ON\",\"stat_off\":\"OFF\""),
+    ("switch", "backup_pool", "Backup Pool", "{{ 'ON' if value_json.using_backup else 'OFF' }}", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_on\":\"pool:backup\",\"pl_off\":\"pool:primary\",\"stat_on\":\"ON\",\"stat_off\":\"OFF\""),
     ("number", "brightness", "Brightness", "{{ value_json.brightness }}", "%", "", "", ",\"cmd_t\":\"~/cmd\",\"cmd_tpl\":\"brightness:{{ value | int }}\",\"min\":1,\"max\":100"),
     ("button", "identify", "Identify LED", "", "", "", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"identify\""),
     ("button", "reboot", "Reboot", "", "", "restart", "", ",\"cmd_t\":\"~/cmd\",\"pl_prs\":\"reboot\""),
@@ -559,6 +559,8 @@ where
             return false;
         };
         tls_bufs = Some(bufs);
+        // Track persistent TLS ownership as soon as the 17.6 KB buffers are live so OTA waits cleanly.
+        _persist_tls_guard = Some(crate::PersistentTlsGuard::enter());
         let (tls_rx, tls_tx) = tls_bufs.as_mut().unwrap();
         let split_io = crate::https::SplitTcp::new(&tcp_rx_cell, &tcp_tx_cell);
         let tls_res = {
@@ -573,11 +575,11 @@ where
             )
             .await
         };
+        if is_paused() {
+            return false;
+        }
         match tls_res {
-            Ok(t) => {
-                _persist_tls_guard = Some(crate::PersistentTlsGuard::enter());
-                Some(t)
-            }
+            Ok(t) => Some(t),
             Err(e) => {
                 warn!("MQTT TLS handshake failed ({}:{}): {}", dial_host, conn_cfg.port, e);
                 return false;

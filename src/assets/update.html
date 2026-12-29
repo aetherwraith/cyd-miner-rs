@@ -53,7 +53,8 @@ a:hover{color:var(--txt)}
 const $=id=>document.getElementById(id);
 function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
-let needAuth=false,needSig=false,needSha=false,hasDualOta=true,altValid=false,activeSlot='',activeVer='';
+let needAuth=false,needSig=false,needSha=false,hasDualOta=true,altValid=false,activeSlot='',activeVer='',startUp=0;
+$('bin').onchange=()=>{$('sha').value='';};
 function setBusy(busy){
   $('upBtn').disabled=busy||!hasDualOta;
   $('urlBtn').disabled=busy||!hasDualOta;
@@ -104,13 +105,13 @@ async function waitReboot(prevSlot,label){
           setTimeout(()=>location.href='/',1500);
           return true;
         }
-        if(prevSlot&&d.ota_slot===prevSlot&&d.uptime_s<45){
+        if(prevSlot&&d.ota_slot===prevSlot&&d.uptime_s<45&&(!startUp||d.uptime_s<startUp)){
           st.style.color='var(--err)';
           st.textContent='ROLLBACK detected: device booted back on '+d.ota_slot+' ('+d.version+')';
           setBusy(false);
           return false;
         }
-        if(!prevSlot&&d.uptime_s<45){
+        if(!prevSlot&&d.uptime_s<45&&(!startUp||d.uptime_s<startUp)){
           st.style.color='var(--ok)';
           st.textContent='Rebooted ('+d.version+')! Redirecting...';
           setTimeout(()=>location.href='/',1500);
@@ -132,6 +133,7 @@ fetch('/api/system/update').then(r=>r.json()).then(d=>{
   altValid=!!d.altValid;
   activeSlot=d.slot||'';
   activeVer=d.version||'';
+  fetch('/probe').then(r=>r.ok?r.json():null).then(p=>{if(p&&p.uptime_s)startUp=p.uptime_s;}).catch(()=>{});
   const altTxt=altValid?(' | Alt '+d.altSlot+': '+(d.altVersion||'?')+(d.altDate?' ('+d.altDate+')':'')):(d.altSlot?(' | Alt '+d.altSlot+': empty'):'');
   $('slot').textContent='Active: '+d.slot+' | '+d.version+altTxt+(hasDualOta?'':' (No Dual-OTA)');
   if(needSha)$('sha').placeholder='SHA-256 hex REQUIRED (64 chars)';

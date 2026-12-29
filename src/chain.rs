@@ -483,7 +483,7 @@ async fn poll_chain_once<P: Fn() -> bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_chain_task<F, C, U, L, A, W, P, G>(
+pub async fn run_chain_task<F, C, U, L, A, W, R, P, G>(
     stack: Stack<'static>,
     get_currency: F,
     get_coin: C,
@@ -491,6 +491,7 @@ pub async fn run_chain_task<F, C, U, L, A, W, P, G>(
     get_local_only: L,
     get_alert_url: A,
     mut pop_alert: W,
+    mut requeue_alert: R,
     alert_sig: &'static Signal<CriticalSectionRawMutex, ()>,
     is_paused: P,
     mut on_update: G,
@@ -502,6 +503,7 @@ where
     L: Fn() -> bool,
     A: Fn() -> String<160>,
     W: FnMut() -> Option<(String<32>, String<96>)>,
+    R: FnMut(String<32>, String<96>),
     P: Fn() -> bool,
     G: FnMut(ChainStats),
 {
@@ -511,10 +513,16 @@ where
     let mut fail_streak: u8 = 0;
     let mut boot_staggered = false;
 
-    async fn drain_alerts<A: Fn() -> String<160>, W: FnMut() -> Option<(String<32>, String<96>)>, P: Fn() -> bool>(
+    async fn drain_alerts<
+        A: Fn() -> String<160>,
+        W: FnMut() -> Option<(String<32>, String<96>)>,
+        R: FnMut(String<32>, String<96>),
+        P: Fn() -> bool,
+    >(
         stack: Stack<'static>,
         get_alert_url: &A,
         pop_alert: &mut W,
+        requeue_alert: &mut R,
         is_paused: &P,
     ) {
         while !is_paused() && stack.is_link_up() {
@@ -523,7 +531,7 @@ where
             };
             let url = get_alert_url();
             if !url.is_empty() {
-                let sent = alloc::boxed::Box::pin(send_webhook_alert(
+                let mut sent = alloc::boxed::Box::pin(send_webhook_alert(
                     stack,
                     url.as_str(),
                     title.as_str(),
@@ -535,7 +543,7 @@ where
                     // Single delayed retry for transient WAN blips (e.g. during pool failover)
                     Timer::after(Duration::from_secs(3)).await;
                     if !is_paused() && stack.is_link_up() {
-                        let _ = alloc::boxed::Box::pin(send_webhook_alert(
+                        sent = alloc::boxed::Box::pin(send_webhook_alert(
                             stack,
                             url.as_str(),
                             title.as_str(),
@@ -544,6 +552,11 @@ where
                         ))
                         .await;
                     }
+                }
+                if !sent && (is_paused() || !stack.is_link_up()) {
+                    // Preserve critical alerts (e.g. BLOCK FOUND!) interrupted by OTA or link drop.
+                    requeue_alert(title, body);
+                    break;
                 }
             }
         }
@@ -561,7 +574,7 @@ where
             Timer::after(Duration::from_secs(4)).await;
             continue;
         }
-        drain_alerts(stack, &get_alert_url, &mut pop_alert, &is_paused).await;
+        drain_alerts(stack, &get_alert_url, &mut pop_alert, &mut requeue_alert, &is_paused).await;
 
         let cur = get_currency();
         let coin = get_coin();
@@ -643,7 +656,7 @@ where
         };
         let deadline = embassy_time::Instant::now() + Duration::from_secs(total_secs);
         loop {
-            drain_alerts(stack, &get_alert_url, &mut pop_alert, &is_paused).await;
+            drain_alerts(stack, &get_alert_url, &mut pop_alert, &mut requeue_alert, &is_paused).await;
             let now = embassy_time::Instant::now();
             if now >= deadline {
                 break;

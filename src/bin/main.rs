@@ -760,14 +760,15 @@ async fn main(spawner: Spawner) -> ! {
         FlashConfig::default().with_multi_core_strategy(unsafe { MultiCoreStrategy::ignore() }),
     )
     .expect("Flash init");
-    let (dual_ota, ota_slot, alt_meta) = init_ota_on_boot(&mut flash);
+    let (dual_ota, ota_slot, alt_meta, mut ota_pending_verify) = init_ota_on_boot(&mut flash);
     HAS_DUAL_OTA.set(dual_ota);
     OTA_SLOT.set(ota_slot);
     ALT_OTA_META.with_mut(|m| *m = alt_meta.clone());
     info!(
-        "OTA partition check: has_dual_ota={} slot={} alt={}({}/{})",
+        "OTA partition check: has_dual_ota={} slot={} pending_verify={} alt={}({}/{})",
         dual_ota,
         ota_slot,
+        ota_pending_verify,
         alt_meta.slot,
         if alt_meta.valid { alt_meta.version.as_str() } else { "empty" },
         alt_meta.build_date
@@ -1439,6 +1440,17 @@ async fn main(spawner: Spawner) -> ! {
 
         // Never contend on SHARED_FLASH while OTA is streaming (prevents WDT starvation)
         let ota_busy = OTA_ACTIVE.load(Ordering::Acquire);
+        let ota_rebooting = OTA_STATE.load(Ordering::Acquire) == OTA_ST_REBOOTING;
+
+        // Defer marking a freshly-booted OTA slot Valid until 20 s of healthy uptime so boot-crash loops auto-rollback.
+        if ota_pending_verify && !ota_busy && snap.uptime_secs >= 20 {
+            let mut fguard = SHARED_FLASH.lock().await;
+            if let Some(ref mut flash) = *fguard
+                && with_flash_paused(|| cyd_miner_rs::ota::confirm_ota_valid(flash)).await
+            {
+                ota_pending_verify = false;
+            }
+        }
 
         if touch_save_at.is_some_and(|t| now >= t) {
             touch_save_at = None;
@@ -1559,28 +1571,32 @@ async fn main(spawner: Spawner) -> ! {
             }
 
             // Flush unsaved share/best-diff/blocks/touch config and reboot cleanly
-            // (keep EVT_REBOOT set so env_task stays quiesced through software_reset)
-            if !ota_busy && has_evt(EVT_REBOOT) {
-                let touch_pending = touch_save_at.take().is_some();
-                let cfg_pending = take_evt(EVT_CONFIG_DIRTY);
-                let cur_best = critical_section::with(|cs| BEST_DIFF.borrow(cs).get());
-                let cur_ok = SHARES_OK.get();
-                let cur_rej = SHARES_REJ.get();
-                let cur_stale = SHARES_STALE.get();
-                let cur_blocks = BLOCKS_FOUND.load(Ordering::Relaxed);
-                let stats_dirty = cur_best > cfg.best_diff
-                    || cur_blocks > cfg.blocks_found
-                    || cur_ok != cfg.shares_ok_total
-                    || cur_rej != cfg.shares_rej_total
-                    || cur_stale != cfg.shares_stale_total;
-                if stats_dirty || touch_pending || cfg_pending {
-                    if stats_dirty {
-                        cfg.blocks_found = cfg.blocks_found.max(cur_blocks);
-                        cfg.sync_stats(cur_best, cur_ok, cur_rej, cur_stale);
-                    }
-                    let mut fguard = SHARED_FLASH.lock().await;
-                    if let Some(ref mut flash) = *fguard {
-                        let _ = with_flash_paused(|| save_config(flash, &cfg)).await;
+            // (keep EVT_REBOOT set so env_task stays quiesced through software_reset).
+            // Note: post-OTA/rollback keeps OTA_ACTIVE=true with OTA_STATE=OTA_ST_REBOOTING so no
+            // second OTA can race during the pre-reboot delay — allow that reboot through cleanly.
+            if (!ota_busy || ota_rebooting) && has_evt(EVT_REBOOT) {
+                if !ota_busy {
+                    let touch_pending = touch_save_at.take().is_some();
+                    let cfg_pending = take_evt(EVT_CONFIG_DIRTY);
+                    let cur_best = critical_section::with(|cs| BEST_DIFF.borrow(cs).get());
+                    let cur_ok = SHARES_OK.get();
+                    let cur_rej = SHARES_REJ.get();
+                    let cur_stale = SHARES_STALE.get();
+                    let cur_blocks = BLOCKS_FOUND.load(Ordering::Relaxed);
+                    let stats_dirty = cur_best > cfg.best_diff
+                        || cur_blocks > cfg.blocks_found
+                        || cur_ok != cfg.shares_ok_total
+                        || cur_rej != cfg.shares_rej_total
+                        || cur_stale != cfg.shares_stale_total;
+                    if stats_dirty || touch_pending || cfg_pending {
+                        if stats_dirty {
+                            cfg.blocks_found = cfg.blocks_found.max(cur_blocks);
+                            cfg.sync_stats(cur_best, cur_ok, cur_rej, cur_stale);
+                        }
+                        let mut fguard = SHARED_FLASH.lock().await;
+                        if let Some(ref mut flash) = *fguard {
+                            let _ = with_flash_paused(|| save_config(flash, &cfg)).await;
+                        }
                     }
                 }
                 graceful_reboot(snap.uptime_secs, false).await;

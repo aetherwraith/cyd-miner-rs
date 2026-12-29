@@ -435,7 +435,7 @@ fn query_matches(pkt: &[u8], hostname: &[u8]) -> QueryMatch {
         }
 
         let mut matched = false;
-        if lbl_idx == 2 && l0_host && l1_local && (qtype == 1 || qtype == 255) {
+        if lbl_idx == 2 && l0_host && l1_local && (qtype == 1 || qtype == 28 || qtype == 255) {
             res.want_a = true;
             matched = true;
         } else if lbl_idx == 4

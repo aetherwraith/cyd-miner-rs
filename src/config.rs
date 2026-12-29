@@ -769,7 +769,8 @@ impl MinerConfig {
                 }
                 "timezone" => {
                     let v = unescape_json_into(raw, &mut sbuf, 48, strict)?;
-                    res.any |= self.set_tz(v, false);
+                    let reset_off = v.trim_ascii().eq_ignore_ascii_case("UTC");
+                    res.any |= self.set_tz(v, reset_off);
                 }
                 "night_dim" | "nightDim" => {
                     let v = json_val_bool(raw)?;
@@ -1255,11 +1256,14 @@ impl MinerConfig {
         if self.pool_port == 0 {
             return Err("pool_port must be 1..=65535");
         }
-        if self.backup_pool_port == 0 {
+        if !bph.is_empty() && self.backup_pool_port == 0 {
             return Err("backup_pool_port must be 1..=65535");
         }
-        if self.mqtt_port == 0 {
+        if !mh.is_empty() && self.mqtt_port == 0 {
             return Err("mqtt_port must be 1..=65535");
+        }
+        if !crate::time::is_valid_tz(self.timezone.as_str()) {
+            return Err("invalid POSIX timezone string");
         }
         if self.auth_enabled && self.auth_pass.trim_ascii().is_empty() {
             return Err("auth_enabled requires a non-empty auth_pass");

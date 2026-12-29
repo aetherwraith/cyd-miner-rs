@@ -262,9 +262,82 @@ impl<S: AsyncRead + AsyncWrite> AsyncWrite for CleanTls<'_, S> {
     }
 }
 
-/// Lightweight `embedded-tls` verifier supporting optional SHA-256 DER leaf/CA certificate pinning.
+/// Minimal ASN.1 DER length+element reader returning `(tag, value_slice, rest)`.
+fn der_read_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = data.split_first()?;
+    let (&len0, rest) = rest.split_first()?;
+    let (len, rest) = if len0 & 0x80 == 0 {
+        (len0 as usize, rest)
+    } else {
+        let n = (len0 & 0x7F) as usize;
+        if n == 0 || n > 2 || rest.len() < n {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &rest[..n] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, &rest[n..])
+    };
+    if rest.len() < len {
+        return None;
+    }
+    Some((tag, &rest[..len], &rest[len..]))
+}
+
+/// Extract `(spki_der_full, subject_public_key_bytes)` from an X.509 DER certificate.
+fn x509_extract_spki(cert_der: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (tag, cert_seq, _) = der_read_tlv(cert_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tag, mut tbs, _) = der_read_tlv(cert_seq)?;
+    if tag != 0x30 {
+        return None;
+    }
+    if tbs.first() == Some(&0xA0) {
+        let (_, _, next) = der_read_tlv(tbs)?;
+        tbs = next;
+    }
+    for _ in 0..5 {
+        let (_, _, next) = der_read_tlv(tbs)?;
+        tbs = next;
+    }
+    let spki_start = tbs;
+    let (tag, spki_inner, spki_after) = der_read_tlv(tbs)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let spki_der = &spki_start[..spki_start.len() - spki_after.len()];
+    let (alg_tag, _, rest) = der_read_tlv(spki_inner)?;
+    if alg_tag != 0x30 {
+        return None;
+    }
+    let (pk_tag, pk_bits, _) = der_read_tlv(rest)?;
+    if pk_tag != 0x03 || pk_bits.first() != Some(&0) {
+        return None;
+    }
+    Some((spki_der, &pk_bits[1..]))
+}
+
+/// Cryptographic `embedded-tls` verifier supporting optional SHA-256 leaf DER or SPKI certificate pinning.
+/// When `pin` is `Some`, verifies both leaf pin match AND TLS 1.3 `CertificateVerify` ECDSA P-256 signature.
 struct PinnedVerifier {
     pin: Option<[u8; 32]>,
+    transcript_hash: Option<[u8; 32]>,
+    leaf_pubkey: [u8; 65],
+    leaf_pubkey_len: u8,
+}
+
+impl PinnedVerifier {
+    fn new(pin: Option<[u8; 32]>) -> Self {
+        Self {
+            pin,
+            transcript_hash: None,
+            leaf_pubkey: [0u8; 65],
+            leaf_pubkey_len: 0,
+        }
+    }
 }
 
 impl<CipherSuite: TlsCipherSuite> TlsVerifier<CipherSuite> for PinnedVerifier {
@@ -274,26 +347,68 @@ impl<CipherSuite: TlsCipherSuite> TlsVerifier<CipherSuite> for PinnedVerifier {
 
     fn verify_certificate(
         &mut self,
-        _transcript: &CipherSuite::Hash,
+        transcript: &CipherSuite::Hash,
         cert: CertificateRef,
     ) -> Result<(), TlsError> {
         let Some(expected) = self.pin else {
             return Ok(());
         };
-        for entry in &cert.entries {
-            let der = match *entry {
-                CertificateEntryRef::X509(b) | CertificateEntryRef::RawPublicKey(b) => b,
-            };
-            let digest = crate::sha256_miner::sha256(der);
-            if crate::sha256_miner::ct_eq_32(&digest, &expected) {
-                return Ok(());
-            }
+        let Some(first) = cert.entries.first() else {
+            return Err(TlsError::InvalidCertificate);
+        };
+        let der = match *first {
+            CertificateEntryRef::X509(b) | CertificateEntryRef::RawPublicKey(b) => b,
+        };
+        let cert_digest = crate::sha256_miner::sha256(der);
+        let (spki_der, pubkey) = x509_extract_spki(der).ok_or(TlsError::InvalidCertificate)?;
+        let spki_digest = crate::sha256_miner::sha256(spki_der);
+        if !crate::sha256_miner::ct_eq_32(&cert_digest, &expected)
+            && !crate::sha256_miner::ct_eq_32(&spki_digest, &expected)
+        {
+            return Err(TlsError::InvalidCertificate);
         }
-        Err(TlsError::InvalidCertificate)
+        if pubkey.is_empty() || pubkey.len() > self.leaf_pubkey.len() {
+            return Err(TlsError::InvalidCertificate);
+        }
+        self.leaf_pubkey[..pubkey.len()].copy_from_slice(pubkey);
+        self.leaf_pubkey_len = pubkey.len() as u8;
+        use p256::ecdsa::signature::digest::Digest as _;
+        let th_bytes = transcript.clone().finalize();
+        if th_bytes.len() != 32 {
+            return Err(TlsError::InvalidCertificate);
+        }
+        let mut th = [0u8; 32];
+        th.copy_from_slice(&th_bytes);
+        self.transcript_hash = Some(th);
+        Ok(())
     }
 
-    fn verify_signature(&mut self, _verify: CertificateVerifyRef) -> Result<(), TlsError> {
-        Ok(())
+    fn verify_signature(&mut self, verify: CertificateVerifyRef) -> Result<(), TlsError> {
+        if self.pin.is_none() {
+            return Ok(());
+        }
+        let th = self.transcript_hash.take().ok_or(TlsError::InvalidSignature)?;
+        let pk_len = self.leaf_pubkey_len as usize;
+        if pk_len == 0 {
+            return Err(TlsError::InvalidSignature);
+        }
+        const CTX: &[u8] = b"TLS 1.3, server CertificateVerify\x00";
+        let mut msg = [0u8; 64 + 34 + 32];
+        msg[..64].fill(0x20);
+        msg[64..98].copy_from_slice(CTX);
+        msg[98..130].copy_from_slice(&th);
+        match verify.signature_scheme {
+            embedded_tls::SignatureScheme::EcdsaSecp256r1Sha256 => {
+                use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
+                let vk = VerifyingKey::from_sec1_bytes(&self.leaf_pubkey[..pk_len])
+                    .map_err(|_| TlsError::InvalidSignature)?;
+                let sig = Signature::from_der(verify.signature)
+                    .map_err(|_| TlsError::InvalidSignature)?;
+                vk.verify(&msg, &sig)
+                    .map_err(|_| TlsError::InvalidSignature)
+            }
+            _ => Err(TlsError::InvalidSignatureScheme),
+        }
     }
 }
 
@@ -458,7 +573,7 @@ pub async fn open_tls_io_pinned<'a, S: AsyncRead + AsyncWrite + 'a>(
     let mut rng = HalRng(Rng::new());
     let provider = PinProvider {
         rng: &mut rng,
-        verifier: PinnedVerifier { pin },
+        verifier: PinnedVerifier::new(pin),
     };
     let open_fut = alloc::boxed::Box::pin(tls.open(TlsContext::new(&cfg, provider)));
     embassy_time::with_timeout(Duration::from_secs(timeout_s), open_fut)
@@ -466,6 +581,9 @@ pub async fn open_tls_io_pinned<'a, S: AsyncRead + AsyncWrite + 'a>(
         .map_err(|_| "tls handshake timeout")?
         .map_err(|e| match e {
             TlsError::InvalidCertificate => "tls cert pin mismatch",
+            TlsError::InvalidSignature | TlsError::InvalidSignatureScheme => {
+                "tls cert signature verify failed"
+            }
             _ => "tls handshake failed",
         })?;
     Ok(tls)
@@ -881,7 +999,7 @@ pub async fn read_body_into<R: AsyncRead>(
 /// Send an HTTP request buffer cleanly.
 pub async fn send_all<W: AsyncWrite>(stream: &mut W, req: &[u8]) -> Result<(), &'static str> {
     stream.write_all(req).await.map_err(|_| "http send failed")?;
-    let _ = stream.flush().await;
+    stream.flush().await.map_err(|_| "http flush failed")?;
     Ok(())
 }
 

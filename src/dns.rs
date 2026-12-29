@@ -280,8 +280,9 @@ pub async fn run_ap_dhcp_server(stack: Stack<'static>, ap_ip: [u8; 4]) -> ! {
                     b.pkt[2] = hlen;
                     b.pkt[4..8].copy_from_slice(&xid);
                     b.pkt[10..12].copy_from_slice(&flags); // RFC 2131 §4.1 echo client flags
-                    if is_inform || (!nak && ciaddr != [0u8; 4]) {
-                        b.pkt[12..16].copy_from_slice(&ciaddr); // RFC 2131 §4.3.5 / Table 3 preserve ciaddr
+                    // RFC 2131 Table 3: ciaddr MUST be 0 in DHCPOFFER; only echo on DHCPINFORM or DHCPACK.
+                    if is_inform || (msg_type == 3 && !nak && ciaddr != [0u8; 4]) {
+                        b.pkt[12..16].copy_from_slice(&ciaddr);
                     }
                     b.pkt[16..20].copy_from_slice(&yiaddr);
                     if !nak {

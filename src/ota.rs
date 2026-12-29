@@ -69,27 +69,26 @@ pub fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
 /// Validate booted OTA slot (`PendingVerify` -> `Valid`) AND read inactive slot `esp_app_desc_t`
 /// in a single partition-table pass (saves 3 KB boot stack vs calling two separate readers).
 #[inline(never)]
-pub fn init_ota_on_boot(flash: &mut Flash<'_, Blocking>) -> (bool, &'static str, AltSlotMeta) {
+/// Inspect the OTA partition table on boot without immediately committing `PendingVerify -> Valid`
+/// (deferred until healthy runtime via [`confirm_ota_valid`] so boot-crash loops auto-rollback).
+/// Returns `(has_dual_ota, active_slot_name, alternate_slot_metadata, pending_verify)`.
+pub fn init_ota_on_boot(flash: &mut Flash<'_, Blocking>) -> (bool, &'static str, AltSlotMeta, bool) {
     let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let (slot, next_slot_opt) = {
+    let (slot, next_slot_opt, pending_verify) = {
         let Ok(mut ota) = OtaUpdater::new(flash, &mut pt_buf) else {
-            return (false, "factory", AltSlotMeta::default());
+            return (false, "factory", AltSlotMeta::default(), false);
         };
-        if let Ok(OtaImageState::PendingVerify) = ota.current_ota_state()
-            && ota.set_current_ota_state(OtaImageState::Valid).is_ok()
-        {
-            info!("OTA: marked newly booted partition as Valid");
-        }
+        let pending = matches!(ota.current_ota_state(), Ok(OtaImageState::PendingVerify));
         let slot = match ota.selected_partition() {
             Ok(AppPartitionSubType::Ota0) => "ota_0",
             Ok(AppPartitionSubType::Ota1) => "ota_1",
             _ => "ota",
         };
         let next = ota.next_partition().ok().map(|(_, s)| s);
-        (slot, next)
+        (slot, next, pending)
     };
     let Some(next_slot) = next_slot_opt else {
-        return (true, slot, AltSlotMeta::default());
+        return (true, slot, AltSlotMeta::default(), pending_verify);
     };
     let alt_slot = match next_slot {
         AppPartitionSubType::Ota0 => "ota_0",
@@ -114,7 +113,26 @@ pub fn init_ota_on_boot(flash: &mut Flash<'_, Blocking>) -> (bool, &'static str,
             }
         }
     }
-    (true, slot, meta)
+    (true, slot, meta, pending_verify)
+}
+
+/// Mark a newly booted `PendingVerify` OTA partition as `Valid` once the firmware reaches healthy uptime.
+pub fn confirm_ota_valid(flash: &mut Flash<'_, Blocking>) -> bool {
+    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+    let Ok(mut ota) = OtaUpdater::new(flash, &mut pt_buf) else {
+        return true;
+    };
+    match ota.current_ota_state() {
+        Ok(OtaImageState::PendingVerify) => {
+            if ota.set_current_ota_state(OtaImageState::Valid).is_ok() {
+                info!("OTA: confirmed newly booted partition as Valid after healthy uptime");
+                true
+            } else {
+                false
+            }
+        }
+        _ => true,
+    }
 }
 
 /// Stream a `POST /update` firmware upload (either `multipart/form-data` or raw `.bin`)
@@ -500,6 +518,12 @@ async fn activate_ota_target<E: AsyncFnMut(), X: AsyncFnMut()>(
     let pt_arr: &mut [u8; PARTITION_TABLE_MAX_LEN] = (&mut pt_vec[..]).try_into().unwrap();
     enter_flash().await;
     let act = OtaUpdater::new(flash, pt_arr).and_then(|mut ota| {
+        // Work around esp-bootloader-esp-idf 0.7.0 bug: on erased otadata (Factory) with 2 OTA slots,
+        // activating Ota1 directly computes ota_seq = ((1+1)+2)%2 = 0 (invalid for ESP-IDF bootloaders).
+        // Seed Ota0 (seq=1) first so activating Ota1 writes seq=2 cleanly.
+        if matches!(ota.selected_partition(), Ok(AppPartitionSubType::Factory)) {
+            let _ = ota.ota_data()?.set_current_app_partition(AppPartitionSubType::Ota0);
+        }
         ota.activate_next_partition()?;
         let _ = ota.set_current_ota_state(OtaImageState::New);
         Ok(())

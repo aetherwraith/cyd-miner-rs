@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "cyd-miner-rs"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "critical-section",
  "embassy-executor",
@@ -301,6 +301,7 @@ dependencies = [
  "heapless 0.8.0",
  "log",
  "mipidsi",
+ "p256",
  "rand_core 0.6.4",
  "static_cell",
 ]

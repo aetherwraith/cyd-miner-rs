@@ -502,19 +502,29 @@ def cmd_github_ota(nodes: list[dict], token: str, hmac_key: str, canary: bool,
             continue
         # Poll /api/system/update until rebooting or error, then verify new slot.
         err_msg = ""
+        saw_active = False
+        poll_miss = 0
         for _ in range(90):
             time.sleep(1.5)
             try:
                 _, sbody = http_req(ip, "/api/system/update", timeout=2.5)
+                poll_miss = 0
                 sd = json.loads(sbody.decode("utf-8"))
                 st = sd.get("otaState", "")
+                if sd.get("otaActive") or st == "active":
+                    saw_active = True
                 if st == "error":
                     err_msg = sd.get("otaError") or "url ota failed"
                     break
-                if st == "rebooting" or (not sd.get("otaActive") and st == "idle"):
+                if st == "rebooting" or (saw_active and not sd.get("otaActive") and st == "idle"):
                     break
             except Exception:
-                break
+                poll_miss += 1
+                if saw_active and poll_miss >= 2:
+                    break
+                if poll_miss >= 4:
+                    err_msg = "poll timeout"
+                    break
         if err_msg:
             print(f"  URL OTA ERROR on {hname}: {err_msg}")
             return 1
@@ -549,6 +559,31 @@ def cmd_csv_pull(nodes: list[dict], out_dir: str, token: str, clear_after: bool)
             if exc.code == 404:
                 continue
             if exc.code == 416 and offset > 0:
+                cr = exc.headers.get("Content-Range", "") if exc.headers else ""
+                m_cr = re.search(r"/(\d+)", cr)
+                remote_sz = int(m_cr.group(1)) if m_cr else None
+                if remote_sz is not None and remote_sz < offset:
+                    # Remote CSV was cleared/rotated — re-fetch cleanly from byte 0.
+                    if remote_sz == 0:
+                        with open(dst, "wb") as f:
+                            pass
+                        print(f"  {dst}: remote empty after clear (reset local to 0 B)")
+                        pulled += 1
+                        continue
+                    try:
+                        _, body = http_req(ip, "/api/sd/csv", token=token, timeout=120.0)
+                        with open(dst, "wb") as f:
+                            f.write(body)
+                        pulled += 1
+                        print(f"  pulled {dst} (reset after remote shrink: {len(body)} B)")
+                        if clear_after:
+                            http_req(ip, "/api/sd/clear", method="POST", token=token, timeout=10.0)
+                            print(f"    cleared SD CSV on {name}")
+                        continue
+                    except Exception as exc2:
+                        fails += 1
+                        print(f"  FAIL {name} ({ip}): {fmt_err(exc2)}")
+                        continue
                 print(f"  {dst}: already up to date ({offset} B)")
                 pulled += 1
                 continue

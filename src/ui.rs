@@ -2438,6 +2438,8 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
     // Card 2: Pressure extremes
     let p_dirty = prev.is_none_or(|p| {
         p.env.extremes_valid != e.extremes_valid
+            || p.env.sensor != e.sensor
+            || p.clock_12h != snap.clock_12h
             || q_f32(p.env.min_press_hpa, 10.0) != q_f32(e.min_press_hpa, 10.0)
             || q_f32(p.env.max_press_hpa, 10.0) != q_f32(e.max_press_hpa, 10.0)
             || p.env.min_press_hhmm != e.min_press_hhmm
@@ -2447,7 +2449,7 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
         fill_rect(disp, 14, 106, 294, 31, CARD_BG)?;
         t1.clear();
         t2.clear();
-        if e.extremes_valid {
+        if e.sensor.has_pressure() && e.extremes_valid && e.max_press_hpa >= e.min_press_hpa {
             let _ = write!(t1, "{:.1} - {:.1} hPa", e.min_press_hpa, e.max_press_hpa);
             fmt_hm(e.min_press_hhmm, &mut h_lo);
             fmt_hm(e.max_press_hhmm, &mut h_hi);
@@ -2459,7 +2461,7 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
                 (e.max_press_hpa - e.min_press_hpa).max(0.0)
             );
         } else {
-            let _ = t1.push_str("--");
+            let _ = t1.push_str(if e.sensor.has_pressure() { "--" } else { "N/A (no barometer)" });
         }
         Text::new(t1.as_str(), Point::new(16, 121), txt_style(&FONT_9X15_BOLD, CYAN, CARD_BG)).draw(disp)?;
         Text::new(t2.as_str(), Point::new(16, 134), txt_style(&FONT_6X10, TEXT_MUTED, CARD_BG)).draw(disp)?;
@@ -2468,6 +2470,8 @@ fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
     // Card 3: Humidity extremes (or Altitude/QNH on BMP280)
     let h_dirty = prev.is_none_or(|p| {
         p.env.extremes_valid != e.extremes_valid
+            || p.env.sensor != e.sensor
+            || p.clock_12h != snap.clock_12h
             || q_f32(p.env.min_hum_pct, 10.0) != q_f32(e.min_hum_pct, 10.0)
             || q_f32(p.env.max_hum_pct, 10.0) != q_f32(e.max_hum_pct, 10.0)
             || p.env.min_hum_hhmm != e.min_hum_hhmm

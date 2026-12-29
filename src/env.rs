@@ -682,12 +682,12 @@ pub fn write_env_json(out: &mut dyn Write, e: &EnvSnapshot) {
         weather_forecast_desc(e.pressure_hpa, e.pressure_delta_3h),
         e.storm_alert,
         e.extremes_valid,
-        if e.extremes_valid { e.min_temp_c } else { 0.0 },
-        if e.extremes_valid { e.max_temp_c } else { 0.0 },
-        if e.extremes_valid { e.min_press_hpa } else { 0.0 },
-        if e.extremes_valid { e.max_press_hpa } else { 0.0 },
-        if e.extremes_valid { e.min_hum_pct } else { 0.0 },
-        if e.extremes_valid { e.max_hum_pct } else { 0.0 },
+        if e.extremes_valid && e.sensor.has_temp() { e.min_temp_c } else { 0.0 },
+        if e.extremes_valid && e.sensor.has_temp() { e.max_temp_c } else { 0.0 },
+        if e.extremes_valid && e.sensor.has_pressure() && e.max_press_hpa >= e.min_press_hpa { e.min_press_hpa } else { 0.0 },
+        if e.extremes_valid && e.sensor.has_pressure() && e.max_press_hpa >= e.min_press_hpa { e.max_press_hpa } else { 0.0 },
+        if e.extremes_valid && e.sensor.has_humidity() { e.min_hum_pct } else { 0.0 },
+        if e.extremes_valid && e.sensor.has_humidity() { e.max_hum_pct } else { 0.0 },
     );
 }
 
@@ -1426,10 +1426,18 @@ async fn detect_i2c_sensor(
         if bus.apply_config(&fast).is_err() {
             return 100;
         }
-        // Verify 1 real I2C read at 400 kHz so weak pull-ups / long wires safely stay on 100 kHz.
+        // Verify 1 real I2C transaction at 400 kHz so weak pull-ups / long wires safely stay on 100 kHz.
         let (_, addr) = sensor.kind_and_addr();
-        let mut rx = [0u8; 1];
-        if i2c_r_to(bus, addr, &mut rx).await {
+        let ok = match sensor {
+            // SHT4x & SHT3x NACK bare reads without a preceding command; use non-destructive status/serial writes.
+            ActiveSensor::Sht4x { .. } => i2c_w_to(bus, addr, &[0x89]).await,
+            ActiveSensor::Sht3x { .. } => i2c_w_to(bus, addr, &[0xF3, 0x2D]).await,
+            _ => {
+                let mut rx = [0u8; 1];
+                i2c_r_to(bus, addr, &mut rx).await
+            }
+        };
+        if ok {
             400
         } else {
             let _ = bus.apply_config(&cfg_100k);

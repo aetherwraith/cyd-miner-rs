@@ -327,15 +327,7 @@ pub fn park_core1_in_iram() {
 }
 
 pub async fn enter_flash_pause() {
-    if !CORE1_STARTED.load(Ordering::Acquire) {
-        return;
-    }
-    FLASH_PAUSE.store(true, Ordering::Release);
-    abort_hw_mining();
-    while !CORE1_PAUSED.load(Ordering::Acquire) {
-        abort_hw_mining();
-        Timer::after(Duration::from_millis(1)).await;
-    }
+    let _ = enter_flash_pause_bounded(250).await;
 }
 
 /// Bounded Core 1 park for graceful reboot: if Core 1 is wedged in HW SHA BUSY, pulses
@@ -398,28 +390,41 @@ pub fn update_best_diff(hash: &[u8; 32]) -> f64 {
 
 pub fn maybe_queue_share(work: &PreparedWork, nonce: u32, version_bits: Option<u32>, hash: &[u8; 32]) {
     let diff = update_best_diff(hash);
-    if hash_meets_nbits(hash, &work.nbits) {
+    let is_block = hash_meets_nbits(hash, &work.nbits);
+    if is_block {
         // Keep Core 1's 4 KB stack free of float formatting/heap allocs; Core 0 emits the webhook alert.
         BLOCKS_FOUND.fetch_add(1, Ordering::AcqRel);
         set_evt(EVT_BLOCK_FLASH);
         UDP_CELEBRATE_BLOCK.store(true, Ordering::Release);
         UDP_CELEBRATE_SIG.signal(());
     }
-    if POOL_CONNECTED.load(Ordering::Relaxed) && diff >= work.pool_diff {
+    if POOL_CONNECTED.load(Ordering::Relaxed) && (is_block || diff >= work.pool_diff) {
+        let item = ShareSubmit {
+            job_id: work.job_id.clone(),
+            en2_hex: work.extranonce2_hex.clone(),
+            ntime_hex: work.ntime_hex.clone(),
+            nonce,
+            version_bits,
+            pool_diff: work.pool_diff,
+            share_diff: diff,
+        };
         let pushed = critical_section::with(|cs| {
-            SHARE_QUEUE
-                .borrow(cs)
-                .borrow_mut()
-                .push(ShareSubmit {
-                    job_id: work.job_id.clone(),
-                    en2_hex: work.extranonce2_hex.clone(),
-                    ntime_hex: work.ntime_hex.clone(),
-                    nonce,
-                    version_bits,
-                    pool_diff: work.pool_diff,
-                    share_diff: diff,
-                })
-                .is_ok()
+            let mut q = SHARE_QUEUE.borrow(cs).borrow_mut();
+            if q.is_full() {
+                // Never drop a winning block or higher-difficulty share behind low-diff backlog.
+                if let Some((min_idx, min_diff)) = q
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (i, s.share_diff))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    && (is_block || diff > min_diff)
+                {
+                    q[min_idx] = item;
+                    return true;
+                }
+                return false;
+            }
+            q.push(item).is_ok()
         });
         if pushed {
             SHARE_SIGNAL.signal(());

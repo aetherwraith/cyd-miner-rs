@@ -113,8 +113,8 @@ pub async fn run_ota_job(
     OTA_PAUSE_STRATUM.signal(());
     OTA_PAUSE_MQTT.signal(());
     cyd_miner_rs::sdlog::sd_csv_flush().await;
-    // Wait until persistent TLS sessions actually drop their 17.6 KB buffers (up to 600 ms).
-    for _ in 0..60 {
+    // Wait until persistent TLS sessions actually drop their 17.6 KB buffers (up to 2.5 s).
+    for _ in 0..250 {
         if cyd_miner_rs::ACTIVE_PERSISTENT_TLS.load(Ordering::Acquire) == 0 {
             break;
         }
@@ -169,14 +169,18 @@ pub async fn run_ota_job(
             OTA_STATE.store(OTA_ST_REBOOTING, Ordering::Release);
         }
         Err(msg) => {
+            let touched_flash = OTA_PROGRESS_PCT.load(Ordering::Acquire) > 0;
             OTA_PROGRESS_PCT.store(255, Ordering::Release);
             OTA_STATE.store(OTA_ST_ERROR, Ordering::Release);
             OTA_LAST_ERR.with_mut(|e| *e = cyd_miner_rs::hstr(msg));
-            ALT_OTA_META.with_mut(|m| {
-                m.valid = false;
-                m.version.clear();
-                m.build_date.clear();
-            });
+            // Only clear ALT_OTA_META if flash writes actually began (don't wipe valid rollback metadata on pre-flash DNS/404 errors).
+            if touched_flash {
+                ALT_OTA_META.with_mut(|m| {
+                    m.valid = false;
+                    m.version.clear();
+                    m.build_date.clear();
+                });
+            }
         }
     }
     res

@@ -578,7 +578,10 @@ fn parse_extranonce_tail(mut cur: &str) -> Option<SubscribeInfo> {
         .split([',', ']', ' ', '\t'])
         .next()?
         .trim_matches('"');
-    let en2_size = num_str.parse::<usize>().ok()?.clamp(1, 8);
+    let en2_size = num_str.parse::<usize>().ok()?;
+    if en2_size == 0 || en2_size > 8 {
+        return None;
+    }
 
     Some(SubscribeInfo {
         extranonce1: en1,

@@ -193,6 +193,21 @@ class TestFleetCommands(unittest.TestCase):
             with open(dst, "rb") as f:
                 self.assertEqual(f.read(), b"hdr\nrow1\n")
 
+            # After remote --clear shrinks file to 3 bytes, 416 with Content-Range: bytes */3 must re-fetch from 0.
+            def fake_req_shrunk(ip, path, headers=None, **_kw):
+                if headers and "Range" in headers:
+                    raise urllib.error.HTTPError(
+                        f"http://{ip}{path}", 416, "Range Not Satisfiable",
+                        {"Content-Range": "bytes */3"}, io.BytesIO(b""),
+                    )
+                return 200, b"new"
+
+            with mock.patch.object(fleet, "http_req", side_effect=fake_req_shrunk):
+                rc2 = fleet.cmd_csv_pull([self.nodes[0]], td, "", clear_after=False)
+            self.assertEqual(rc2, 0)
+            with open(dst, "rb") as f:
+                self.assertEqual(f.read(), b"new")
+
     def test_diag_prints_fields(self):
         diag_payload = {
             "hw_loop_tier": 1,

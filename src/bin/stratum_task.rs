@@ -399,23 +399,28 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                             .await
                         };
                         drop(tls_gate);
-                        match tls_res {
-                            Ok(t) => Some(t),
-                            Err(e) => {
-                                warn!(
-                                    "Stratum TLS handshake failed ({}:{}): {}",
-                                    dial_host, p.port, e
-                                );
-                                record_primary_fail(
-                                    has_backup,
-                                    &mut use_backup,
-                                    &mut primary_fails,
-                                    &mut backup_started_at,
-                                    "tls",
-                                    false,
-                                );
-                                skip_cleanup = true;
-                                None
+                        if OTA_ACTIVE.load(Ordering::Acquire) {
+                            skip_cleanup = true;
+                            None
+                        } else {
+                            match tls_res {
+                                Ok(t) => Some(t),
+                                Err(e) => {
+                                    warn!(
+                                        "Stratum TLS handshake failed ({}:{}): {}",
+                                        dial_host, p.port, e
+                                    );
+                                    record_primary_fail(
+                                        has_backup,
+                                        &mut use_backup,
+                                        &mut primary_fails,
+                                        &mut backup_started_at,
+                                        "tls",
+                                        false,
+                                    );
+                                    skip_cleanup = true;
+                                    None
+                                }
                             }
                         }
                     } else {
