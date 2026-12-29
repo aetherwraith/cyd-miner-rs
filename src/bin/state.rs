@@ -152,6 +152,8 @@ pub static CORE1_RESET_BEST: AtomicBool = AtomicBool::new(false);
 pub static BLOCKS_FOUND: AtomicU32 = AtomicU32::new(0);
 pub static POOL_CONNECTED: AtomicBool = AtomicBool::new(false);
 pub static MINING_ENABLED: AtomicBool = AtomicBool::new(true);
+pub static ECO_MODE: AtomicBool = AtomicBool::new(false);
+pub static PSU_SAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 // Core-0-only state (zero S32C1I / zero ISR critical-section overhead!)
 pub static POOL_DIFF: Core0Cell<f64> = Core0Cell::new(1.0);
@@ -313,7 +315,12 @@ pub fn build_sta_v4(cfg: &MinerConfig) -> embassy_net::ConfigV4 {
         }
         embassy_net::ConfigV4::Static(static_cfg)
     } else {
-        embassy_net::ConfigV4::Dhcp(Default::default())
+        let mut dhcp = embassy_net::DhcpConfig::default();
+        let h = cfg.resolved_hostname();
+        if !h.is_empty() {
+            dhcp.hostname = h.as_str().try_into().ok();
+        }
+        embassy_net::ConfigV4::Dhcp(dhcp)
     }
 }
 
@@ -458,7 +465,7 @@ pub fn read_mqtt_conn() -> Option<MqttConnCfg> {
             user: c.mqtt_user.clone(),
             pass: c.mqtt_pass.clone(),
             hostname: c.resolved_hostname(),
-            tls_pin: c.active_tls_pin(),
+            tls_pin: c.active_mqtt_tls_pin(),
         })
     })
 }

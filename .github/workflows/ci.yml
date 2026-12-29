@@ -96,6 +96,14 @@ jobs:
           BIN_SZ="$(stat -c%s "$OUT")"
           echo "OTA binary size: ${BIN_SZ} bytes (limit 1966080)"
           test "$BIN_SZ" -le 1966080
+          python3 -c '
+          import re, sys
+          cargo_ver = re.search(r"^version\s*=\s*\"([^\"]+)\"", open("Cargo.toml").read(), re.M).group(1)
+          raw = open(sys.argv[1], "rb").read(256)
+          bin_ver = raw[48:80].split(b"\x00", 1)[0].decode().strip()
+          print(f"Cargo.toml={cargo_ver} esp_app_desc={bin_ver}")
+          assert bin_ver == cargo_ver, f"version mismatch: {bin_ver} != {cargo_ver}"
+          ' "$OUT"
           sha256sum "$OUT" > "${OUT}.sha256"
           cat "${OUT}.sha256"
           echo "OTA_BIN=$OUT" >> "$GITHUB_ENV"

@@ -308,10 +308,10 @@ impl<'d> SdCard<'d> {
                 return false;
             }
         }
-        // Bump SPI3 to 16 MHz (exact 80/5 APB divider; +40% faster CSV streaming within SDHC 25 MHz spec)
+        // Bump SPI3 to 20 MHz (exact 80/4 APB divider on native VSPI IOMUX; within SDHC 25 MHz spec)
         let _ = self.spi.apply_config(
             &SpiConfig::default()
-                .with_frequency(Rate::from_mhz(16))
+                .with_frequency(Rate::from_mhz(20))
                 .with_mode(Mode::_0),
         );
         true
@@ -340,6 +340,48 @@ impl<'d> SdCard<'d> {
         let ok = self.spi.transfer(buf).is_ok();
         let _ = self.xfer(0xFF);
         let _ = self.xfer(0xFF);
+        self.deselect();
+        ok
+    }
+
+    /// Async-friendly SD card busy wait: polls fast for ~250 us, then yields 1 ms slices so
+    /// 250 ms NAND erase/program cycles never stall Core 0 HTTP/Wi-Fi/UI tasks.
+    async fn wait_ready_async(&mut self, timeout_ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut chunk = [0xFFu8; 32];
+        let mut fast = 0u8;
+        loop {
+            chunk.fill(0xFF);
+            if self.spi.transfer(&mut chunk).is_ok() && chunk.contains(&0xFF) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if fast < 8 {
+                fast += 1;
+            } else {
+                Timer::after(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    async fn write_sector_async(&mut self, lba: u32, buf: &[u8; 512]) -> bool {
+        let addr = if self.sdhc { lba } else { lba.saturating_mul(512) };
+        if self.send_cmd(24, addr, 0xFF) != 0x00 {
+            self.deselect();
+            return false;
+        }
+        let _ = self.xfer(0xFF);
+        let _ = self.xfer(0xFE);
+        if self.spi.write(buf).is_err() {
+            self.deselect();
+            return false;
+        }
+        let _ = self.xfer(0xFF);
+        let _ = self.xfer(0xFF);
+        let resp = self.xfer(0xFF);
+        let ok = (resp & 0x1F) == 0x05 && self.wait_ready_async(300).await;
         self.deselect();
         ok
     }
@@ -838,7 +880,7 @@ impl Fat32Log {
             }
             let take = data.len().min(512 - off_in_sec);
             buf[off_in_sec..off_in_sec + take].copy_from_slice(&data[..take]);
-            if !sd.write_sector(lba, buf) {
+            if !sd.write_sector_async(lba, buf).await {
                 return false;
             }
             self.file_size = self.file_size.saturating_add(take as u32);
@@ -848,7 +890,7 @@ impl Fat32Log {
             return false;
         }
         buf[self.dir_off + 28..self.dir_off + 32].copy_from_slice(&self.file_size.to_le_bytes());
-        sd.write_sector(self.dir_lba, buf)
+        sd.write_sector_async(self.dir_lba, buf).await
     }
 }
 

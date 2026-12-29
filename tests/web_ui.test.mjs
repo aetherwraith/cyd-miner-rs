@@ -53,6 +53,7 @@ function loadIndexHelpers() {
     extract(/function fmtHHMM[^\n]+/),
     extract(/function normVer[^\n]+/),
     extract(/function parseAppDesc\([^)]*\)\{[\s\S]*?\n\}/),
+    extract(/const SHA_K=[^\n]+/),
     extract(/function sha256Bytes\([^)]*\)\{[\s\S]*?\n\}/),
     extract(/function sha256Hex[^\n]+/),
     extract(/function checkWallet\(\)\{[\s\S]*?\n\}/),
@@ -88,9 +89,10 @@ test("dynamic SHA-256 matches Node crypto across NIST & boundary lengths", () =>
     assert.equal(sha256Hex(buf), expected);
   }
   // Verify update.html dynamic SHA-256 matches too
+  const updKMatch = updateScript.match(/const SHA_K=[^\n]+/);
   const updMatch = updateScript.match(/function sha256Hex\(u8\)\{[\s\S]*?\n\}/);
-  assert.ok(updMatch, "update.html sha256Hex found");
-  const updSha = new Function(updMatch[0] + "\nreturn sha256Hex;")();
+  assert.ok(updKMatch && updMatch, "update.html sha256Hex + SHA_K found");
+  const updSha = new Function(updKMatch[0] + "\n" + updMatch[0] + "\nreturn sha256Hex;")();
   for (const buf of inputs) {
     const expected = crypto.createHash("sha256").update(buf).digest("hex");
     assert.equal(updSha(buf), expected);
@@ -374,4 +376,19 @@ test("v1.5.0 VM behavioral tests: applyTel (ENS160/BME688/INA226), openDiag inci
   goodBin.set(new TextEncoder().encode("1.5.0"), 48);
   goodBin.set(new TextEncoder().encode("cyd-miner-rs"), 80);
   assert.deepEqual(validateEsp32Bin(goodBin), { version: "1.5.0", project: "cyd-miner-rs" });
+});
+
+test("v1.6.0 UI wiring: eco_mode, mqtt_tls_pin, fleetRollbackAll, hoisted SHA_K & Wi-Fi lock/ch", () => {
+  for (const needle of [
+    "f_eco",
+    "eco_mode",
+    "f_mqtp",
+    "mqtt_tls_pin",
+    "fleetRollbackAll",
+    "const SHA_K=",
+    "dBm",
+  ]) {
+    assert.ok(indexHtml.includes(needle), `index.html missing ${needle}`);
+  }
+  assert.ok(updateHtml.includes("const SHA_K="), "update.html missing hoisted SHA_K");
 });

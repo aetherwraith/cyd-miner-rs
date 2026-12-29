@@ -14,6 +14,7 @@ pub mod logs;
 pub mod mdns;
 pub mod migrate;
 pub mod mqtt;
+pub mod mqtt_ha;
 pub mod net_util;
 pub mod ota;
 pub mod sdlog;

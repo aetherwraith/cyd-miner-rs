@@ -529,6 +529,7 @@ where
 
         let mut last_meta = meta;
         let mut last_ip = ip;
+        let mut last_mcast_reply: Option<embassy_time::Instant> = None;
         loop {
             if !stack.is_link_up() {
                 break;
@@ -616,6 +617,16 @@ where
                         };
                         let legacy_q = (q_len > 0).then_some(&q_copy[..q_len]);
                         let dst = if legacy || qm.unicast { Some(ep) } else { None };
+                        // RFC 6762 §6: throttle multicast replies to at most once per second.
+                        if dst.is_none() {
+                            let now = embassy_time::Instant::now();
+                            if last_mcast_reply
+                                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+                            {
+                                continue;
+                            }
+                            last_mcast_reply = Some(now);
+                        }
                         // RFC 6762 §6.7: legacy unicast replies MUST cap TTL <= 10s and omit cache-flush.
                         let ttl = if legacy { 10 } else { 120 };
                         send_mdns_records(

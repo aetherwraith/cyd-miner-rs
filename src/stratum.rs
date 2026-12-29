@@ -4,7 +4,7 @@ use crate::sha256_miner::{Sha256State, sha256, sha256d};
 use core::fmt::Write;
 use heapless::{String, Vec};
 
-pub const MAX_MERKLE_BRANCHES: usize = 16;
+pub const MAX_MERKLE_BRANCHES: usize = 20;
 
 /// Parse an optional Stratum URI scheme prefix (`stratum+ssl://`, `stratum+tls://`, `tls://`,
 /// `ssl://`, `stratum+tcp://`, `tcp://`), returning `(clean_host, use_tls)`.
@@ -130,6 +130,8 @@ pub enum StratumEvent {
     SetDifficulty(f64),
     Notify(alloc::boxed::Box<StratumJob>),
     Ping { id: Option<u32> },
+    GetVersion { id: Option<u32> },
+    ShowMessage(String<96>),
     Reconnect { host: Option<String<64>>, port: Option<u16>, wait_s: u32 },
     Unknown,
 }
@@ -234,6 +236,24 @@ pub fn format_pong(id: Option<u32>, out: &mut String<384>) {
         let _ = writeln!(out, "{{\"id\":{},\"result\":\"pong\",\"error\":null}}", i);
     } else {
         let _ = out.push_str("{\"id\":null,\"result\":\"pong\",\"error\":null}\n");
+    }
+}
+
+pub fn format_version_reply(id: Option<u32>, out: &mut String<384>) {
+    out.clear();
+    if let Some(i) = id {
+        let _ = writeln!(
+            out,
+            "{{\"id\":{},\"result\":\"cyd-miner-rs/{}\",\"error\":null}}",
+            i,
+            env!("CARGO_PKG_VERSION")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{{\"id\":null,\"result\":\"cyd-miner-rs/{}\",\"error\":null}}",
+            env!("CARGO_PKG_VERSION")
+        );
     }
 }
 
@@ -351,6 +371,21 @@ pub fn parse_line(line: &str, conf_id: u32, sub_id: u32) -> StratumEvent {
                         let clean = m_hex.trim_start_matches("0x").trim_start_matches("0X");
                         let mask = u32::from_str_radix(clean, 16).unwrap_or(0) & 0x1FFF_E000;
                         return StratumEvent::SetVersionMask(mask);
+                    }
+                }
+            }
+            "client.get_version" => {
+                return StratumEvent::GetVersion {
+                    id: crate::json_u32(trimmed, &["id"]),
+                };
+            }
+            "client.show_message" => {
+                if let Some(params) = find_array_after(trimmed, "params") {
+                    let mut cur = params.strip_prefix('[').unwrap_or("").trim_ascii_start();
+                    if cur.starts_with('"')
+                        && let Some(msg) = next_quoted_str(&mut cur)
+                    {
+                        return StratumEvent::ShowMessage(crate::hstr(msg));
                     }
                 }
             }

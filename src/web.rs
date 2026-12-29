@@ -190,6 +190,9 @@ pub struct WebTelemetry {
     pub ota_state: &'static str,
     pub ota_error: String<48>,
     pub sha256_required: bool,
+    pub eco_mode: bool,
+    pub psu_sag: bool,
+    pub active_tab: &'static str,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -343,8 +346,8 @@ pub fn format_probe_json(t: &WebTelemetry, out: &mut dyn Write) {
     let _ = write_json_str(out, t.reset_reason);
     let _ = write!(
         out,
-        ",\"mining_enabled\":{},\"mine_window_paused\":{},\"has_env\":{}",
-        t.mining_enabled, t.mine_window_paused, t.env.connected
+        ",\"mining_enabled\":{},\"mine_window_paused\":{},\"eco_mode\":{},\"psu_sag\":{},\"has_env\":{}",
+        t.mining_enabled, t.mine_window_paused, t.eco_mode, t.psu_sag, t.env.connected
     );
     if t.env.connected {
         let _ = write!(
@@ -429,10 +432,13 @@ fn append_status_json(t: &WebTelemetry, out: &mut dyn Write) {
     let _ = write_json_str(out, t.coin);
     let _ = write!(
         out,
-        ",\"accent\":\"#{:06x}\",\"mining_enabled\":{},\"mine_window_paused\":{},\"use_fahrenheit\":{},\"hw_stalls\":{},\"pool_reconnects\":{},\"wifi_reconnects\":{},\"last_job_age_s\":{},\"last_crash\":",
+        ",\"accent\":\"#{:06x}\",\"mining_enabled\":{},\"mine_window_paused\":{},\"eco_mode\":{},\"psu_sag\":{},\"active_tab\":\"{}\",\"use_fahrenheit\":{},\"hw_stalls\":{},\"pool_reconnects\":{},\"wifi_reconnects\":{},\"last_job_age_s\":{},\"last_crash\":",
         t.accent_rgb & 0x00FF_FFFF,
         t.mining_enabled,
         t.mine_window_paused,
+        t.eco_mode,
+        t.psu_sag,
+        t.active_tab,
         t.use_fahrenheit,
         t.hw_stalls,
         t.pool_reconnects,
@@ -1045,7 +1051,7 @@ async fn probe_pool_stratum(
     };
 
     async fn exchange_probe(
-        io: &mut crate::https::HttpStream<'_, '_>,
+        io: &mut crate::https::HttpStream<'_, '_, '_>,
         req: &PoolTestReq,
         res: &mut PoolProbeRes,
     ) {
@@ -1111,8 +1117,11 @@ async fn probe_pool_stratum(
     if use_tls {
         let _tls_act = crate::TlsActiveGuard::enter();
         let (mut tls_rx, mut tls_tx) = crate::https::alloc_tls_bufs().ok_or("low heap for tls")?;
+        let (rx_raw, tx_raw) = tsock.split();
+        let rx_cell = core::cell::RefCell::new(rx_raw);
+        let tx_cell = core::cell::RefCell::new(tx_raw);
         let tls = crate::https::open_tls_io_pinned(
-            tsock,
+            crate::https::SplitTcp::new(&rx_cell, &tx_cell),
             dial_host,
             &mut tls_rx,
             &mut tls_tx,
@@ -1123,9 +1132,7 @@ async fn probe_pool_stratum(
         let mut clean = crate::https::CleanTls(tls);
         let mut stream = crate::https::HttpStream::Tls(&mut clean);
         exchange_probe(&mut stream, &req, &mut res).await;
-        match clean.0.close().await {
-            Ok(mut s) | Err((mut s, _)) => s.abort(),
-        }
+        let _ = clean.0.close().await;
     } else {
         let mut stream = crate::https::HttpStream::Tcp(&mut tsock);
         exchange_probe(&mut stream, &req, &mut res).await;
@@ -1327,17 +1334,9 @@ async fn write_http_response_inner(
         let _ = write!(hdr, "Access-Control-Allow-Origin: {}\r\n", orig);
     }
     let _ = hdr.push_str("Connection: close\r\n\r\n");
-    if send_body && hdr.len() + body.len() <= 512 {
-        let mut frame = [0u8; 512];
-        let hlen = hdr.len();
-        frame[..hlen].copy_from_slice(hdr.as_bytes());
-        frame[hlen..hlen + body.len()].copy_from_slice(body);
-        let _ = sock.write_all(&frame[..hlen + body.len()]).await;
-    } else {
-        let _ = sock.write_all(hdr.as_bytes()).await;
-        if send_body {
-            let _ = sock.write_all(body).await;
-        }
+    let _ = sock.write_all(hdr.as_bytes()).await;
+    if send_body {
+        let _ = sock.write_all(body).await;
     }
     let _ = sock.flush().await;
 }
@@ -3081,6 +3080,11 @@ where
                             };
                             let mut sse_rx = [0u8; 64];
                             'sse: loop {
+                                // Free SSE socket & 3.2 KB io_buf immediately when OTA starts (+9.6 KB heap margin).
+                                if get_ota_progress().is_some() {
+                                    clean_close = true;
+                                    break 'sse;
+                                }
                                 // Single telemetry snapshot -> single SSE frame write + flush.
                                 // Sync baselines downward on /api/stats/reset so share/block alerts keep firing.
                                 let (n, overflowed, next_ok, next_blk) = {

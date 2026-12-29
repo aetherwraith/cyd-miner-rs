@@ -82,7 +82,7 @@ const HELP_TEXT: &str = concat!(
     "  set led <off|status|steady> [br] | set templimit <0-95> | set tempoffset <-30..30>\n",
     "  set mqtt <host> <port> [topic] | set mqtt off | set auth <pass|on|off>\n",
     "  set chainurl <http://host[:port]|off> | set localchain <on|off> | set alerturl <url|off>\n",
-    "  set otasha <on|off> | set otahmac <key|off> | set tlspin <64hex|off>"
+    "  set otasha <on|off> | set otahmac <key|off> | set tlspin <64hex|off> | set mqtt_tlspin <64hex|off> | set eco <on|off>"
 );
 
 fn is_printable_ascii_host(s: &str) -> bool {
@@ -139,7 +139,7 @@ fn print_diag(st: &CliStatus) {
         crate::sdlog::SD_ROWS_WRITTEN.load(Ordering::Relaxed),
         crate::sdlog::SD_FILE_BYTES.load(Ordering::Relaxed)
     ));
-    let mut inc_s: heapless::String<384> = heapless::String::new();
+    let mut inc_s: heapless::String<768> = heapless::String::new();
     crate::logs::write_incidents_json(&mut inc_s);
     say_fmt(format_args!("Incidents: {}", inc_s));
 }
@@ -742,6 +742,7 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     } else if parsed_sd.is_err() {
                         say("ERR: invalid backup suggest_diff");
                     } else if let Some(port) = port_s.parse::<u16>().ok().filter(|&p| p > 0) {
+                        let host_changed = cfg.backup_pool_host.as_str() != host;
                         cfg.backup_pool_host = crate::hstr(host);
                         cfg.backup_pool_port = port;
                         if let Some(u) = user_opt {
@@ -753,6 +754,9 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                         }
                         if let Some(pw) = pw_opt {
                             cfg.backup_pool_pw = crate::hstr(pw);
+                        } else if host_changed {
+                            // Never leak prior backup pool's password to a different host.
+                            cfg.backup_pool_pw = crate::hstr("x");
                         }
                         if let Ok(Some(sd)) = parsed_sd {
                             cfg.backup_suggest_diff = sd;
@@ -1084,7 +1088,8 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                 Some(v) if v.eq_ignore_ascii_case("off") => {
                     cfg.tls_pin.clear();
                     fx.config_dirty = true;
-                    say("OK: TLS certificate pinning disabled");
+                    fx.pool_reconnect = true;
+                    say("OK: Pool TLS certificate pinning disabled");
                 }
                 Some(h) => {
                     let clean = h.trim_ascii();
@@ -1095,12 +1100,46 @@ pub fn handle_cli_line(line: &str, cfg: &mut MinerConfig, st: &CliStatus) -> Cli
                     if crate::ota::parse_sha256_hex(clean).is_some() && stripped.len() == 64 {
                         cfg.tls_pin = crate::hstr(stripped);
                         fx.config_dirty = true;
-                        say("OK: TLS SHA-256 certificate pin configured");
+                        fx.pool_reconnect = true;
+                        say("OK: Pool TLS SHA-256 certificate/SPKI pin configured");
                     } else {
                         say("ERR: usage: set tlspin <64-hex-sha256|off>");
                     }
                 }
                 None => say("ERR: usage: set tlspin <64-hex-sha256|off>"),
+            },
+            Some("mqtt_tlspin") => match next_arg() {
+                Some(v) if v.eq_ignore_ascii_case("off") => {
+                    cfg.mqtt_tls_pin.clear();
+                    fx.config_dirty = true;
+                    say("OK: MQTT TLS certificate pinning disabled");
+                }
+                Some(h) => {
+                    let clean = h.trim_ascii();
+                    let stripped = clean
+                        .strip_prefix("0x")
+                        .or_else(|| clean.strip_prefix("0X"))
+                        .unwrap_or(clean);
+                    if crate::ota::parse_sha256_hex(clean).is_some() && stripped.len() == 64 {
+                        cfg.mqtt_tls_pin = crate::hstr(stripped);
+                        fx.config_dirty = true;
+                        say("OK: MQTT TLS SHA-256 certificate/SPKI pin configured");
+                    } else {
+                        say("ERR: usage: set mqtt_tlspin <64-hex-sha256|off>");
+                    }
+                }
+                None => say("ERR: usage: set mqtt_tlspin <64-hex-sha256|off>"),
+            },
+            Some("eco") => match next_arg().and_then(parse_bool_flag) {
+                Some(on) => {
+                    cfg.eco_mode = on;
+                    fx.config_dirty = true;
+                    say_fmt(format_args!(
+                        "OK: eco_mode={} (HW-only mining + Wi-Fi modem sleep)",
+                        on
+                    ));
+                }
+                None => say("ERR: usage: set eco <on|off>"),
             },
             Some("auth") => {
                 if let Some(v) = next_arg() {

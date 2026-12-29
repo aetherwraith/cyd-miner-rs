@@ -13,8 +13,8 @@ use esp_hal::time::{Duration as HalDuration, Rate};
 
 #[inline(always)]
 fn pace_half_clock() {
-    // ~240 MHz CPU: ~60 NOP cycles keeps XPT2046 DCLK <= 2 MHz under -Os.
-    for _ in 0..60 {
+    // ~240 MHz CPU: ~18 NOP cycles keeps XPT2046 DCLK ~1.8 MHz (within 2.0-2.5 MHz spec, ~3.3x faster).
+    for _ in 0..18 {
         unsafe { core::arch::asm!("nop", options(nomem, nostack, preserves_flags)) };
     }
 }
@@ -67,13 +67,14 @@ impl<'d> TouchXpt2046<'d> {
         (((hi & 0x7F) << 8) | lo) >> 3
     }
 
-    fn sample_inner(&mut self) -> Option<(u16, u16)> {
+    fn sample_inner(&mut self, power_down: bool) -> Option<(u16, u16)> {
         let z1 = self.read_channel(0xB1);
         if z1 < 100 {
             return None;
         }
         let x_raw = self.read_channel(0xD1);
-        let y_raw = self.read_channel(0x91);
+        // Fold PD0=0 (`0x90`) into the final sample to re-enable PENIRQ without an extra dummy transfer.
+        let y_raw = self.read_channel(if power_down { 0x90 } else { 0x91 });
         if x_raw == 0 || x_raw >= 4095 || y_raw == 0 || y_raw >= 4095 {
             return None;
         }
@@ -86,15 +87,18 @@ impl<'d> TouchXpt2046<'d> {
         }
         self.cs.set_low();
         let res = (|| {
-            let s0 = self.sample_inner()?;
-            let s1 = self.sample_inner()?;
-            let s2 = self.sample_inner()?;
+            let s0 = self.sample_inner(false)?;
+            let s1 = self.sample_inner(false)?;
+            let s2 = self.sample_inner(true)?;
             Some((
                 median3(s0.0 as i32, s1.0 as i32, s2.0 as i32) as u16,
                 median3(s0.1 as i32, s1.1 as i32, s2.1 as i32) as u16,
             ))
         })();
-        let _ = self.read_channel(0x80);
+        if res.is_none() {
+            // Early-return path skipped `0x90`; re-enable PENIRQ cleanly.
+            let _ = self.read_channel(0x80);
+        }
         self.cs.set_high();
         res
     }
@@ -187,26 +191,30 @@ impl<'d> CydTouch<'d> {
             .with_frequency(Rate::from_khz(400))
             .with_software_timeout(SoftwareTimeout::Transaction(HalDuration::from_millis(10)));
 
-        let detected_cid = {
+        // Single I2C1 init (no drop/re-init SDA/SCL glitch) with 1 wakeup retry for sleepy CST820 dies.
+        let mut i2c_opt = I2c::new(i2c1.reborrow(), i2c_cfg)
+            .ok()
+            .map(|b| b.with_sda(cs_sda.reborrow()).with_scl(mosi_scl.reborrow()));
+        let mut detected_cid = None;
+        if let Some(ref mut probe) = i2c_opt {
             let mut cid = [0u8; 1];
-            if let Ok(mut probe) = I2c::new(i2c1.reborrow(), i2c_cfg) {
-                probe = probe.with_sda(cs_sda.reborrow()).with_scl(mosi_scl.reborrow());
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    delay.delay_millis(15);
+                }
                 if probe
                     .write_read(TouchCst820::ADDR, &[0xA7], &mut cid)
                     .is_ok()
                     && matches!(cid[0], 0xB4..=0xB7)
                 {
-                    // Disable auto-sleep (`0xFE = 0x01`) and configure touch IRQ mode (`0xFA = 0x70`)
                     let _ = probe.write(TouchCst820::ADDR, &[0xFE, 0x01]);
                     let _ = probe.write(TouchCst820::ADDR, &[0xFA, 0x70]);
-                    Some(cid[0])
-                } else {
-                    None
+                    detected_cid = Some(cid[0]);
+                    break;
                 }
-            } else {
-                None
             }
-        };
+        }
+        drop(i2c_opt);
 
         if let Some(chip_id) = detected_cid
             && let Ok(i2c) = I2c::new(i2c1, i2c_cfg)

@@ -72,8 +72,9 @@ function validateEsp32Bin(buf){
   const str=(o,n)=>{let e=o;while(e<o+n&&buf[e]!==0)e++;return td.decode(buf.subarray(o,e)).trim();};
   return {version:str(48,32),project:str(80,32)};
 }
+const SHA_K=(()=>{const K=[];for(let p=2;K.length<64;p++){let ok=1;for(let d=2;d*d<=p;d++)if(p%d===0){ok=0;break;}if(ok)K.push(((Math.cbrt(p)%1)*4294967296)|0);}return K;})();
 function sha256Hex(u8){
-  const K=[];for(let p=2;K.length<64;p++){let ok=1;for(let d=2;d*d<=p;d++)if(p%d===0){ok=0;break;}if(ok)K.push(((Math.cbrt(p)%1)*4294967296)|0);}
+  const K=SHA_K;
   let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
   const l=u8.length,pl=(((l+9)+63)>>6)<<6,b=new Uint8Array(pl);
   b.set(u8);b[l]=0x80;const dv=new DataView(b.buffer);dv.setUint32(pl-8,Math.floor(l/536870912),false);dv.setUint32(pl-4,(l<<3)>>>0,false);

@@ -1594,15 +1594,15 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
         Some((i2c_init, pr_init.sensor));
     let (kind, addr) = active.as_ref().unwrap().1.kind_and_addr();
     info!(
-        "Env sensor detected: {} at 0x{:02X} ({}kHz, SDA=GPIO{}, SCL=GPIO{}, lux={:?}, ens={:?}, pwr={:?})",
+        "Env sensor detected: {} at 0x{:02X} ({}kHz, SDA=GPIO{}, SCL=GPIO{}, lux=0x{:02X}, ens=0x{:02X}, pwr={})",
         kind.as_str(),
         addr,
         bus_khz,
         sda_pin,
         scl_pin,
-        lux_addr,
-        ens_addr,
-        power_dev
+        lux_addr.unwrap_or(0),
+        ens_addr.unwrap_or(0),
+        power_dev.map_or("none", |p| if p.is_226 { "INA226" } else { "INA219" })
     );
     let record_addrs = |primary_a: u8, la: Option<u8>, ea: Option<u8>, pw: Option<PowerSensor>| {
         let mut addrs = [0u8; 16];
@@ -1751,15 +1751,15 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                 ENV_I2C_KHZ.store(bus_khz, Ordering::Release);
                 let (nk, na) = pr.sensor.kind_and_addr();
                 info!(
-                    "Env sensor reconnected: {} at 0x{:02X} ({}kHz, SDA=GPIO{}, SCL=GPIO{}, lux={:?}, ens={:?}, pwr={:?})",
+                    "Env sensor reconnected: {} at 0x{:02X} ({}kHz, SDA=GPIO{}, SCL=GPIO{}, lux=0x{:02X}, ens=0x{:02X}, pwr={})",
                     nk.as_str(),
                     na,
                     bus_khz,
                     new_sda,
                     new_scl,
-                    pr.lux_addr,
-                    pr.ens_addr,
-                    pr.power_dev
+                    pr.lux_addr.unwrap_or(0),
+                    pr.ens_addr.unwrap_or(0),
+                    pr.power_dev.map_or("none", |p| if p.is_226 { "INA226" } else { "INA219" })
                 );
                 record_addrs(na, pr.lux_addr, pr.ens_addr, pr.power_dev);
                 lux_addr = pr.lux_addr;
@@ -2397,11 +2397,22 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                     rtc_dirty = true;
                 }
             }
-            // Record 30-minute sparkline samples (48 × 30m = 24h window)
-            if snap.sensor.has_temp() || snap.sensor.has_pressure() {
+            // Record 30-minute sparkline samples (48 × 30m = 24h window).
+            // Capability-adaptive: when no barometer is attached, reuse `press_24h` (0 extra RAM!)
+            // for CO2 ppm (SCD4x/ENS160) or Power mW (INA219/INA226).
+            let aux24: u16 = if snap.sensor.has_pressure() {
+                p10
+            } else if snap.has_co2_reading() {
+                snap.co2_ppm
+            } else if snap.has_power {
+                (snap.power_w * 1000.0 + 0.5).clamp(0.0, 65535.0) as u16
+            } else {
+                0
+            };
+            if snap.sensor.has_temp() || snap.sensor.has_pressure() || snap.has_co2_reading() || snap.has_power {
                 if hist.spark_count == 0 {
                     hist.temp_24h[0] = t10;
-                    hist.press_24h[0] = p10;
+                    hist.press_24h[0] = aux24;
                     hist.spark_count = 1;
                     hist.spark_idx = 1;
                     last_spark_sample = Instant::now();
@@ -2410,7 +2421,7 @@ async fn run_env_active_loop<C, T, P, F, Q, R>(
                     last_spark_sample = Instant::now();
                     let idx = (hist.spark_idx as usize) % 48;
                     hist.temp_24h[idx] = t10;
-                    hist.press_24h[idx] = p10;
+                    hist.press_24h[idx] = aux24;
                     hist.spark_idx = ((idx + 1) % 48) as u8;
                     if hist.spark_count < 48 {
                         hist.spark_count += 1;

@@ -11,8 +11,11 @@ use heapless::String;
 
 pub const CONFIG_FLASH_OFFSET: u32 = 0x3F_0000;
 pub const CONFIG_FLASH_OFFSET_B: u32 = 0x3F_1000;
+/// Full 64 KB `config` partition (`0x3F0000..0x400000`) rotated across 16 × 4 KB sectors (8× flash endurance).
+const CONFIG_RING_SLOTS: u8 = 16;
 const MAGIC_V1: [u8; 4] = *b"CYDR";
 const MAGIC_V2: [u8; 4] = *b"CYD2";
+const MAGIC_V3: [u8; 4] = *b"CYD3"; // Header (ver+len+seq) included in CRC32 alongside JSON payload
 const SCHEMA_VERSION: u16 = 1;
 const SECTOR_SIZE: usize = 4096;
 const CONFIG_BUF_WORDS: usize = 1024; // Full 4096 B flash sector (4080 B JSON payload capacity)
@@ -130,6 +133,8 @@ pub struct MinerConfig {
     pub co2_alert_ppm: u16,
     pub mold_alert: bool,
     pub tls_pin: String<64>,
+    pub mqtt_tls_pin: String<64>,
+    pub eco_mode: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -229,6 +234,8 @@ impl Default for MinerConfig {
             co2_alert_ppm: 0,
             mold_alert: false,
             tls_pin: String::new(),
+            mqtt_tls_pin: String::new(),
+            eco_mode: false,
         }
     }
 }
@@ -366,11 +373,8 @@ impl MinerConfig {
     }
 
     pub fn active_flash_offset() -> u32 {
-        if ACTIVE_SLOT.load(Ordering::Relaxed) == 0 {
-            CONFIG_FLASH_OFFSET
-        } else {
-            CONFIG_FLASH_OFFSET_B
-        }
+        let slot = ACTIVE_SLOT.load(Ordering::Relaxed) % CONFIG_RING_SLOTS;
+        CONFIG_FLASH_OFFSET + (slot as u32) * (SECTOR_SIZE as u32)
     }
 
     /// Optional Web/API password when `auth_enabled` is true and a non-empty password is set.
@@ -1122,6 +1126,28 @@ impl MinerConfig {
                         res.any = true;
                     }
                 }
+                "mqtt_tls_pin" | "mqttTlsPin" => {
+                    let v = unescape_json_into(raw, &mut sbuf, 66, strict)?.trim_ascii();
+                    let clean = v
+                        .strip_prefix("0x")
+                        .or_else(|| v.strip_prefix("0X"))
+                        .unwrap_or(v);
+                    if !clean.is_empty() && crate::stratum::hex_to_bytes(clean, &mut [0u8; 32]) != Ok(32)
+                    {
+                        if strict {
+                            return Err("mqtt_tls_pin must be empty or 64 hex chars (SHA-256)");
+                        }
+                    } else if set_str_bounded(&mut self.mqtt_tls_pin, clean) {
+                        res.any = true;
+                    }
+                }
+                "eco_mode" | "ecoMode" => {
+                    let v = json_val_bool(raw)?;
+                    if self.eco_mode != v {
+                        self.eco_mode = v;
+                        res.any = true;
+                    }
+                }
                 "dac_chime" | "dacChime" => {
                     let v = json_val_bool(raw)?;
                     if self.dac_chime != v {
@@ -1252,6 +1278,10 @@ impl MinerConfig {
         let tp = self.tls_pin.trim_ascii();
         if !tp.is_empty() && crate::stratum::hex_to_bytes(tp, &mut [0u8; 32]) != Ok(32) {
             return Err("tls_pin must be empty or 64 hex chars (SHA-256)");
+        }
+        let mtp = self.mqtt_tls_pin.trim_ascii();
+        if !mtp.is_empty() && crate::stratum::hex_to_bytes(mtp, &mut [0u8; 32]) != Ok(32) {
+            return Err("mqtt_tls_pin must be empty or 64 hex chars (SHA-256)");
         }
         if self.pool_port == 0 {
             return Err("pool_port must be 1..=65535");
@@ -1493,6 +1523,8 @@ impl MinerConfig {
         w_str(out, false, "ntp_host", &self.ntp_host)?;
         w_str(out, false, "ota_hmac_key", mask_or(masked_web, &self.ota_hmac_key))?;
         w_str(out, false, "tls_pin", &self.tls_pin)?;
+        w_str(out, false, "mqtt_tls_pin", &self.mqtt_tls_pin)?;
+        write!(out, ",\"eco_mode\":{}", self.eco_mode)?;
         if !masked_web {
             let bd = if self.best_diff.is_finite()
                 && self.best_diff >= 0.0
@@ -1517,9 +1549,18 @@ impl MinerConfig {
         if k.is_empty() { None } else { Some(k) }
     }
 
-    /// Active optional SHA-256 TLS leaf-certificate pin (`None` if empty/invalid).
+    /// Active optional SHA-256 TLS leaf-certificate/SPKI pin for Stratum pools (`None` if empty).
     pub fn active_tls_pin(&self) -> Option<[u8; 32]> {
-        let p = self.tls_pin.trim_ascii();
+        Self::parse_pin_hex(self.tls_pin.as_str())
+    }
+
+    /// Active optional SHA-256 TLS leaf-certificate/SPKI pin for `mqtts://` (`None` if empty).
+    pub fn active_mqtt_tls_pin(&self) -> Option<[u8; 32]> {
+        Self::parse_pin_hex(self.mqtt_tls_pin.as_str())
+    }
+
+    fn parse_pin_hex(raw: &str) -> Option<[u8; 32]> {
+        let p = raw.trim_ascii();
         if p.is_empty() {
             return None;
         }
@@ -1638,8 +1679,8 @@ pub(crate) fn json_val_u16_4(raw: &str) -> Result<[u16; 4], &'static str> {
     }
 }
 
-/// Fast 12-byte slot header probe returning `(seq, hdr_len, payload_len)`.
-fn read_slot_header(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32, usize, usize)> {
+/// Fast 12-byte slot header probe returning `(seq, hdr_len, payload_len, crc_covers_hdr)`.
+fn read_slot_header(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32, usize, usize, bool)> {
     let mut w = [0u32; 3];
     if flash.read(offset, &mut w).is_err() {
         return None;
@@ -1648,10 +1689,12 @@ fn read_slot_header(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32
     for (dst, &val) in hdr.as_chunks_mut::<4>().0.iter_mut().zip(w.iter()) {
         *dst = val.to_le_bytes();
     }
-    let (seq, hdr_len) = if hdr[0..4] == MAGIC_V2 {
-        (u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 12usize)
+    let (seq, hdr_len, crc_hdr) = if hdr[0..4] == MAGIC_V3 {
+        (u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 12usize, true)
+    } else if hdr[0..4] == MAGIC_V2 {
+        (u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 12usize, false)
     } else if hdr[0..4] == MAGIC_V1 {
-        (1u32, 8usize)
+        (1u32, 8usize, false)
     } else {
         return None;
     };
@@ -1661,7 +1704,7 @@ fn read_slot_header(flash: &mut Flash<'_, Blocking>, offset: u32) -> Option<(u32
     if ver != SCHEMA_VERSION || len == 0 || total_bytes > CONFIG_BUF_BYTES {
         return None;
     }
-    Some((seq, hdr_len, len))
+    Some((seq, hdr_len, len, crc_hdr))
 }
 
 /// Read and verify header + CRC32 + UTF-8 payload of a config flash slot into `words`.
@@ -1670,7 +1713,7 @@ fn read_verified_slot<'a>(
     offset: u32,
     words: &'a mut [u32; CONFIG_BUF_WORDS],
 ) -> Option<(u32, &'a str)> {
-    let (seq, hdr_len, len) = read_slot_header(flash, offset)?;
+    let (seq, hdr_len, len, crc_hdr) = read_slot_header(flash, offset)?;
     let total_bytes = hdr_len + len + 4;
     let total_words = total_bytes.div_ceil(4);
     if flash.read(offset, &mut words[..total_words]).is_err() {
@@ -1678,13 +1721,14 @@ fn read_verified_slot<'a>(
     }
     let buf = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, total_bytes) };
     let payload = &buf[hdr_len..hdr_len + len];
+    let crc_slice = if crc_hdr { &buf[4..hdr_len + len] } else { payload };
     let stored_crc = u32::from_le_bytes([
         buf[hdr_len + len],
         buf[hdr_len + len + 1],
         buf[hdr_len + len + 2],
         buf[hdr_len + len + 3],
     ]);
-    if crc32(payload) != stored_crc {
+    if crc32(crc_slice) != stored_crc {
         return None;
     }
     let s = core::str::from_utf8(payload).ok()?;
@@ -1699,21 +1743,31 @@ pub fn is_valid_wifi_pw(pw: &str) -> bool {
 #[inline(never)]
 pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
     {
-        // Peek 12-byte headers first so the winning slot is read & CRC-verified only once.
-        let hdr_a = read_slot_header(flash, CONFIG_FLASH_OFFSET).map(|(s, _, _)| s);
-        let hdr_b = read_slot_header(flash, CONFIG_FLASH_OFFSET_B).map(|(s, _, _)| s);
-        let order: [(u8, u32); 2] = match (hdr_a, hdr_b) {
-            (Some(sa), Some(sb)) if (sb.wrapping_sub(sa) as i32) >= 0 => {
-                [(1, CONFIG_FLASH_OFFSET_B), (0, CONFIG_FLASH_OFFSET)]
+        // Peek 12-byte headers across all 16 wear-leveled config slots (0x3F0000..0x400000),
+        // then verify valid candidates newest-first (wrapping-safe seq order).
+        let mut cands: [(u8, u32); CONFIG_RING_SLOTS as usize] = [(0, 0); CONFIG_RING_SLOTS as usize];
+        let mut n_cands = 0usize;
+        for slot in 0..CONFIG_RING_SLOTS {
+            let off = CONFIG_FLASH_OFFSET + (slot as u32) * (SECTOR_SIZE as u32);
+            if let Some((seq, _, _, _)) = read_slot_header(flash, off) {
+                cands[n_cands] = (slot, seq);
+                n_cands += 1;
             }
-            (None, Some(_)) => [(1, CONFIG_FLASH_OFFSET_B), (0, CONFIG_FLASH_OFFSET)],
-            _ => [(0, CONFIG_FLASH_OFFSET), (1, CONFIG_FLASH_OFFSET_B)],
-        };
+        }
+        // Insertion sort newest-first (n_cands <= 16).
+        for i in 1..n_cands {
+            let key = cands[i];
+            let mut j = i;
+            while j > 0 && (key.1.wrapping_sub(cands[j - 1].1) as i32) > 0 {
+                cands[j] = cands[j - 1];
+                j -= 1;
+            }
+            cands[j] = key;
+        }
         let mut words = [0u32; CONFIG_BUF_WORDS];
-        for (slot, off) in order {
-            let present = if slot == 0 { hdr_a.is_some() } else { hdr_b.is_some() };
-            if present
-                && let Some((seq, s)) = read_verified_slot(flash, off, &mut words)
+        for &(slot, _) in &cands[..n_cands] {
+            let off = CONFIG_FLASH_OFFSET + (slot as u32) * (SECTOR_SIZE as u32);
+            if let Some((seq, s)) = read_verified_slot(flash, off, &mut words)
                 && let Ok(cfg) = MinerConfig::from_json(s)
             {
                 ACTIVE_SLOT.store(slot, Ordering::Relaxed);
@@ -1723,12 +1777,12 @@ pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
         }
     }
     if let Some(cfg) = crate::migrate::try_migrate_legacy(flash) {
-        ACTIVE_SLOT.store(1, Ordering::Relaxed);
+        ACTIVE_SLOT.store(CONFIG_RING_SLOTS - 1, Ordering::Relaxed);
         NEXT_SEQ.store(1, Ordering::Relaxed);
         let _ = save_config(flash, &cfg);
         return cfg;
     }
-    ACTIVE_SLOT.store(0, Ordering::Relaxed);
+    ACTIVE_SLOT.store(CONFIG_RING_SLOTS - 1, Ordering::Relaxed);
     NEXT_SEQ.store(1, Ordering::Relaxed);
     MinerConfig::default()
 }
@@ -1736,12 +1790,8 @@ pub fn load_config(flash: &mut Flash<'_, Blocking>) -> MinerConfig {
 #[inline(never)]
 #[allow(clippy::result_unit_err)]
 pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
-    let next_slot = 1 - ACTIVE_SLOT.load(Ordering::Relaxed);
-    let offset = if next_slot == 0 {
-        CONFIG_FLASH_OFFSET
-    } else {
-        CONFIG_FLASH_OFFSET_B
-    };
+    let next_slot = (ACTIVE_SLOT.load(Ordering::Relaxed).wrapping_add(1)) % CONFIG_RING_SLOTS;
+    let offset = CONFIG_FLASH_OFFSET + (next_slot as u32) * (SECTOR_SIZE as u32);
     let seq = NEXT_SEQ.fetch_add(1, Ordering::AcqRel);
     let mut words = [0xFFFF_FFFFu32; CONFIG_BUF_WORDS];
     let write_bytes;
@@ -1749,7 +1799,7 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
         let buf = unsafe {
             core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, CONFIG_BUF_BYTES)
         };
-        buf[0..4].copy_from_slice(&MAGIC_V2);
+        buf[0..4].copy_from_slice(&MAGIC_V3);
         buf[4..6].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
         buf[8..12].copy_from_slice(&seq.to_le_bytes());
 
@@ -1759,7 +1809,8 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
             sw.len
         };
         buf[6..8].copy_from_slice(&(len as u16).to_le_bytes());
-        let sum = crc32(&buf[12..12 + len]);
+        // CRC32 covers schema version + len + seq + JSON payload (detects header corruption too).
+        let sum = crc32(&buf[4..12 + len]);
         buf[12 + len..16 + len].copy_from_slice(&sum.to_le_bytes());
         write_bytes = (16 + len).next_multiple_of(4);
     }
@@ -1769,15 +1820,14 @@ pub fn save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result
     Ok(())
 }
 
-/// Erase both alternating flash config sectors and write `cfg` into Slot 0 (`factory_reset`).
+/// Erase all 16 config ring sectors and write `cfg` into Slot 0 (`factory_reset`).
 #[allow(clippy::result_unit_err)]
 pub fn wipe_and_save_config(flash: &mut Flash<'_, Blocking>, cfg: &MinerConfig) -> Result<(), ()> {
-    unsafe {
-        flash
-            .erase(CONFIG_FLASH_OFFSET_B, CONFIG_FLASH_OFFSET_B + SECTOR_SIZE as u32)
-            .map_err(|_| ())?;
+    for slot in 1..CONFIG_RING_SLOTS {
+        let off = CONFIG_FLASH_OFFSET + (slot as u32) * (SECTOR_SIZE as u32);
+        let _ = unsafe { flash.erase(off, off + SECTOR_SIZE as u32) };
     }
-    ACTIVE_SLOT.store(1, Ordering::Relaxed);
+    ACTIVE_SLOT.store(CONFIG_RING_SLOTS - 1, Ordering::Relaxed);
     NEXT_SEQ.store(1, Ordering::Relaxed);
     save_config(flash, cfg)
 }

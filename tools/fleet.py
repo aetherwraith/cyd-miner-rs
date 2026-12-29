@@ -38,18 +38,19 @@ CAT_KEYS = {
     "disp": [
         "night_dim", "night_clock", "night_clock_color", "clock_12h",
         "night_brightness", "night_fade_mins", "night_start_mins", "night_end_mins",
-        "invert_colors", "auto_brightness", "temp_limit", "dac_chime",
+        "invert_colors", "auto_brightness", "temp_limit", "dac_chime", "eco_mode",
     ],
     "sec": [
         "chain_api_url", "local_only_chain", "alert_url", "ota_require_sha256",
-        "tls_pin", "co2_alert_ppm", "mold_alert",
+        "tls_pin", "mqtt_tls_pin", "co2_alert_ppm", "mold_alert",
     ],
 }
 
 DIFF_SKIP = {
     "hostname", "worker", "backup_worker", "static_ip", "static_gw", "static_mask",
-    "static_dns", "accent_rgb", "accent", "led_color", "touch_cal", "wifi_pw",
-    "pool_pw", "backup_pool_pw", "mqtt_pass", "auth_pass", "ota_hmac_key",
+    "static_dns", "accent_rgb", "accent", "led_color", "led_enabled", "blocks_found",
+    "shares_ok_total", "shares_rej_total", "shares_stale_total", "best_diff",
+    "touch_cal", "wifi_pw", "pool_pw", "backup_pool_pw", "mqtt_pass", "auth_pass", "ota_hmac_key",
 }
 
 GITHUB_LATEST_API = "https://api.github.com/repos/aetherwraith/cyd-miner-rs/releases/latest"
@@ -122,10 +123,24 @@ def probe_ip(ip: str, timeout: float = 1.2):
     return None
 
 
-def discover_nodes(hosts_arg: str, subnet_arg: str) -> list[dict]:
+def discover_nodes(hosts_arg: str, subnet_arg: str, seed_arg: str = "") -> list[dict]:
     if hosts_arg:
         ips = [h.strip() for h in hosts_arg.split(",") if h.strip()]
         timeout = 2.0
+    elif seed_arg:
+        # Ultra-fast <100 ms fleet discovery via a known rig's passive UDP 33339 /api/peers cache.
+        ips_set = {seed_arg.strip()}
+        try:
+            _, body = http_req(seed_arg.strip(), "/api/peers", timeout=2.0)
+            peers = json.loads(body.decode("utf-8"))
+            if isinstance(peers, list):
+                for p in peers:
+                    if isinstance(p, dict) and p.get("ip"):
+                        ips_set.add(str(p["ip"]).strip())
+        except Exception:
+            pass
+        ips = sorted(ips_set)
+        timeout = 1.5
     else:
         sub = subnet_arg if subnet_arg.endswith(".") else subnet_arg + "."
         ips = [f"{sub}{i}" for i in range(1, 255)]
@@ -257,15 +272,22 @@ def cmd_diff(nodes: list[dict], ref_ip: str, token: str, as_json: bool = False,
 def cmd_backup(nodes: list[dict], out_path: str, token: str) -> int:
     out = {"exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "nodes": {}}
     errs = 0
-    for d in nodes:
+    def fetch_one(d):
         ip = d["_ip"]
         try:
             _, body = http_req(ip, "/api/config", token=token)
-            out["nodes"][ip] = {"hostname": d.get("hostname", ip), "config": json.loads(body.decode("utf-8"))}
-            print(f"  backed up {d.get('hostname', ip)} ({ip})")
+            return ip, d.get("hostname", ip), json.loads(body.decode("utf-8")), None
         except Exception as exc:
-            errs += 1
-            print(f"  SKIP {ip}: {fmt_err(exc)}")
+            return ip, d.get("hostname", ip), None, exc
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        for ip, name, cfg, exc in ex.map(fetch_one, nodes):
+            if exc is None:
+                out["nodes"][ip] = {"hostname": name, "config": cfg}
+                print(f"  backed up {name} ({ip})")
+            else:
+                errs += 1
+                print(f"  SKIP {ip}: {fmt_err(exc)}")
     if not out["nodes"]:
         print("ERROR: 0 nodes backed up; refusing to overwrite backup file.", file=sys.stderr)
         return 1
@@ -275,7 +297,7 @@ def cmd_backup(nodes: list[dict], out_path: str, token: str) -> int:
     return 1 if errs else 0
 
 
-def cmd_restore(nodes: list[dict], in_path: str, token: str) -> int:
+def cmd_restore(nodes: list[dict], in_path: str, token: str, dry_run: bool = False) -> int:
     with open(in_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict) or not isinstance(data.get("nodes"), dict):
@@ -284,6 +306,7 @@ def cmd_restore(nodes: list[dict], in_path: str, token: str) -> int:
     by_ip = {d["_ip"]: d for d in nodes}
     ok, fails = 0, 0
     used_ips = set()
+    plan = []
     for ip, rec in data["nodes"].items():
         if not isinstance(rec, dict) or not isinstance(rec.get("config"), dict):
             print(f"  SKIP {ip} (invalid entry)")
@@ -304,14 +327,30 @@ def cmd_restore(nodes: list[dict], in_path: str, token: str) -> int:
         clean = {k: v for k, v in rec["config"].items() if v != "********"}
         if clean.get("auth_enabled") and not clean.get("auth_pass") and not node.get("auth_enabled"):
             clean.pop("auth_enabled", None)
+        plan.append((node, target_ip, clean))
+
+    if dry_run:
+        for node, target_ip, clean in plan:
+            print(f"  [DRY-RUN] would restore {len(clean)} keys -> {node.get('hostname', target_ip)} ({target_ip})")
+        return 0 if fails == 0 and plan else 1
+
+    def apply_one(item):
+        node, target_ip, clean = item
         try:
             http_req(target_ip, "/api/config", method="POST", data=json.dumps(clean).encode("utf-8"),
                      headers={"Content-Type": "application/json"}, token=token, timeout=6.0)
-            print(f"  restored {node.get('hostname', target_ip)} ({target_ip})")
-            ok += 1
+            return node, target_ip, None
         except Exception as exc:
-            fails += 1
-            print(f"  FAIL {target_ip}: {fmt_err(exc)}")
+            return node, target_ip, exc
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        for node, target_ip, exc in ex.map(apply_one, plan):
+            if exc is None:
+                print(f"  restored {node.get('hostname', target_ip)} ({target_ip})")
+                ok += 1
+            else:
+                fails += 1
+                print(f"  FAIL {target_ip}: {fmt_err(exc)}")
     print(f"Restored {ok} node(s).")
     return 0 if fails == 0 and ok > 0 else 1
 
@@ -326,7 +365,7 @@ def parse_sync_cats(cats: str) -> list[str]:
     return names
 
 
-def cmd_sync(nodes: list[dict], ref_ip: str, cats: list[str], token: str) -> int:
+def cmd_sync(nodes: list[dict], ref_ip: str, cats: list[str], token: str, dry_run: bool = False) -> int:
     try:
         _, body = http_req(ref_ip, "/api/config", token=token)
         ref_cfg = json.loads(body.decode("utf-8"))
@@ -337,19 +376,29 @@ def cmd_sync(nodes: list[dict], ref_ip: str, cats: list[str], token: str) -> int
     for c in cats:
         keys.extend(CAT_KEYS[c])
     payload = {k: ref_cfg[k] for k in keys if k in ref_cfg and ref_cfg[k] != "********"}
+    targets = [d for d in nodes if d["_ip"] != ref_ip]
+    if dry_run:
+        print(f"[DRY-RUN] would sync {len(payload)} key(s) from {ref_ip} to {len(targets)} node(s): {', '.join(sorted(payload))}")
+        return 0
     raw = json.dumps(payload).encode("utf-8")
     fails = 0
-    for d in nodes:
+    def push_one(d):
         ip = d["_ip"]
-        if ip == ref_ip:
-            continue
         try:
             http_req(ip, "/api/config", method="POST", data=raw,
                      headers={"Content-Type": "application/json"}, token=token, timeout=6.0)
-            print(f"  synced {d.get('hostname', ip)} ({ip})")
+            return d, None
         except Exception as exc:
-            fails += 1
-            print(f"  FAIL {ip}: {fmt_err(exc)}")
+            return d, exc
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        for d, exc in ex.map(push_one, targets):
+            ip = d["_ip"]
+            if exc is None:
+                print(f"  synced {d.get('hostname', ip)} ({ip})")
+            else:
+                fails += 1
+                print(f"  FAIL {ip}: {fmt_err(exc)}")
     return 1 if fails else 0
 
 
@@ -640,10 +689,168 @@ def cmd_diag(nodes: list[dict], as_json: bool = False) -> int:
     return 1 if fails else 0
 
 
-def cmd_watch(hosts_arg: str, subnet_arg: str, interval: float) -> int:
+def cmd_doctor(nodes: list[dict], token: str, as_json: bool = False) -> int:
+    """Audit fleet health: version drift, low heap, incidents, HW stalls, high temp, PSU sag, pool drops."""
+    if not nodes:
+        print("No cyd-miner-rs nodes found.")
+        return 1
+    vers = {str(d.get("version") or "?") for d in nodes}
+    findings = []
+    def check_one(d):
+        ip, host = d["_ip"], str(d.get("hostname") or d["_ip"])
+        issues = []
+        if not d.get("pool_connected") and d.get("mining_enabled", True):
+            issues.append("pool_disconnected")
+        if d.get("safe_mode"):
+            issues.append("safe_mode")
+        if d.get("psu_sag"):
+            issues.append("psu_sag(<4.65V)")
+        if (d.get("temp_c") or 0) >= 72:
+            issues.append(f"hot({d['temp_c']:.1f}C)")
+        try:
+            _, body = http_req(ip, "/api/diag", token=token, timeout=4.0)
+            dg = json.loads(body.decode("utf-8"))
+            if (dg.get("heap_free") or 999999) < 70_000:
+                issues.append(f"low_heap({dg['heap_free']//1024}K)")
+            if dg.get("hw_false_hits", 0) > 0:
+                issues.append(f"false_hits({dg['hw_false_hits']})")
+            if dg.get("hw_stalls", 0) > 0:
+                issues.append(f"hw_stalls({dg['hw_stalls']})")
+            incs = dg.get("incidents") or []
+            if incs:
+                issues.append(f"incidents({len(incs)}:{','.join(str(x.get('tag','?')) for x in incs[-2:])})")
+            if dg.get("last_crash"):
+                issues.append(f"last_crash({dg['last_crash'][:24]})")
+        except Exception as exc:
+            issues.append(f"diag_err({fmt_err(exc)})")
+        return {"ip": ip, "hostname": host, "version": d.get("version", "?"), "issues": issues}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        for res in ex.map(check_one, nodes):
+            findings.append(res)
+    if as_json:
+        print(json.dumps({"versions": sorted(vers), "nodes": findings}, indent=2))
+    else:
+        if len(vers) > 1:
+            print(f"WARN: Version drift across fleet: {', '.join(sorted(vers))}")
+        for r in findings:
+            st = "OK" if not r["issues"] else "WARN: " + ", ".join(r["issues"])
+            print(f"  {r['hostname'][:14]:14} ({r['ip']:13}) [{r['version']:8}] {st}")
+    any_issue = len(vers) > 1 or any(r["issues"] for r in findings)
+    return 1 if any_issue else 0
+
+
+def cmd_env(nodes: list[dict], as_json: bool = False) -> int:
+    """Show environmental & power telemetry across rigs with attached I2C sensors."""
+    def fetch_env(d):
+        if not d.get("has_env"):
+            return None
+        try:
+            _, body = http_req(d["_ip"], "/api/env", timeout=3.0)
+            ev = json.loads(body.decode("utf-8"))
+            ev["_ip"] = d["_ip"]
+            ev["_host"] = d.get("hostname", d["_ip"])
+            return ev
+        except Exception:
+            return None
+
+    rows = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        for r in ex.map(fetch_env, nodes):
+            if r:
+                rows.append(r)
+    if as_json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("No environmental/power sensors detected on fleet.")
+        return 0
+    print(f"{'HOST':14} {'SENSOR':8} {'TEMP':7} {'RH':6} {'PRESS':9} {'CO2':6} {'LUX':7} {'POWER':14}")
+    print("-" * 78)
+    for r in rows:
+        co2 = f"{r['co2_ppm']}" if r.get("co2_ppm") else "-"
+        lux = f"{r['lux']:.0f}" if r.get("has_lux") else "-"
+        pwr = f"{r['bus_v']:.2f}V {r['power_w']:.2f}W" if r.get("has_power") else "-"
+        pr = f"{r['pressure_hpa']:.1f}hPa" if r.get("pressure_hpa", 0) > 100 else "-"
+        rh = f"{r['humidity']:.1f}%" if r.get("humidity", 0) > 0 else "-"
+        print(
+            f"{str(r['_host'])[:14]:14} {str(r.get('sensor','?'))[:8]:8} "
+            f"{r.get('temp_c',0):5.1f}C {rh:6} {pr:9} {co2:6} {lux:7} {pwr}"
+        )
+    return 0
+
+
+def cmd_logs(nodes: list[dict], token: str, grep_pat: str = "", tail_n: int = 20) -> int:
+    fails = 0
+    rx = re.compile(grep_pat, re.IGNORECASE) if grep_pat else None
+    def fetch_log(d):
+        try:
+            _, body = http_req(d["_ip"], "/api/logs", token=token, timeout=5.0)
+            return d, body.decode("utf-8", "replace"), None
+        except Exception as exc:
+            return d, "", exc
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        for d, txt, exc in ex.map(fetch_log, nodes):
+            name = d.get("hostname", d["_ip"])
+            if exc is not None:
+                fails += 1
+                print(f"=== {name} ({d['_ip']}) FAIL: {fmt_err(exc)} ===")
+                continue
+            lines = [ln for ln in txt.splitlines() if (not rx or rx.search(ln))]
+            if tail_n > 0:
+                lines = lines[-tail_n:]
+            print(f"=== {name} ({d['_ip']}) [{len(lines)} line(s)] ===")
+            for ln in lines:
+                print(" ", ln)
+    return 1 if fails else 0
+
+
+def cmd_rollback(nodes: list[dict], token: str, assume_yes: bool = False, dry_run: bool = False) -> int:
+    dual = [d for d in nodes if d.get("hasDualOta", True)]
+    if not dual:
+        print("No Dual-OTA nodes found.")
+        return 1
+    if dry_run:
+        for d in dual:
+            print(f"  [DRY-RUN] would rollback {d.get('hostname', d['_ip'])} ({d['_ip']}) from {d.get('ota_slot','?')}")
+        return 0
+    if not assume_yes:
+        try:
+            ans = input(f"Rollback {len(dual)} Dual-OTA node(s) to alternate OTA slot? [y/N]: ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in ("y", "yes"):
+            print("Cancelled.")
+            return 0
+    fails = 0
+    for d in dual:
+        ip, name = d["_ip"], d.get("hostname", d["_ip"])
+        prev_slot, prev_up = str(d.get("ota_slot") or ""), int(d.get("uptime_s") or 0)
+        try:
+            http_req(ip, "/api/ota/rollback", method="POST", token=token, timeout=6.0)
+            print(f"  rollback triggered on {name} ({ip}), waiting for reboot...")
+            if not wait_ota_boot(ip, name, prev_slot, prev_up, ""):
+                fails += 1
+        except Exception as exc:
+            fails += 1
+            print(f"  FAIL {name} ({ip}): {fmt_err(exc)}")
+    return 1 if fails else 0
+
+
+def cmd_watch(hosts_arg: str, subnet_arg: str, interval: float, seed_arg: str = "") -> int:
+    cached_hosts = hosts_arg
+    tick = 0
     try:
         while True:
-            nodes = discover_nodes(hosts_arg, subnet_arg)
+            # Avoid full 254-IP scan every tick: reuse discovered IPs for 10 ticks before rescanning.
+            if not cached_hosts or (not hosts_arg and tick > 0 and tick % 10 == 0):
+                nodes = discover_nodes(hosts_arg, subnet_arg, seed_arg)
+                if nodes and not hosts_arg:
+                    cached_hosts = ",".join(d["_ip"] for d in nodes)
+            else:
+                nodes = discover_nodes(cached_hosts, subnet_arg, "")
+            tick += 1
             if sys.stdout.isatty():
                 sys.stdout.write("\x1b[2J\x1b[H")
             print(f"cyd-miner-rs fleet watch ({time.strftime('%H:%M:%S')}) — Ctrl-C to stop\n")
@@ -658,12 +865,14 @@ def cmd_watch(hosts_arg: str, subnet_arg: str, interval: float) -> int:
 def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--hosts", default=argparse.SUPPRESS, help="Comma-separated node IPs (skips /24 scan)")
+    common.add_argument("--seed", default=argparse.SUPPRESS, help="Seed rig IP for <100 ms discovery via /api/peers")
     common.add_argument("--subnet", default=argparse.SUPPRESS, help="Subnet prefix to scan (default: auto-detect LAN /24)")
     common.add_argument("--token", default=argparse.SUPPRESS, help="Bearer admin token")
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit machine-readable JSON")
+    common.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview changes without modifying rigs")
 
     ap = argparse.ArgumentParser(description="cyd-miner-rs LAN fleet management CLI", parents=[common])
-    ap.set_defaults(hosts="", subnet="", token=os.environ.get("CYD_TOKEN", ""), json=False)
+    ap.set_defaults(hosts="", seed="", subnet="", token=os.environ.get("CYD_TOKEN", ""), json=False, dry_run=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", parents=[common], help="Show live fleet status table")
     p_diff = sub.add_parser("diff", parents=[common], help="Diff fleet configs against a reference IP")
@@ -678,6 +887,10 @@ def main(argv: list[str] | None = None) -> int:
     p_syn.add_argument("--cats", default="pool,loc,disp,sec")
     p_pool = sub.add_parser("pool", parents=[common], help="Switch active pool profile (primary or backup)")
     p_pool.add_argument("target", choices=["primary", "backup"])
+    p_mine = sub.add_parser("mine", parents=[common], help="Bulk pause/resume mining or toggle eco mode")
+    p_mine.add_argument("state", choices=["on", "off", "eco-on", "eco-off"])
+    p_scr = sub.add_parser("screen", parents=[common], help="Bulk turn rig screens on or off")
+    p_scr.add_argument("state", choices=["on", "off"])
     p_ota = sub.add_parser("ota", parents=[common], help="Sequential rolling OTA with SHA-256 & optional HMAC")
     p_ota.add_argument("bin")
     p_ota.add_argument("--hmac-key", default=os.environ.get("CYD_HMAC_KEY", ""))
@@ -690,10 +903,17 @@ def main(argv: list[str] | None = None) -> int:
     p_gh.add_argument("--force", action="store_true")
     p_gh.add_argument("--yes", action="store_true", help="Auto-confirm canary prompt")
     p_gh.add_argument("--pull-url", action="store_true", help="Have each rig pull directly via /api/ota_url")
+    p_rb = sub.add_parser("rollback", parents=[common], help="Rollback Dual-OTA rigs to alternate slot")
+    p_rb.add_argument("--yes", action="store_true", help="Skip confirmation prompt")
     p_csv = sub.add_parser("csv-pull", parents=[common], help="Pull microSD CYDLOG.CSV from fleet (resumable Range)")
     p_csv.add_argument("dir")
     p_csv.add_argument("--clear", action="store_true", help="Clear SD CSV on each node after pull")
     sub.add_parser("diag", parents=[common], help="Show hardware diagnostics across fleet")
+    sub.add_parser("doctor", parents=[common], help="Audit fleet health, heap, incidents & version drift")
+    sub.add_parser("env", parents=[common], help="Show environmental & power telemetry across fleet")
+    p_logs = sub.add_parser("logs", parents=[common], help="Fetch recent log ring lines from fleet")
+    p_logs.add_argument("--grep", default="", help="Regex filter on log lines")
+    p_logs.add_argument("--tail", type=int, default=20, help="Lines per node (default 20)")
     p_watch = sub.add_parser("watch", parents=[common], help="Live refreshing fleet status table")
     p_watch.add_argument("--interval", type=float, default=5.0)
     sub.add_parser("identify", parents=[common], help="Strobe LED on all fleet nodes")
@@ -725,50 +945,126 @@ def main(argv: list[str] | None = None) -> int:
 
     subnet = args.subnet or detect_default_subnet()
     if args.cmd == "watch":
-        return cmd_watch(args.hosts, subnet, args.interval)
+        return cmd_watch(args.hosts, subnet, args.interval, args.seed)
 
-    nodes = discover_nodes(args.hosts, subnet)
+    nodes = discover_nodes(args.hosts, subnet, args.seed) if args.seed else discover_nodes(args.hosts, subnet)
     if args.cmd == "status":
         return cmd_status(nodes, as_json=args.json)
+    if not nodes:
+        print("No cyd-miner-rs nodes found.", file=sys.stderr)
+        return 1
     if args.cmd == "diff":
         return cmd_diff(nodes, args.ref_ip, args.token, as_json=args.json, exit_code=args.exit_code)
     if args.cmd == "backup":
         return cmd_backup(nodes, args.file, args.token)
     if args.cmd == "restore":
-        return cmd_restore(nodes, args.file, args.token)
+        return cmd_restore(nodes, args.file, args.token, dry_run=args.dry_run)
     if args.cmd == "sync":
-        return cmd_sync(nodes, args.ref_ip, sync_cats, args.token)
+        return cmd_sync(nodes, args.ref_ip, sync_cats, args.token, dry_run=args.dry_run)
     if args.cmd == "pool":
         payload = json.dumps({"target": args.target}).encode("utf-8")
+        if args.dry_run:
+            print(f"[DRY-RUN] would switch {len(nodes)} node(s) to {args.target} pool")
+            return 0
         fails = 0
-        for d in nodes:
+        def sw_one(d):
             try:
                 http_req(d["_ip"], "/api/pool/switch", method="POST", data=payload,
                          headers={"Content-Type": "application/json"}, token=args.token)
-                print(f"  pool:{args.target} -> {d.get('hostname', d['_ip'])} ({d['_ip']})")
+                return d, None
             except Exception as exc:
-                fails += 1
-                print(f"  FAIL {d['_ip']}: {fmt_err(exc)}")
-        return 0 if fails == 0 and nodes else 1
+                return d, exc
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for d, exc in ex.map(sw_one, nodes):
+                if exc is None:
+                    print(f"  pool:{args.target} -> {d.get('hostname', d['_ip'])} ({d['_ip']})")
+                else:
+                    fails += 1
+                    print(f"  FAIL {d['_ip']}: {fmt_err(exc)}")
+        return 0 if fails == 0 else 1
+    if args.cmd == "mine":
+        body_obj = {
+            "on": {"mining_enabled": True},
+            "off": {"mining_enabled": False},
+            "eco-on": {"eco_mode": True},
+            "eco-off": {"eco_mode": False},
+        }[args.state]
+        if args.dry_run:
+            print(f"[DRY-RUN] would POST {body_obj} to {len(nodes)} node(s)")
+            return 0
+        raw = json.dumps(body_obj).encode("utf-8")
+        fails = 0
+        def set_m(d):
+            try:
+                http_req(d["_ip"], "/api/config", method="POST", data=raw,
+                         headers={"Content-Type": "application/json"}, token=args.token)
+                return d, None
+            except Exception as exc:
+                return d, exc
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for d, exc in ex.map(set_m, nodes):
+                if exc is None:
+                    print(f"  mine:{args.state} -> {d.get('hostname', d['_ip'])} ({d['_ip']})")
+                else:
+                    fails += 1
+                    print(f"  FAIL {d['_ip']}: {fmt_err(exc)}")
+        return 0 if fails == 0 else 1
+    if args.cmd == "screen":
+        ep = "/api/screen/on" if args.state == "on" else "/api/screen/off"
+        if args.dry_run:
+            print(f"[DRY-RUN] would POST {ep} to {len(nodes)} node(s)")
+            return 0
+        fails = 0
+        def set_s(d):
+            try:
+                http_req(d["_ip"], ep, method="POST", token=args.token)
+                return d, None
+            except Exception as exc:
+                return d, exc
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for d, exc in ex.map(set_s, nodes):
+                if exc is None:
+                    print(f"  screen:{args.state} -> {d.get('hostname', d['_ip'])} ({d['_ip']})")
+                else:
+                    fails += 1
+                    print(f"  FAIL {d['_ip']}: {fmt_err(exc)}")
+        return 0 if fails == 0 else 1
     if args.cmd == "ota":
         return cmd_ota(nodes, args.bin, args.token, args.hmac_key, args.canary, args.force, args.yes)
     if args.cmd == "github-ota":
         return cmd_github_ota(nodes, args.token, args.hmac_key, args.canary, args.force, args.yes, args.pull_url)
+    if args.cmd == "rollback":
+        return cmd_rollback(nodes, args.token, assume_yes=args.yes, dry_run=args.dry_run)
     if args.cmd == "csv-pull":
         return cmd_csv_pull(nodes, args.dir, args.token, args.clear)
     if args.cmd == "diag":
         return cmd_diag(nodes, as_json=args.json)
+    if args.cmd == "doctor":
+        return cmd_doctor(nodes, args.token, as_json=args.json)
+    if args.cmd == "env":
+        return cmd_env(nodes, as_json=args.json)
+    if args.cmd == "logs":
+        return cmd_logs(nodes, args.token, grep_pat=args.grep, tail_n=args.tail)
     if args.cmd in ("identify", "reboot"):
         ep = "/api/identify" if args.cmd == "identify" else "/api/reboot"
+        if args.dry_run:
+            print(f"[DRY-RUN] would POST {ep} to {len(nodes)} node(s)")
+            return 0
         fails = 0
-        for d in nodes:
+        def fire_one(d):
             try:
                 http_req(d["_ip"], ep, method="POST", token=args.token)
-                print(f"  {args.cmd} -> {d.get('hostname', d['_ip'])} ({d['_ip']})")
+                return d, None
             except Exception as exc:
-                fails += 1
-                print(f"  FAIL {d['_ip']}: {fmt_err(exc)}")
-        return 0 if fails == 0 and nodes else 1
+                return d, exc
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for d, exc in ex.map(fire_one, nodes):
+                if exc is None:
+                    print(f"  {args.cmd} -> {d.get('hostname', d['_ip'])} ({d['_ip']})")
+                else:
+                    fails += 1
+                    print(f"  FAIL {d['_ip']}: {fmt_err(exc)}")
+        return 0 if fails == 0 else 1
     return 0
 
 

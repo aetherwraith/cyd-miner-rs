@@ -978,4 +978,57 @@ mod roundtrip_tests {
         assert!(!super::time::is_valid_tz("Not/A_Zone"));
         assert_eq!(super::time::local_offset_secs(1_780_000_000, "EST5:xx", 60), 3600);
     }
+
+    #[test]
+    fn v160_eco_mode_mqtt_tls_pin_tz_validate_and_stratum_protocol() {
+        let mut cfg = MinerConfig::default();
+        assert!(!cfg.eco_mode);
+        assert!(cfg.active_mqtt_tls_pin().is_none());
+
+        let mpin = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let patch = alloc::format!(r#"{{"eco_mode":true,"mqtt_tls_pin":"{}"}}"#, mpin);
+        cfg.apply_json(&patch, true).unwrap();
+        assert!(cfg.eco_mode);
+        assert_eq!(cfg.active_mqtt_tls_pin().unwrap()[0], 0xFE);
+        assert!(cfg.validate().is_ok());
+
+        // Reject malformed mqtt_tls_pin & malformed timezone in validate()
+        assert!(cfg.apply_json(r#"{"mqtt_tls_pin":"badhex"}"#, true).is_err());
+        cfg.timezone = crate::hstr("Not/A_Zone");
+        assert!(cfg.validate().is_err());
+        cfg.apply_json(r#"{"timezone":"UTC"}"#, true).unwrap();
+        assert_eq!(cfg.tz_offset_mins, 0);
+        assert!(cfg.validate().is_ok());
+
+        // Disabled backup/MQTT allows port 0; enabled rejects port 0
+        cfg.backup_pool_host.clear();
+        cfg.backup_pool_port = 0;
+        cfg.mqtt_host.clear();
+        cfg.mqtt_port = 0;
+        assert!(cfg.validate().is_ok());
+        cfg.mqtt_host = crate::hstr("192.168.1.5");
+        assert!(cfg.validate().is_err());
+        cfg.mqtt_port = 1883;
+        assert!(cfg.validate().is_ok());
+
+        // Stratum v1.6.0: client.get_version, client.show_message, strict en2_size bounds, 20 merkle branches
+        assert_eq!(super::stratum::MAX_MERKLE_BRANCHES, 20);
+        assert!(matches!(
+            super::stratum::parse_line(r#"{"id":7,"method":"client.get_version","params":[]}"#, 1, 2),
+            super::stratum::StratumEvent::GetVersion { id: Some(7) }
+        ));
+        assert!(matches!(
+            super::stratum::parse_line(r#"{"id":null,"method":"client.show_message","params":["Hi miner"]}"#, 1, 2),
+            super::stratum::StratumEvent::ShowMessage(ref m) if m.as_str() == "Hi miner"
+        ));
+        // en2_size == 0 or > 8 must be rejected (not clamped)
+        assert!(matches!(
+            super::stratum::parse_line(r#"{"id":2,"result":[[["mining.notify","1"]],"aabb",0],"error":null}"#, 1, 2),
+            super::stratum::StratumEvent::SubscribeErr
+        ));
+        assert!(matches!(
+            super::stratum::parse_line(r#"{"id":2,"result":[[["mining.notify","1"]],"aabb",12],"error":null}"#, 1, 2),
+            super::stratum::StratumEvent::SubscribeErr
+        ));
+    }
 }

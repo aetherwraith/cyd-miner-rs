@@ -24,7 +24,7 @@ body{
 }
 header{
   display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;
-  padding:14px 18px;background:var(--card);backdrop-filter:blur(14px);
+  padding:14px 18px;background:var(--card);
   border:1px solid var(--bd);border-radius:14px;margin-bottom:16px;
   box-shadow:0 10px 30px rgba(0,0,0,.45);
 }
@@ -53,7 +53,7 @@ header{
 .nav-btn:hover{border-color:var(--glow);background:var(--card-hi)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px}
 .card{
-  position:relative;overflow:hidden;background:var(--card);backdrop-filter:blur(14px);
+  position:relative;overflow:hidden;background:var(--card);
   border:1px solid var(--bd);border-radius:14px;padding:16px;min-inline-size:0;
   box-shadow:0 10px 28px rgba(0,0,0,.40);
 }
@@ -205,6 +205,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_mqt">Base Topic</label><input id="f_mqt" maxlength="40" placeholder="blank = hostname"></div>
     <div><label for="f_mqu">Username</label><input id="f_mqu" maxlength="32" placeholder="optional"></div>
     <div><div style="display:flex;justify-content:space-between;align-items:center"><label for="f_mqpw">Password</label><label for="f_mqpw_clr" style="margin:0;color:var(--mut)"><input id="f_mqpw_clr" type="checkbox" style="width:auto;vertical-align:middle"> clear</label></div><input id="f_mqpw" type="password" maxlength="64" placeholder="leave blank to keep"></div>
+    <div><label for="f_mqtp">MQTT TLS Pin (optional 64 hex)</label><input id="f_mqtp" maxlength="64" placeholder="blank = unpinned"></div>
     </div></details>
 
     <div class="sec-h"><span>Display, RGB LED &amp; Thermal Guard</span></div>
@@ -247,6 +248,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
 
     <details class="sec-d" id="sec_env"><summary><span>Environmental Sensor &amp; Mining Control</span></summary><div class="sec-g">
     <div class="chk"><input id="f_min" type="checkbox" checked><label for="f_min" style="margin:0">Mining Enabled (disable for sensor-only / thermal test)</label></div>
+    <div class="chk"><input id="f_eco" type="checkbox"><label for="f_eco" style="margin:0">Eco Mode (HW-only ~915 kH/s + Wi-Fi sleep, -5-8&deg;C cooler)</label></div>
     <div><label for="f_ms">Mining Window Start (HH:MM, blank=24/7)</label><input id="f_ms" maxlength="5" placeholder="e.g. 23:00"></div>
     <div><label for="f_me">Mining Window End (HH:MM, blank=24/7)</label><input id="f_me" maxlength="5" placeholder="e.g. 07:00"></div>
     <div><label for="f_eto">Env Temp Offset (&deg;C)</label><input id="f_eto" type="number" step="any" min="-20" max="20" value="0"></div>
@@ -268,8 +270,8 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <div><label for="f_apw">Admin Password / Token</label><input id="f_apw" type="password" maxlength="32" placeholder="leave blank to keep"></div>
     <div class="chk"><input id="f_osha" type="checkbox"><label for="f_osha" style="margin:0">Require SHA-256 Digest on OTA</label></div>
     <div><div style="display:flex;justify-content:space-between;align-items:center"><label for="f_ohk">OTA HMAC-SHA256 Key</label><label for="f_ohk_clr" style="margin:0;color:var(--mut)"><input id="f_ohk_clr" type="checkbox" style="width:auto;vertical-align:middle"> clear</label></div><input id="f_ohk" type="password" maxlength="32" placeholder="leave blank to keep"></div>
-    <div><label for="f_tpin">TLS Cert SHA-256 Pin (optional 64 hex)</label><input id="f_tpin" maxlength="64" placeholder="blank = unpinned"></div>
-    <div><label for="f_cau">Local Chain API (HTTP mempool.space)</label><input id="f_cau" maxlength="96" placeholder="http://192.168.1.10:3006"></div>
+    <div><label for="f_tpin">Pool TLS Cert/SPKI Pin (optional 64 hex)</label><input id="f_tpin" maxlength="64" placeholder="blank = unpinned"></div>
+    <div><label for="f_cau">Local Chain API (HTTP/HTTPS mempool)</label><input id="f_cau" maxlength="96" placeholder="http(s)://192.168.1.10:3006"></div>
     <div class="chk"><input id="f_loc" type="checkbox"><label for="f_loc" style="margin:0">Air-Gapped LAN Only (skip public HTTPS/NTP)</label></div>
     <div><div style="display:flex;justify-content:space-between;align-items:center"><label for="f_alu">Alert Webhook (ntfy.sh / Discord)</label><button type="button" class="sec sm" onclick="testAlert()" style="padding:2px 8px;font-size:10px">Test Alert</button></div><input id="f_alu" maxlength="160" placeholder="https://ntfy.sh/my-miners"></div>
     </div></details>
@@ -306,6 +308,7 @@ button.sec:hover{border-color:var(--glow);background:rgba(255,255,255,.10)}
     <button type="button" class="sec sm" onclick="exportFleetCsv()">Export CSV</button>
     <button type="button" class="sec sm" onclick="startFleetOta()">Rolling OTA (.bin)</button>
     <button type="button" class="sec sm" onclick="fleetGithubOta()">GitHub Latest OTA</button>
+    <button type="button" class="sec sm" onclick="fleetRollbackAll()">Rollback All</button>
     <label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-size:11px;color:var(--mut);cursor:pointer"><input id="fl_can" type="checkbox" checked style="width:auto">Canary 1st</label>
     <input id="fl_bin" type="file" accept=".bin" style="display:none" onchange="fleetRollingOta(this)">
     <span id="fl_sum" style="font-size:12px;color:var(--mut);margin-inline-start:auto"></span>
@@ -603,9 +606,9 @@ function onSyncToggle(){
 }
 function numOr(v,d){const n=parseFloat(v);return Number.isFinite(n)?n:d;}
 let hasAuth=false,lastBody=null,isImported=false;
-const SFIELDS=[['f_hn','hostname'],['f_ssid','ssid'],['f_bw','backup_wallet'],['f_bk','backup_worker'],['f_mqh','mqtt_host'],['f_mqt','mqtt_topic'],['f_mqu','mqtt_user'],['f_sip','static_ip'],['f_sgw','static_gw'],['f_smk','static_mask'],['f_sdn','static_dns'],['f_ntp','ntp_host'],['f_tpin','tls_pin'],['f_cau','chain_api_url'],['f_alu','alert_url']];
+const SFIELDS=[['f_hn','hostname'],['f_ssid','ssid'],['f_bw','backup_wallet'],['f_bk','backup_worker'],['f_mqh','mqtt_host'],['f_mqt','mqtt_topic'],['f_mqu','mqtt_user'],['f_mqtp','mqtt_tls_pin'],['f_sip','static_ip'],['f_sgw','static_gw'],['f_smk','static_mask'],['f_sdn','static_dns'],['f_ntp','ntp_host'],['f_tpin','tls_pin'],['f_cau','chain_api_url'],['f_alu','alert_url']];
 const NFIELDS=[['f_sd','pool_suggest_diff',0,0,4294967295],['f_bsd','backup_suggest_diff',0,0,4294967295],['f_tz','tz_offset_mins',0,-720,840],['f_to','screen_timeout_mins',0,0,255],['f_br','brightness',25,1,100],['f_lb','led_brightness',40,1,100],['f_tl','temp_limit',85,0,95],['f_toff','temp_offset',0,-30,30],['f_nbr','night_brightness',8,0,100],['f_nf','night_fade_mins',30,0,120],['f_cys','env_cycle_secs',10,3,300],['f_ina','ina_shunt_mohm',100,1,5000],['f_ncc','night_clock_color',0,0,3],['f_co2a','co2_alert_ppm',0,0,5000]];
-const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_st7','st7789',false],['f_bgr','bgr_display',false],['f_12h','clock_12h',false],['f_nd','night_dim',false],['f_nclk','night_clock',false],['f_auth','auth_enabled',false],['f_osha','ota_require_sha256',false],['f_min','mining_enabled',true],['f_aqn','auto_qnh',true],['f_fah','use_fahrenheit',false],['f_cyc','env_auto_cycle',false],['f_chm','dac_chime',false],['f_loc','local_only_chain',false],['f_mold','mold_alert',false]];
+const BFIELDS=[['f_es','pool_extranonce_sub',false],['f_bes','backup_extranonce_sub',false],['f_mqe','mqtt_enabled',true],['f_lso','led_screen_off',false],['f_ab','auto_brightness',true],['f_fl','flip_display',false],['f_inv','invert_colors',false],['f_st7','st7789',false],['f_bgr','bgr_display',false],['f_12h','clock_12h',false],['f_nd','night_dim',false],['f_nclk','night_clock',false],['f_auth','auth_enabled',false],['f_osha','ota_require_sha256',false],['f_min','mining_enabled',true],['f_eco','eco_mode',false],['f_aqn','auto_qnh',true],['f_fah','use_fahrenheit',false],['f_cyc','env_auto_cycle',false],['f_chm','dac_chime',false],['f_loc','local_only_chain',false],['f_mold','mold_alert',false]];
 function parseHHMM(s){const m=/^(\d{1,2}):(\d{2})$/.exec((s||'').trim());if(!m)return -1;const h=+m[1],mn=+m[2];return h<24&&mn<60?h*60+mn:-1;}
 function fmtHHMM(v){return v>=0&&v<1440?String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0'):'';}
 function buildBody(){
@@ -689,8 +692,9 @@ function applyPreset(){
   const [h,p,c]=v.split('|');
   $('f_ph').value=h;$('f_pp').value=p;$('f_coin').value=c;$('f_pre').value='';
 }
+const SHA_K=(()=>{const K=[];for(let p=2;K.length<64;p++){let ok=1;for(let d=2;d*d<=p;d++)if(p%d===0){ok=0;break;}if(ok)K.push(((Math.cbrt(p)%1)*4294967296)|0);}return K;})();
 function sha256Bytes(u8){
-  const K=[];for(let p=2;K.length<64;p++){let ok=1;for(let d=2;d*d<=p;d++)if(p%d===0){ok=0;break;}if(ok)K.push(((Math.cbrt(p)%1)*4294967296)|0);}
+  const K=SHA_K;
   let H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
   const l=u8.length,pl=(((l+9)+63)>>6)<<6,b=new Uint8Array(pl);
   b.set(u8);b[l]=0x80;const dv=new DataView(b.buffer);dv.setUint32(pl-8,Math.floor(l/536870912),false);dv.setUint32(pl-4,(l<<3)>>>0,false);
@@ -793,7 +797,7 @@ async function loadScan(fresh){
     const r=fresh?await apiPost('/api/wifi/scan'):await fetch('/api/wifi/scan');if(!r.ok)return;const list=await r.json();
     const sel=$('f_scan');sel.innerHTML='<option value="">Nearby...</option>';
     const seen=new Set();
-    list.forEach(a=>{if(a.ssid&&!seen.has(a.ssid)){seen.add(a.ssid);const o=document.createElement('option');o.value=a.ssid;o.textContent=a.ssid+' ('+a.rssi+')';sel.appendChild(o);}});
+    list.forEach(a=>{if(a.ssid&&!seen.has(a.ssid)){seen.add(a.ssid);const o=document.createElement('option');o.value=a.ssid;const lk=a.open===true?'\uD83D\uDD13':'\uD83D\uDD12';const ch=a.ch?(' ch'+a.ch):'';o.textContent=lk+' '+a.ssid+' ('+a.rssi+'dBm'+ch+')';sel.appendChild(o);}});
   }catch(e){}
 }
 $('f_scan').onchange=e=>{if(e.target.value)$('f_ssid').value=e.target.value;};
@@ -1266,8 +1270,8 @@ async function fleetSyncCfg(){
   const cats=[];const keys=[];
   if($('sc_pool').checked){cats.push('Pool');keys.push('pool_host','pool_port','wallet','pool_suggest_diff','pool_extranonce_sub','backup_pool_host','backup_pool_port','backup_wallet','backup_suggest_diff','backup_extranonce_sub','currency','coin','mine_start_mins','mine_end_mins');}
   if($('sc_loc').checked){cats.push('Location');keys.push('timezone','tz_offset_mins','latitude','longitude','ntp_host');}
-  if($('sc_disp').checked){cats.push('Display');keys.push('night_dim','night_clock','night_clock_color','clock_12h','night_brightness','night_fade_mins','night_start_mins','night_end_mins','invert_colors','auto_brightness','temp_limit','dac_chime');}
-  if($('sc_sec').checked){cats.push('Security/LAN');keys.push('chain_api_url','local_only_chain','alert_url','ota_require_sha256','tls_pin','co2_alert_ppm','mold_alert');}
+  if($('sc_disp').checked){cats.push('Display');keys.push('night_dim','night_clock','night_clock_color','clock_12h','night_brightness','night_fade_mins','night_start_mins','night_end_mins','invert_colors','auto_brightness','temp_limit','dac_chime','eco_mode');}
+  if($('sc_sec').checked){cats.push('Security/LAN');keys.push('chain_api_url','local_only_chain','alert_url','ota_require_sha256','tls_pin','mqtt_tls_pin','co2_alert_ppm','mold_alert');}
   if(!keys.length){$('fl_sum').textContent='Select at least one sync category';return;}
   if(!confirm('Sync ['+cats.join(', ')+'] settings to '+fleet.length+' fleet nodes? (Preserves each node hostname, worker, static IP & colour)'))return;
   const full=buildBody(),shared={};
@@ -1408,6 +1412,23 @@ async function runFleetOta(opts){
     const abortTxt=aborted?' [STOPPED]':'';
     $('fl_sum').textContent='Rolling OTA: '+ok+'/'+ordered.length+' updated'+skipTxt+(failed.length?' | failed: '+failed.join(', '):'!')+abortTxt;
   }finally{otaRunning=false;}
+}
+async function fleetRollbackAll(){
+  if(otaRunning){$('fl_sum').textContent='OTA already in progress';return;}
+  const online=fleet.filter(d=>!d._offline&&d.hasDualOta!==false&&(d._ip||d.ip));
+  if(!online.length){$('fl_sum').textContent='No online Dual-OTA fleet nodes';return;}
+  if(!confirm('Rollback ALL '+online.length+' online Dual-OTA node(s) to their alternate OTA slot?'))return;
+  const tok=lsGet('cyd_tok'),h=tok?{'Authorization':'Bearer '+tok}:{};
+  const ordered=[...online.filter(d=>!isSelfNode(d)),...online.filter(isSelfNode)];
+  let ok=0,errs=[];
+  for(const d of ordered){
+    const ip=d._ip||d.ip,name=d.hostname||ip;
+    try{
+      const r=await fetchT('http://'+ip+'/api/ota/rollback',{method:'POST',headers:h},6000);
+      if(r.ok)ok++;else errs.push(name+'('+r.status+')');
+    }catch(_){errs.push(name+'(net)');}
+  }
+  $('fl_sum').textContent='Rollback: '+ok+'/'+ordered.length+(errs.length?' | failed: '+errs.join(', '):' rebooting...');
 }
 async function fleetGithubOta(){
   if(otaRunning){$('fl_sum').textContent='Rolling OTA already in progress';return;}

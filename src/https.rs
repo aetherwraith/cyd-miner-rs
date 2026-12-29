@@ -432,11 +432,11 @@ impl CryptoProvider for PinProvider<'_> {
     }
 }
 
-/// Unified concrete HTTP/HTTPS stream so `read_http_head` and `run_get_batch` monomorphize once
-/// across plain TCP, HTTPS, and OTA URL streams (saving ~6.5 KB `.text`).
-pub enum HttpStream<'a, 'b> {
+/// Unified concrete HTTP/HTTPS stream backed by `SplitTcp` so `TlsConnection` and `read_http_head`
+/// monomorphize ONCE across HTTPS, OTA, webhooks, pool probes, Stratum TLS, and mqtts (-10-20 KB .text).
+pub enum HttpStream<'a, 's: 'a, 'b: 's> {
     Tcp(&'a mut TcpSocket<'b>),
-    Tls(&'a mut CleanTls<'b, TcpSocket<'b>>),
+    Tls(&'a mut CleanTls<'s, SplitTcp<'s, 'b>>),
 }
 
 #[derive(Debug)]
@@ -456,11 +456,11 @@ impl embedded_io_async::Error for HttpIoErr {
     }
 }
 
-impl ErrorType for HttpStream<'_, '_> {
+impl ErrorType for HttpStream<'_, '_, '_> {
     type Error = HttpIoErr;
 }
 
-impl AsyncRead for HttpStream<'_, '_> {
+impl AsyncRead for HttpStream<'_, '_, '_> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         match self {
             HttpStream::Tcp(s) => s.read(buf).await.map_err(|_| HttpIoErr),
@@ -469,7 +469,7 @@ impl AsyncRead for HttpStream<'_, '_> {
     }
 }
 
-impl AsyncWrite for HttpStream<'_, '_> {
+impl AsyncWrite for HttpStream<'_, '_, '_> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
         match self {
             HttpStream::Tcp(s) => s.write(buf).await.map_err(|_| HttpIoErr),
@@ -550,17 +550,16 @@ impl<'t, 's: 't, 'a: 's> TransportTx<'t, 's, 'a> {
     }
 }
 
-/// Open an `embedded-tls` session over any async `Read + Write` transport with optional SHA-256
-/// leaf/CA DER certificate pinning (`pin`). Enforces a 6 KB heap headroom floor before boxing the
-/// handshake future (`Box::pin(tls.open)`) so peak heap never OOM-panics.
-pub async fn open_tls_io_pinned<'a, S: AsyncRead + AsyncWrite + 'a>(
-    sock: S,
+/// Open an `embedded-tls` session over `SplitTcp` with optional SHA-256 leaf DER/SPKI pinning.
+/// Concrete on `SplitTcp` so `embedded-tls` monomorphizes ONLY ONCE across the entire firmware.
+pub async fn open_tls_io_pinned<'a, 's: 'a, 'b: 's>(
+    sock: SplitTcp<'s, 'b>,
     host: &str,
     tls_rx: &'a mut [u8],
     tls_tx: &'a mut [u8],
     timeout_s: u64,
     pin: Option<[u8; 32]>,
-) -> Result<TlsConnection<'a, S, Aes128GcmSha256>, &'static str> {
+) -> Result<TlsConnection<'a, SplitTcp<'s, 'b>, Aes128GcmSha256>, &'static str> {
     if esp_alloc::HEAP.free() < 6_144 {
         return Err("low heap for tls handshake");
     }
@@ -569,7 +568,8 @@ pub async fn open_tls_io_pinned<'a, S: AsyncRead + AsyncWrite + 'a>(
     } else {
         TlsConfig::new().with_server_name(host)
     };
-    let mut tls: TlsConnection<'a, S, Aes128GcmSha256> = TlsConnection::new(sock, tls_rx, tls_tx);
+    let mut tls: TlsConnection<'a, SplitTcp<'s, 'b>, Aes128GcmSha256> =
+        TlsConnection::new(sock, tls_rx, tls_tx);
     let mut rng = HalRng(Rng::new());
     let provider = PinProvider {
         rng: &mut rng,
@@ -589,26 +589,15 @@ pub async fn open_tls_io_pinned<'a, S: AsyncRead + AsyncWrite + 'a>(
     Ok(tls)
 }
 
-/// Open an unpinned `embedded-tls` session over any async `Read + Write` transport.
-pub async fn open_tls_io<'a, S: AsyncRead + AsyncWrite + 'a>(
-    sock: S,
+/// Open an unpinned `embedded-tls` session over `SplitTcp`.
+pub async fn open_tls_split<'a, 's: 'a, 'b: 's>(
+    sock: SplitTcp<'s, 'b>,
     host: &str,
     tls_rx: &'a mut [u8],
     tls_tx: &'a mut [u8],
     timeout_s: u64,
-) -> Result<TlsConnection<'a, S, Aes128GcmSha256>, &'static str> {
-    open_tls_io_pinned(sock, host, tls_rx, tls_tx, timeout_s, None).await
-}
-
-/// Open an unpinned `embedded-tls` session over an already-connected `TcpSocket`.
-pub async fn open_tls<'a>(
-    sock: TcpSocket<'a>,
-    host: &str,
-    tls_rx: &'a mut [u8],
-    tls_tx: &'a mut [u8],
-    timeout_s: u64,
-) -> Result<CleanTls<'a, TcpSocket<'a>>, &'static str> {
-    open_tls_io(sock, host, tls_rx, tls_tx, timeout_s)
+) -> Result<CleanTls<'a, SplitTcp<'s, 'b>>, &'static str> {
+    open_tls_io_pinned(sock, host, tls_rx, tls_tx, timeout_s, None)
         .await
         .map(CleanTls)
 }
@@ -1004,7 +993,7 @@ pub async fn send_all<W: AsyncWrite>(stream: &mut W, req: &[u8]) -> Result<(), &
 }
 
 async fn run_get_batch(
-    stream: &mut HttpStream<'_, '_>,
+    stream: &mut HttpStream<'_, '_, '_>,
     hdr_host: &str,
     paths: &[&str],
     idx: &mut usize,
@@ -1082,8 +1071,55 @@ pub async fn http_get_many(
     }
 }
 
-/// Send one or more HTTPS `GET` requests to a pre-resolved `IpAddress` so callers can perform DNS
-/// before locking `TLS_GATE`, asserting `TLS_ACTIVE`, and allocating 17.6 KB TLS buffers.
+/// Send one or more HTTPS `GET` requests to a pre-resolved `(IpAddress, port)` so callers can
+/// perform DNS before locking `TLS_GATE`, asserting `TLS_ACTIVE`, and allocating 17.6 KB TLS buffers.
+#[allow(clippy::too_many_arguments)]
+pub async fn https_get_many_ip_port(
+    stack: Stack<'static>,
+    host: &str,
+    ip: embassy_net::IpAddress,
+    port: u16,
+    hdr_host: &str,
+    paths: &[&str],
+    tls_rx: &mut [u8],
+    tls_tx: &mut [u8],
+    body_buf: &mut [u8],
+    on_resp: &mut dyn FnMut(usize, &str),
+) {
+    let Some(mut rx_buf) = try_alloc_vec(1536, 0u8) else {
+        return;
+    };
+    let Some(mut tx_buf) = try_alloc_vec(512, 0u8) else {
+        return;
+    };
+
+    let mut idx = 0usize;
+    let mut req: String<256> = String::new();
+    while idx < paths.len() {
+        let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        if let Err(e) = open_tcp_with_timeout(&mut sock, ip, port, 4, 8).await {
+            log::warn!("TLS {}: {}", host, e);
+            return;
+        }
+        let (rx_raw, tx_raw) = sock.split();
+        let rx_cell = core::cell::RefCell::new(rx_raw);
+        let tx_cell = core::cell::RefCell::new(tx_raw);
+        let mut tls = match open_tls_split(SplitTcp::new(&rx_cell, &tx_cell), host, tls_rx, tls_tx, 6).await {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("TLS {}: {}", host, e);
+                return;
+            }
+        };
+        let mut stream = HttpStream::Tls(&mut tls);
+        if !run_get_batch(&mut stream, hdr_host, paths, &mut idx, &mut req, body_buf, on_resp).await
+        {
+            return;
+        }
+    }
+}
+
+/// Send one or more HTTPS `GET` requests on port 443 to a pre-resolved `IpAddress`.
 #[allow(clippy::too_many_arguments)]
 pub async fn https_get_many_ip(
     stack: Stack<'static>,
@@ -1095,31 +1131,6 @@ pub async fn https_get_many_ip(
     body_buf: &mut [u8],
     on_resp: &mut dyn FnMut(usize, &str),
 ) {
-    let Some(mut rx_buf) = try_alloc_vec(1024, 0u8) else {
-        return;
-    };
-    let Some(mut tx_buf) = try_alloc_vec(512, 0u8) else {
-        return;
-    };
-
-    let mut idx = 0usize;
-    let mut req: String<256> = String::new();
-    while idx < paths.len() {
-        let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        if let Err(e) = open_tcp_with_timeout(&mut sock, ip, 443, 4, 8).await {
-            log::warn!("TLS {}: {}", host, e);
-            return;
-        }
-        let mut tls = match open_tls(sock, host, tls_rx, tls_tx, 6).await {
-            Ok(t) => t,
-            Err(e) => {
-                log::warn!("TLS {}: {}", host, e);
-                return;
-            }
-        };
-        let mut stream = HttpStream::Tls(&mut tls);
-        if !run_get_batch(&mut stream, host, paths, &mut idx, &mut req, body_buf, on_resp).await {
-            return;
-        }
-    }
+    https_get_many_ip_port(stack, host, ip, 443, host, paths, tls_rx, tls_tx, body_buf, on_resp)
+        .await;
 }

@@ -10,7 +10,7 @@ use embedded_graphics::{
     },
     pixelcolor::Rgb565,
     prelude::*,
-    primitives::{Line, PrimitiveStyle, Rectangle},
+    primitives::{PrimitiveStyle, Rectangle},
     text::{Alignment, Baseline, Text},
 };
 use heapless::String;
@@ -1407,10 +1407,14 @@ fn draw_text_2x_centered_diff<D: DrawTarget<Color = Rgb565>>(
             Point::new(start_x + (idx as i32) * step_x, top_y),
             Size::new(gw2, h2),
         );
-        let pixels = (0..(cw * 2 * ch * 2)).map(|p| {
-            let py = (p / (cw * 2)) / 2;
-            let px = (p % (cw * 2)) / 2;
-            if ((gb.rows[py] >> px) & 1) != 0 { col } else { bg }
+        let pixels = (0..ch).flat_map(|py| {
+            let row = gb.rows[py];
+            (0..2).flat_map(move |_| {
+                (0..cw).flat_map(move |px| {
+                    let c = if ((row >> px) & 1) != 0 { col } else { bg };
+                    [c, c]
+                })
+            })
         });
         disp.fill_contiguous(&dest, pixels)?;
     }
@@ -1470,6 +1474,40 @@ fn collect_spark_24h(
 
 /// Draw sparkline interior inside an already-drawn static rounded frame (avoids border flicker).
 #[allow(clippy::too_many_arguments)]
+/// Integer Bresenham 2px-thick line helper replacing `embedded_graphics::primitives::Line` (-3 KB .text).
+fn draw_thick_line<D: DrawTarget<Color = Rgb565>>(
+    disp: &mut D,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    thick: u32,
+    col: Rgb565,
+) -> Result<(), D::Error> {
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        fill_rect(disp, x0, y0, thick, thick, col)?;
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = err * 2;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_env_sparkline_inner<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     x: i32,
@@ -1495,9 +1533,7 @@ fn draw_env_sparkline_inner<D: DrawTarget<Color = Rgb565>>(
 
     if pts.len() == 1 {
         let py = py0 + ph / 2;
-        Line::new(Point::new(px0, py), Point::new(px0 + pw, py))
-            .into_styled(PrimitiveStyle::with_stroke(col, 1))
-            .draw(disp)?;
+        fill_rect(disp, px0, py, pw as u32, 1, col)?;
     } else {
         let n = pts.len() as i32 - 1;
         for i in 0..(pts.len() - 1) {
@@ -1505,9 +1541,7 @@ fn draw_env_sparkline_inner<D: DrawTarget<Color = Rgb565>>(
             let x1 = px0 + ((i + 1) as i32) * pw / n;
             let y0 = py0 + ph - ((pts[i] - lo) * ph) / span;
             let y1 = py0 + ph - ((pts[i + 1] - lo) * ph) / span;
-            Line::new(Point::new(x0, y0), Point::new(x1, y1))
-                .into_styled(PrimitiveStyle::with_stroke(col, 2))
-                .draw(disp)?;
+            draw_thick_line(disp, x0, y0, x1, y1, 2, col)?;
         }
     }
     let ms = txt_style(&FONT_6X10, TEXT_MUTED, CARD_TOP);
@@ -1641,6 +1675,7 @@ fn draw_env_values<D: DrawTarget<Color = Rgb565>>(
     }
 }
 
+#[inline(never)]
 fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     snap: &UiSnapshot,
@@ -2035,6 +2070,7 @@ fn draw_env_overview_values<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+#[inline(never)]
 fn draw_env_temp_values<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     snap: &UiSnapshot,
@@ -2185,6 +2221,7 @@ fn draw_env_temp_values<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+#[inline(never)]
 fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     snap: &UiSnapshot,
@@ -2215,6 +2252,113 @@ fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
                 Alignment::Center,
             )
             .draw(disp)?;
+        }
+        return Ok(());
+    }
+
+    // Capability-adaptive 24h chart when no barometer is attached: plot CO2 ppm or Power W (0 extra RAM!).
+    if !e.sensor.has_pressure() {
+        let is_co2 = e.has_co2_reading();
+        let is_pwr = !is_co2 && e.has_power;
+        let dirty = prev.is_none_or(|p| {
+            p.env_spark_sig != snap.env_spark_sig
+                || (is_co2 && p.env.co2_ppm != e.co2_ppm)
+                || (is_pwr && q_f32(p.env.power_w, 100.0) != q_f32(e.power_w, 100.0))
+        });
+        if dirty {
+            fill_rect(disp, 14, 52, 294, 138, CARD_BG)?;
+            if is_co2 {
+                let mut hero: String<18> = String::new();
+                let _ = write!(hero, "{} ppm", e.co2_ppm);
+                let col = if e.co2_ppm >= 1500 {
+                    AMBER
+                } else if e.co2_ppm >= 1000 {
+                    GOLD
+                } else {
+                    EMERALD
+                };
+                draw_text_2x_centered_diff(
+                    disp,
+                    hero.as_str(),
+                    None,
+                    160,
+                    54,
+                    14,
+                    308,
+                    &FONT_9X15_BOLD,
+                    col,
+                    CARD_BG,
+                )?;
+                let co2_lbl = if e.co2_ppm >= 1500 {
+                    "VENTILATE"
+                } else if e.co2_ppm >= 1000 {
+                    "STUFFY"
+                } else if e.co2_ppm >= 700 {
+                    "GOOD"
+                } else {
+                    "FRESH"
+                };
+                let mut sub: String<40> = String::new();
+                let _ = write!(sub, "CO2 24H  |  {}", co2_lbl);
+                Text::with_alignment(
+                    sub.as_str(),
+                    Point::new(160, 96),
+                    txt_style(&FONT_6X10, TEXT_MUTED, CARD_BG),
+                    Alignment::Center,
+                )
+                .draw(disp)?;
+                let mut pts = [0i32; 49];
+                let (len, lo, hi) = collect_spark_24h(env_hist, true, e.co2_ppm as i32, 100, &mut pts);
+                let mut l_lo: String<10> = String::new();
+                let mut l_hi: String<10> = String::new();
+                let _ = write!(l_lo, "{}", lo);
+                let _ = write!(l_hi, "{}", hi);
+                draw_env_sparkline_inner(disp, 16, 114, 288, 72, &pts[..len], lo, hi, col, l_lo.as_str(), l_hi.as_str())?;
+            } else if is_pwr {
+                let mut hero: String<18> = String::new();
+                let _ = write!(hero, "{:.2} W", e.power_w);
+                draw_text_2x_centered_diff(
+                    disp,
+                    hero.as_str(),
+                    None,
+                    160,
+                    54,
+                    14,
+                    308,
+                    &FONT_9X15_BOLD,
+                    CYAN,
+                    CARD_BG,
+                )?;
+                let mut sub: String<44> = String::new();
+                let _ = write!(
+                    sub,
+                    "POWER 24H | {:.2}V (min {:.2}V) | {:.0}mWh",
+                    e.bus_v, e.min_bus_v, e.daily_mwh
+                );
+                Text::with_alignment(
+                    sub.as_str(),
+                    Point::new(160, 96),
+                    txt_style(&FONT_6X10, TEXT_MUTED, CARD_BG),
+                    Alignment::Center,
+                )
+                .draw(disp)?;
+                let cur_mw = (e.power_w * 1000.0 + 0.5).clamp(0.0, 65535.0) as i32;
+                let mut pts = [0i32; 49];
+                let (len, lo, hi) = collect_spark_24h(env_hist, true, cur_mw, 100, &mut pts);
+                let mut l_lo: String<10> = String::new();
+                let mut l_hi: String<10> = String::new();
+                let _ = write!(l_lo, "{:.2}W", lo as f32 / 1000.0);
+                let _ = write!(l_hi, "{:.2}W", hi as f32 / 1000.0);
+                draw_env_sparkline_inner(disp, 16, 114, 288, 72, &pts[..len], lo, hi, CYAN, l_lo.as_str(), l_hi.as_str())?;
+            } else {
+                Text::with_alignment(
+                    "No barometer / CO2 / power",
+                    Point::new(160, 118),
+                    txt_style(&FONT_7X13_BOLD, TEXT_MUTED, CARD_BG),
+                    Alignment::Center,
+                )
+                .draw(disp)?;
+            }
         }
         return Ok(());
     }
@@ -2374,6 +2518,7 @@ fn draw_env_baro_values<D: DrawTarget<Color = Rgb565>>(
     Ok(())
 }
 
+#[inline(never)]
 fn draw_env_extremes_values<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     snap: &UiSnapshot,
@@ -2537,6 +2682,7 @@ fn format_clock_hms(
     }
 }
 
+#[inline(never)]
 fn draw_env_clock_values<D: DrawTarget<Color = Rgb565>>(
     disp: &mut D,
     snap: &UiSnapshot,
@@ -2833,15 +2979,19 @@ fn draw_qr_matrix<D: DrawTarget<Color = Rgb565>>(
     fill_rect(disp, x, y + qi + px as i32, total, quiet, Rgb565::WHITE)?;
     fill_rect(disp, x, y + qi, quiet, px, Rgb565::WHITE)?;
     fill_rect(disp, x + qi + px as i32, y + qi, quiet, px, Rgb565::WHITE)?;
-    let side = px as usize;
-    let qr_pixels = (0..(side * side)).map(|i| {
-        let r = (i / side) / scale;
-        let c = (i % side) / scale;
-        if (rows[r] >> c) & 1 != 0 {
-            Rgb565::BLACK
-        } else {
-            Rgb565::WHITE
-        }
+    let n = rows.len();
+    let qr_pixels = (0..n).flat_map(|r| {
+        let bits = rows[r];
+        (0..scale).flat_map(move |_| {
+            (0..n).flat_map(move |c| {
+                let col = if (bits >> c) & 1 != 0 {
+                    Rgb565::BLACK
+                } else {
+                    Rgb565::WHITE
+                };
+                core::iter::repeat_n(col, scale)
+            })
+        })
     });
     disp.fill_contiguous(&Rectangle::new(Point::new(x + qi, y + qi), Size::new(px, px)), qr_pixels)
 }

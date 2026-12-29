@@ -6,7 +6,8 @@ use cyd_miner_rs::sha256_miner::abort_hw_mining;
 use cyd_miner_rs::stratum::{
     PreparedWork, StratumEvent, StratumJob, StratumLineDecoder, SubscribeInfo, build_header,
     compact_nbits_to_diff, format_authorize, format_configure, format_extranonce_subscribe,
-    format_pong, format_submit, format_subscribe, format_suggest_difficulty, parse_stratum_host,
+    format_pong, format_submit, format_subscribe, format_suggest_difficulty, format_version_reply,
+    parse_stratum_host,
 };
 use cyd_miner_rs::web::NotableShare;
 use embassy_net::Stack;
@@ -72,6 +73,9 @@ fn publish_stratum_job(
 /// Non-disruptive 2.5s TCP probe to test primary pool reachability without dropping an active backup session.
 #[inline(never)]
 async fn probe_primary_reachable(stack: Stack<'static>, host: String<64>, port: u16) -> bool {
+    if OTA_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
     let (dial_host, _) = parse_stratum_host(host.as_str());
     let Ok(Some(ip)) = embassy_time::with_timeout(
         Duration::from_millis(2500),
@@ -81,17 +85,25 @@ async fn probe_primary_reachable(stack: Stack<'static>, host: String<64>, port: 
     else {
         return false;
     };
+    if OTA_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
     let mut rx = [0u8; 64];
     let mut tx = [0u8; 64];
     let mut sock = TcpSocket::new(stack, &mut rx, &mut tx);
     sock.set_timeout(Some(Duration::from_millis(2500)));
     if matches!(
-        embassy_time::with_timeout(Duration::from_millis(2500), sock.connect((ip, port))).await,
-        Ok(Ok(()))
+        embassy_futures::select::select(
+            OTA_PAUSE_STRATUM.wait(),
+            embassy_time::with_timeout(Duration::from_millis(2500), sock.connect((ip, port))),
+        )
+        .await,
+        embassy_futures::select::Either::Second(Ok(Ok(())))
     ) {
         sock.abort();
         true
     } else {
+        sock.abort();
         false
     }
 }
@@ -770,6 +782,19 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                                         break 'session;
                                                     }
                                                 }
+                                                StratumEvent::GetVersion { id } => {
+                                                    format_version_reply(id, &mut tx_msg);
+                                                    if tx_io
+                                                        .write_and_flush(tx_msg.as_bytes())
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        break 'session;
+                                                    }
+                                                }
+                                                StratumEvent::ShowMessage(msg) => {
+                                                    info!("Pool message: {}", msg);
+                                                }
                                                 StratumEvent::Reconnect { host, port, wait_s } => {
                                                     warn!(
                                                         "Stratum client.reconnect requested (wait={}s)",
@@ -781,7 +806,7 @@ async fn stratum_task_inner(stack: Stack<'static>) -> ! {
                                                             port.unwrap_or(p.port),
                                                         ));
                                                     }
-                                                    reconnect_wait_s = Some((wait_s.min(30)) as u64);
+                                                    reconnect_wait_s = Some(wait_s.clamp(2, 30) as u64);
                                                     intentional_break = true;
                                                     break 'session;
                                                 }

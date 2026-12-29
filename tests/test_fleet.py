@@ -241,6 +241,49 @@ class TestFleetCommands(unittest.TestCase):
             self.assertEqual(fleet.main(["ota", "/nonexistent/fw.bin"]), 2)
             self.assertEqual(fleet.main(["restore", "/nonexistent/bak.json"]), 2)
 
+    def test_seed_discovery_and_v160_commands(self):
+        def fake_req(ip, path, method="GET", **_kw):
+            if path == "/api/peers":
+                return 200, json.dumps([{"ip": "192.168.4.30", "hostname": "nm2"}]).encode()
+            if path == "/probe":
+                return 200, json.dumps({
+                    "version": "1.6.0-rs", "hostname": "AltiTemp" if ip.endswith(".60") else "nm2",
+                    "ota_slot": "ota_1", "pool_connected": True, "temp_c": 42.0,
+                    "has_env": ip.endswith(".60"), "hasDualOta": True,
+                }).encode()
+            if path == "/api/diag":
+                return 200, json.dumps({
+                    "heap_free": 110000, "hw_false_hits": 0, "hw_stalls": 0, "incidents": [], "last_crash": "",
+                }).encode()
+            if path == "/api/env":
+                return 200, json.dumps({
+                    "sensor": "BME688", "temp_c": 21.5, "humidity": 48.0,
+                    "pressure_hpa": 1012.3, "co2_ppm": 0, "has_lux": False, "has_power": False,
+                }).encode()
+            if path == "/api/logs":
+                return 200, b"[I] boot ok\n[W] wifi_drop\n"
+            return 200, b"{}"
+
+        with mock.patch.object(fleet, "http_req", side_effect=fake_req):
+            nodes = fleet.discover_nodes("", "", seed_arg="192.168.4.60")
+            self.assertEqual(len(nodes), 2)
+            self.assertEqual(fleet.cmd_doctor(nodes, "", as_json=False), 0)
+            self.assertEqual(fleet.cmd_env(nodes, as_json=False), 0)
+            self.assertEqual(fleet.cmd_logs(nodes, "", grep_pat="wifi_drop", tail_n=5), 0)
+            self.assertEqual(fleet.cmd_rollback(nodes, "", assume_yes=True, dry_run=True), 0)
+
+        # Dry-run mine/screen must not invoke POST
+        with (
+            mock.patch.object(fleet, "discover_nodes", return_value=self.nodes),
+            mock.patch.object(fleet, "http_req", side_effect=AssertionError("should not POST on dry-run")),
+        ):
+            self.assertEqual(fleet.main(["mine", "eco-on", "--dry-run"]), 0)
+            self.assertEqual(fleet.main(["screen", "off", "--dry-run"]), 0)
+
+        # 0 nodes found returns non-zero exit code
+        with mock.patch.object(fleet, "discover_nodes", return_value=[]):
+            self.assertEqual(fleet.main(["diag"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

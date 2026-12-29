@@ -204,6 +204,7 @@ async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
         }
 
         let mut last_hb: Option<Instant> = None;
+        let mut last_rx_flash: Option<Instant> = None;
         loop {
             if !stack.is_link_up() {
                 break;
@@ -250,31 +251,41 @@ async fn udp_celebration_inner(stack: Stack<'static>) -> ! {
                     }
                 }
                 embassy_futures::select::Either3::Third(Ok((n, ep))) if n > 0 => {
-                    let local_ip = stack
+                    let Some(local_ip) = stack
                         .config_v4()
-                        .map(|c| embassy_net::IpAddress::Ipv4(c.address.address()));
-                    if local_ip != Some(ep.endpoint.addr)
+                        .map(|c| embassy_net::IpAddress::Ipv4(c.address.address()))
+                    else {
+                        continue;
+                    };
+                    if local_ip != ep.endpoint.addr
                         && let Ok(s) = core::str::from_utf8(&pkt[..n])
                     {
                         let ev = cyd_miner_rs::json_str(s, &["event"]);
                         if matches!(ev, Some("hb" | "share" | "block")) {
                             let sender = cyd_miner_rs::json_str(s, &["host"]).unwrap_or("");
                             let embassy_net::IpAddress::Ipv4(v4) = ep.endpoint.addr;
+                            let now = Instant::now();
                             cyd_miner_rs::web::record_lan_peer(
                                 v4.octets(),
                                 sender,
-                                Instant::now().as_secs() as u32,
+                                now.as_secs() as u32,
                             );
-                            match ev {
-                                Some("block") => {
-                                    let name = if sender.is_empty() { "peer" } else { sender };
-                                    info!("Fleet block celebration received from {}", name);
-                                    set_evt(EVT_BLOCK_FLASH);
+                            let cooled = last_rx_flash
+                                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5));
+                            if cooled {
+                                match ev {
+                                    Some("block") => {
+                                        let name = if sender.is_empty() { "peer" } else { sender };
+                                        info!("Fleet block celebration received from {}", name);
+                                        set_evt(EVT_BLOCK_FLASH);
+                                        last_rx_flash = Some(now);
+                                    }
+                                    Some("share") => {
+                                        set_evt(EVT_SHARE_FLASH);
+                                        last_rx_flash = Some(now);
+                                    }
+                                    _ => {}
                                 }
-                                Some("share") => {
-                                    set_evt(EVT_SHARE_FLASH);
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -352,7 +363,12 @@ pub async fn http_task(stack: Stack<'static>) {
                 true
             }
             WebAction::TestAlert => {
-                let host = with_config(|c| c.resolved_hostname());
+                let (has_url, host) = with_config(|c| {
+                    (!c.alert_url.trim_ascii().is_empty(), c.resolved_hostname())
+                });
+                if !has_url {
+                    return false;
+                }
                 let mut msg: String<96> = String::new();
                 let _ = write!(
                     msg,
@@ -417,6 +433,7 @@ async fn sntp_task_inner(stack: Stack<'static>) -> ! {
         stack.wait_config_up().await;
 
         let (custom_ntp, local_only) = with_config(|c| (c.ntp_host.clone(), c.local_only_chain));
+        let cfg_gen_at_sync = CFG_GEN.get();
         let host_s: String<48> =
             if !custom_ntp.is_empty() && (local_only || srv_idx.is_multiple_of(2)) {
                 custom_ntp
@@ -424,7 +441,8 @@ async fn sntp_task_inner(stack: Stack<'static>) -> ! {
                 Timer::after(Duration::from_secs(30)).await;
                 continue;
             } else {
-                cyd_miner_rs::hstr(NTP_SERVERS[srv_idx % NTP_SERVERS.len()])
+                let pub_idx = if custom_ntp.is_empty() { srv_idx } else { srv_idx / 2 };
+                cyd_miner_rs::hstr(NTP_SERVERS[pub_idx % NTP_SERVERS.len()])
             };
         let host = host_s.as_str();
         let addr = match embassy_time::with_timeout(
@@ -483,9 +501,16 @@ async fn sntp_task_inner(stack: Stack<'static>) -> ! {
         };
         if synced {
             srv_idx = 0;
+            let wake_at = Instant::now() + Duration::from_secs(6 * 3600);
+            while Instant::now() < wake_at {
+                Timer::after(Duration::from_secs(30)).await;
+                if CFG_GEN.get() != cfg_gen_at_sync || !WIFI_CONNECTED.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
         } else {
             srv_idx = srv_idx.wrapping_add(1);
+            Timer::after(Duration::from_secs(15)).await;
         }
-        Timer::after(Duration::from_secs(if synced { 6 * 3600 } else { 15 })).await;
     }
 }

@@ -2,8 +2,8 @@
 //! plus lightweight outbound webhook alerts (`ntfy.sh` / Discord / custom HTTP(S)).
 
 use crate::https::{
-    BufferedStream, HttpStream, alloc_tls_bufs, http_get_many, https_get_many_ip,
-    open_tcp_with_timeout, open_tls, parse_http_url, read_http_head, try_alloc_vec,
+    BufferedStream, HttpStream, SplitTcp, alloc_tls_bufs, http_get_many, https_get_many_ip_port,
+    open_tcp_with_timeout, open_tls_split, parse_http_url, read_http_head, try_alloc_vec,
 };
 use core::fmt::Write;
 use embassy_net::Stack;
@@ -46,9 +46,11 @@ fn parse_bch_fee_sat(s: &str) -> Option<u16> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn gated_https_get_many<P: Fn() -> bool>(
+async fn gated_https_get_many_port<P: Fn() -> bool>(
     stack: Stack<'static>,
     host: &str,
+    port: u16,
+    hdr_host: &str,
     paths: &[&str],
     resp_buf: &mut [u8],
     is_paused: &P,
@@ -75,8 +77,32 @@ async fn gated_https_get_many<P: Fn() -> bool>(
     let Some((mut tls_rx, mut tls_tx)) = alloc_tls_bufs() else {
         return false;
     };
-    https_get_many_ip(stack, host, ip, paths, &mut tls_rx, &mut tls_tx, resp_buf, on_resp).await;
+    https_get_many_ip_port(
+        stack,
+        host,
+        ip,
+        port,
+        hdr_host,
+        paths,
+        &mut tls_rx,
+        &mut tls_tx,
+        resp_buf,
+        on_resp,
+    )
+    .await;
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gated_https_get_many<P: Fn() -> bool>(
+    stack: Stack<'static>,
+    host: &str,
+    paths: &[&str],
+    resp_buf: &mut [u8],
+    is_paused: &P,
+    on_resp: &mut dyn FnMut(usize, &str),
+) -> bool {
+    gated_https_get_many_port(stack, host, 443, host, paths, resp_buf, is_paused, on_resp).await
 }
 
 fn is_discord_host(host: &str) -> bool {
@@ -92,7 +118,7 @@ fn is_discord_host(host: &str) -> bool {
 }
 
 async fn post_webhook_stream(
-    stream: &mut HttpStream<'_, '_>,
+    stream: &mut HttpStream<'_, '_, '_>,
     req: &[u8],
     payload: &[u8],
     title: &str,
@@ -142,7 +168,7 @@ pub async fn send_webhook_alert<P: Fn() -> bool>(
     if is_paused() {
         return false;
     }
-    let Some(mut rx_buf) = try_alloc_vec(1024, 0u8) else {
+    let Some(mut rx_buf) = try_alloc_vec(1536, 0u8) else {
         return false;
     };
     let Some(mut tx_buf) = try_alloc_vec(512, 0u8) else {
@@ -230,6 +256,16 @@ pub async fn send_webhook_alert<P: Fn() -> bool>(
         return false;
     }
 
+    // Connect TCP BEFORE locking TLS_GATE so a down/firewalled webhook never blocks OTA/mining for 4 s.
+    let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+    if open_tcp_with_timeout(&mut sock, ip, u.port, 4, if u.is_tls { 8 } else { 6 })
+        .await
+        .is_err()
+    {
+        warn!("Alert webhook connect failed ({})", u.host);
+        return false;
+    }
+
     if u.is_tls {
         let _gate = crate::TLS_GATE.lock().await;
         if is_paused() {
@@ -239,23 +275,19 @@ pub async fn send_webhook_alert<P: Fn() -> bool>(
         let Some((mut tls_rx, mut tls_tx)) = alloc_tls_bufs() else {
             return false;
         };
-        let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        if open_tcp_with_timeout(&mut sock, ip, u.port, 4, 8).await.is_err() {
-            warn!("Alert webhook connect failed ({})", u.host);
-            return false;
-        }
-        let Ok(mut tls) = open_tls(sock, u.host, &mut tls_rx, &mut tls_tx, 6).await else {
+        let (rx_raw, tx_raw) = sock.split();
+        let rx_cell = core::cell::RefCell::new(rx_raw);
+        let tx_cell = core::cell::RefCell::new(tx_raw);
+        let Ok(mut tls) =
+            open_tls_split(SplitTcp::new(&rx_cell, &tx_cell), u.host, &mut tls_rx, &mut tls_tx, 6)
+                .await
+        else {
             warn!("Alert webhook TLS failed ({})", u.host);
             return false;
         };
         let mut stream = HttpStream::Tls(&mut tls);
         post_webhook_stream(&mut stream, req.as_bytes(), payload.as_bytes(), title).await
     } else {
-        let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        if open_tcp_with_timeout(&mut sock, ip, u.port, 4, 6).await.is_err() {
-            warn!("Alert webhook connect failed ({})", u.host);
-            return false;
-        }
         let mut stream = HttpStream::Tcp(&mut sock);
         post_webhook_stream(&mut stream, req.as_bytes(), payload.as_bytes(), title).await
     }
@@ -281,24 +313,48 @@ async fn poll_chain_once<P: Fn() -> bool>(
     let mut got_h = false;
     let mut got_fee = false;
 
-    // Optional self-hosted plain-HTTP mempool/esplora endpoint override (zero TLS RAM).
+    // Optional self-hosted HTTP or HTTPS mempool/esplora endpoint override (Umbrel/Start9/LAN proxy).
     if coin != "bch"
         && !chain_url.is_empty()
         && let Ok(u) = parse_http_url(chain_url)
     {
-        if u.is_tls {
-            warn!("chain_api_url must use http:// (ignoring https:// override)");
-        } else {
-            let raw_base = u.path.split('?').next().unwrap_or("").trim_end_matches('/');
-            let base = raw_base.strip_suffix("/api").unwrap_or(raw_base);
-            let mut p_h: String<96> = String::new();
-            let mut p_f: String<96> = String::new();
-            let mut p_e: String<96> = String::new();
-            if write!(p_h, "{}/api/blocks/tip/height", base).is_ok()
-                && write!(p_f, "{}/api/v1/fees/recommended", base).is_ok()
-                && write!(p_e, "{}/api/fee-estimates", base).is_ok()
-            {
-                let hdr_host = u.header_host();
+        let raw_base = u.path.split('?').next().unwrap_or("").trim_end_matches('/');
+        let base = raw_base.strip_suffix("/api").unwrap_or(raw_base);
+        let mut p_h: String<96> = String::new();
+        let mut p_f: String<96> = String::new();
+        let mut p_e: String<96> = String::new();
+        if write!(p_h, "{}/api/blocks/tip/height", base).is_ok()
+            && write!(p_f, "{}/api/v1/fees/recommended", base).is_ok()
+            && write!(p_e, "{}/api/fee-estimates", base).is_ok()
+        {
+            let hdr_host = u.header_host();
+            let mut handle_custom = |idx: usize, body: &str| {
+                if idx == 0 {
+                    if let Ok(h) = body.trim_ascii().parse::<u32>() {
+                        stats.block_height = h;
+                        got_h = true;
+                        round_ok = true;
+                    }
+                } else if let Some(f) = parse_u32_field(body, "fastestFee")
+                    .or_else(|| parse_u32_field(body, "1"))
+                {
+                    stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
+                    got_fee = true;
+                }
+            };
+            if u.is_tls {
+                let _ = gated_https_get_many_port(
+                    stack,
+                    u.host,
+                    u.port,
+                    hdr_host,
+                    &[p_h.as_str(), p_f.as_str()],
+                    &mut resp_buf,
+                    is_paused,
+                    &mut handle_custom,
+                )
+                .await;
+            } else {
                 http_get_many(
                     stack,
                     u.host,
@@ -306,24 +362,30 @@ async fn poll_chain_once<P: Fn() -> bool>(
                     hdr_host,
                     &[p_h.as_str(), p_f.as_str()],
                     &mut resp_buf,
-                    &mut |idx, body| {
-                        if idx == 0 {
-                            if let Ok(h) = body.trim_ascii().parse::<u32>() {
-                                stats.block_height = h;
-                                got_h = true;
-                                round_ok = true;
-                            }
-                        } else if let Some(f) = parse_u32_field(body, "fastestFee")
-                            .or_else(|| parse_u32_field(body, "1"))
-                        {
-                            stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
-                            got_fee = true;
-                        }
-                    },
+                    &mut handle_custom,
                 )
                 .await;
-                // Self-hosted Esplora/Electrs serves fees at /api/fee-estimates rather than /api/v1/fees/recommended
-                if got_h && !got_fee {
+            }
+            if got_h && !got_fee {
+                let mut handle_esplora = |_: usize, body: &str| {
+                    if let Some(f) = parse_u32_field(body, "1") {
+                        stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
+                        got_fee = true;
+                    }
+                };
+                if u.is_tls {
+                    let _ = gated_https_get_many_port(
+                        stack,
+                        u.host,
+                        u.port,
+                        hdr_host,
+                        &[p_e.as_str()],
+                        &mut resp_buf,
+                        is_paused,
+                        &mut handle_esplora,
+                    )
+                    .await;
+                } else {
                     http_get_many(
                         stack,
                         u.host,
@@ -331,12 +393,7 @@ async fn poll_chain_once<P: Fn() -> bool>(
                         hdr_host,
                         &[p_e.as_str()],
                         &mut resp_buf,
-                        &mut |_, body| {
-                            if let Some(f) = parse_u32_field(body, "1") {
-                                stats.fast_fee_sat = f.min(u16::MAX as u32) as u16;
-                                got_fee = true;
-                            }
-                        },
+                        &mut handle_esplora,
                     )
                     .await;
                 }

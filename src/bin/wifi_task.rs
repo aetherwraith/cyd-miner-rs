@@ -23,17 +23,28 @@ async fn update_wifi_scan(controller: &mut WifiController<'static>) -> bool {
     let Ok(_gate) = cyd_miner_rs::TLS_GATE.try_lock() else {
         return false;
     };
-    if let Ok(aps) = controller.scan_async(&ScanConfig::default().with_max(16)).await {
+    if let Ok(mut aps) = controller.scan_async(&ScanConfig::default().with_max(16)).await {
+        // Sort by strongest RSSI first and deduplicate multi-BSSID mesh APs so top 10 unique SSIDs appear.
+        aps.sort_by_key(|a| core::cmp::Reverse(a.signal_strength));
         let mut js: String<512> = String::new();
         let _ = js.push('[');
-        for ap in aps.iter().take(10) {
-            if ap.ssid.is_empty() {
+        let mut seen: heapless::Vec<heapless::String<32>, 10> = heapless::Vec::new();
+        for ap in aps.iter() {
+            if ap.ssid.is_empty() || seen.iter().any(|s| s.as_str() == ap.ssid.as_str()) {
                 continue;
             }
-            let mut item: String<96> = String::new();
+            if seen.push(cyd_miner_rs::hstr(ap.ssid.as_str())).is_err() {
+                break;
+            }
+            let open = matches!(ap.auth_method, Some(esp_radio::wifi::AuthenticationMethod::None));
+            let mut item: String<112> = String::new();
             let _ = item.push_str("{\"ssid\":\"");
             let _ = cyd_miner_rs::write_json_escaped(&mut item, ap.ssid.as_str());
-            let _ = write!(item, "\",\"rssi\":{}}}", ap.signal_strength);
+            let _ = write!(
+                item,
+                "\",\"rssi\":{},\"ch\":{},\"open\":{}}}",
+                ap.signal_strength, ap.channel, open
+            );
             let need_comma = js.len() > 1;
             if js.len() + usize::from(need_comma) + item.len() < js.capacity() {
                 if need_comma {
@@ -114,8 +125,8 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                 ))
         };
 
-        if let Err(e) = controller.set_config(&WifiModeConfig::Station(sta_cfg)) {
-            warn!("WiFi set_config err: {:?}", e);
+        if controller.set_config(&WifiModeConfig::Station(sta_cfg)).is_err() {
+            warn!("WiFi set_config err");
             if !ever_connected {
                 boot_sta_fails = boot_sta_fails.saturating_add(1);
                 if boot_sta_fails >= 6 {
@@ -130,8 +141,17 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
         }
 
         info!("WiFi connecting to '{}'...", ssid);
-        match controller.connect_async().await {
-            Ok(_) => {
+        let conn_res = embassy_futures::select::select(
+            embassy_time::with_timeout(Duration::from_secs(20), controller.connect_async()),
+            async {
+                while !WIFI_RECONNECT.load(Ordering::Relaxed) {
+                    Timer::after(Duration::from_millis(250)).await;
+                }
+            },
+        )
+        .await;
+        match conn_res {
+            embassy_futures::select::Either::First(Ok(Ok(_))) => {
                 info!("WiFi connected!");
                 ever_connected = true;
                 boot_sta_fails = 0;
@@ -157,8 +177,10 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                                 let now_s = Instant::now().as_secs() as u32;
                                 let http_idle = now_s.saturating_sub(last_http_activity_secs()) >= 15;
                                 let desired_ps = (!MINING_ENABLED.load(Ordering::Relaxed)
-                                    || THERMAL_THROTTLE.load(Ordering::Relaxed))
+                                    || THERMAL_THROTTLE.load(Ordering::Relaxed)
+                                    || ECO_MODE.load(Ordering::Relaxed))
                                     && !OTA_ACTIVE.load(Ordering::Acquire)
+                                    && !cyd_miner_rs::tls_active()
                                     && http_idle;
                                 if desired_ps != ps_min {
                                     want_ps_min = desired_ps;
@@ -247,8 +269,12 @@ pub async fn wifi_task(mut controller: WifiController<'static>) {
                 record_incident(Instant::now().as_secs() as u32, "wifi_drop");
                 let _ = controller.disconnect_async().await;
             }
-            Err(e) => {
-                warn!("WiFi connect err: {:?}", e);
+            embassy_futures::select::Either::Second(()) => {
+                info!("WiFi connect interrupted by config update");
+                let _ = controller.disconnect_async().await;
+            }
+            embassy_futures::select::Either::First(_) => {
+                warn!("WiFi connect err/timeout");
                 WIFI_CONNECTED.store(false, Ordering::Relaxed);
                 if !ever_connected {
                     boot_sta_fails = boot_sta_fails.saturating_add(1);

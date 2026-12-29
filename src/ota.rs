@@ -2,8 +2,8 @@
 //! and streaming `POST /update` / URL OTA handler for `cyd-miner-rs`.
 
 use crate::https::{
-    BufferedStream, ChunkedReader, HttpStream, ParsedHttpUrl, alloc_tls_bufs,
-    open_tcp_with_timeout, open_tls, parse_http_url, read_http_head, send_all, try_alloc_vec,
+    BufferedStream, ChunkedReader, HttpStream, ParsedHttpUrl, SplitTcp, alloc_tls_bufs,
+    open_tcp_with_timeout, open_tls_split, parse_http_url, read_http_head, send_all, try_alloc_vec,
     write_get_request_range,
 };
 use crate::sha256_miner::{HmacSha256, Sha256State, ct_eq_32};
@@ -176,7 +176,7 @@ where
 /// Format and transmit a GET request in a tightly scoped buffer so `req: String<896>`
 /// does not stay live across the OTA streaming `.await`.
 async fn send_ota_get(
-    stream: &mut HttpStream<'_, '_>,
+    stream: &mut HttpStream<'_, '_, '_>,
     parsed: &ParsedHttpUrl<'_>,
     range_start: Option<u32>,
 ) -> Result<(), &'static str> {
@@ -236,7 +236,7 @@ where
             .flatten()
             .ok_or("ota dns failed")?;
 
-            let mut rx_buf = try_alloc_vec(2048, 0u8).ok_or("low heap for ota rx")?;
+            let mut rx_buf = try_alloc_vec(4096, 0u8).ok_or("low heap for ota rx")?;
             let mut tx_buf = try_alloc_vec(512, 0u8).ok_or("low heap for ota tx")?;
             let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
             open_tcp_with_timeout(&mut sock, ip, parsed.port, 10, 15)
@@ -254,15 +254,24 @@ where
                     tls_bufs = Some(alloc_tls_bufs().ok_or("low heap for tls ota")?);
                 }
                 let (tls_rx, tls_tx) = tls_bufs.as_mut().unwrap();
-                let mut tls = open_tls(sock, parsed.host, tls_rx, tls_tx, 10)
-                    .await
-                    .map_err(|e| {
-                        if e.contains("timeout") {
-                            "ota tls handshake timeout"
-                        } else {
-                            "ota tls handshake failed"
-                        }
-                    })?;
+                let (rx_raw, tx_raw) = sock.split();
+                let rx_cell = core::cell::RefCell::new(rx_raw);
+                let tx_cell = core::cell::RefCell::new(tx_raw);
+                let mut tls = open_tls_split(
+                    SplitTcp::new(&rx_cell, &tx_cell),
+                    parsed.host,
+                    tls_rx,
+                    tls_tx,
+                    10,
+                )
+                .await
+                .map_err(|e| {
+                    if e.contains("timeout") {
+                        "ota tls handshake timeout"
+                    } else {
+                        "ota tls handshake failed"
+                    }
+                })?;
                 let mut stream = HttpStream::Tls(&mut tls);
                 send_ota_get(&mut stream, &parsed, range_start).await?;
                 read_hdrs_and_stream(
@@ -398,7 +407,7 @@ enum HdrStreamRes {
 
 #[allow(clippy::too_many_arguments)]
 async fn read_hdrs_and_stream<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
-    stream: &mut HttpStream<'_, '_>,
+    stream: &mut HttpStream<'_, '_, '_>,
     loc_buf: &mut String<768>,
     flash: &mut Flash<'_, Blocking>,
     expected_sha256: Option<[u8; 32]>,
@@ -1027,7 +1036,7 @@ impl OtaWriter {
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_ota_chunked<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
-    bs: &mut BufferedStream<'_, HttpStream<'_, '_>>,
+    bs: &mut BufferedStream<'_, HttpStream<'_, '_, '_>>,
     flash: &mut Flash<'_, Blocking>,
     expected_sha256: Option<[u8; 32]>,
     expected_hmac: Option<(&[u8], [u8; 32])>,
@@ -1038,7 +1047,14 @@ async fn stream_ota_chunked<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
     on_progress(0);
     let (part_off, part_cap, next_slot) =
         resolve_ota_target(flash, enter_flash, exit_flash).await?;
-    info!("OTA write starting -> slot {:?}", next_slot);
+    info!(
+        "OTA write starting -> slot {}",
+        match next_slot {
+            AppPartitionSubType::Ota0 => "ota_0",
+            AppPartitionSubType::Ota1 => "ota_1",
+            _ => "ota",
+        }
+    );
 
     let mut w = OtaWriter::new(
         part_off,
@@ -1086,7 +1102,7 @@ async fn stream_ota_chunked<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
-    sock: &mut HttpStream<'_, '_>,
+    sock: &mut HttpStream<'_, '_, '_>,
     flash: &mut Flash<'_, Blocking>,
     initial_body: &[u8],
     content_length: Option<usize>,
@@ -1129,7 +1145,14 @@ async fn stream_ota_impl<E: AsyncFnMut(), X: AsyncFnMut(), P: FnMut(u8)>(
                 return Err("image exceeds OTA partition size");
             }
         }
-        info!("OTA write starting -> slot {:?}", next_slot);
+        info!(
+        "OTA write starting -> slot {}",
+        match next_slot {
+            AppPartitionSubType::Ota0 => "ota_0",
+            AppPartitionSubType::Ota1 => "ota_1",
+            _ => "ota",
+        }
+    );
         let est_total = content_length.unwrap_or(part_cap);
         (
             part_cap,

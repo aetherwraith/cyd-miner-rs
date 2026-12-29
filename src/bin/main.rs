@@ -52,7 +52,7 @@ use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
 use esp_hal::flash::{Config as FlashConfig, Flash, MultiCoreStrategy};
 use esp_hal::gpio::{AnyPin, DriveMode, Input, InputConfig, Level, Output, OutputConfig, Pull};
-use esp_hal::ledc::channel::{self, ChannelIFace};
+use esp_hal::ledc::channel::{self, ChannelHW, ChannelIFace};
 use esp_hal::ledc::timer::{self, TimerIFace};
 use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
 use esp_hal::rng::Rng;
@@ -74,7 +74,7 @@ use mipidsi::models::{ILI9341Rgb565, Model, ST7789};
 use mipidsi::options::{ColorInversion, ColorOrder, ModelOptions, Orientation, RefreshOrder};
 
 #[repr(align(4))]
-struct AlignedDiBuf([u8; 2048]);
+struct AlignedDiBuf([u8; 512]);
 
 /// Runtime-selectable CYD display driver (`ILI9341` default or `ST7789` for dual-USB CYD boards)
 /// with a single concrete `mipidsi::Display` type (zero draw-code duplication / flash bloat).
@@ -127,25 +127,30 @@ fn apply_panel_mode<DI>(
     let _ = unsafe { display.dcs().write_command(madctl) };
 }
 
-fn set_bl_duty<'a, CH: ChannelIFace<'a, LowSpeed>>(
+/// Perceptual gamma (~2.0) mapping from 0..=100% UI brightness to 10-bit LEDC duty (0..=1023).
+/// Gives ultra-smooth low-end dimming at 1-15% (1% = 2/1023 = 0.2% physical duty) for Night Clock.
+#[inline]
+fn bl_gamma_10bit(pct: u8) -> u32 {
+    if pct == 0 {
+        0
+    } else {
+        let p = (pct.min(100)) as u32;
+        ((p * p * 1023) / 10_000).max(2)
+    }
+}
+
+fn set_bl_duty<'a, CH: ChannelIFace<'a, LowSpeed> + ChannelHW>(
     bl_ch: &CH,
     cur_bl: &mut u8,
     target: u8,
-    fade_ms: u16,
+    _fade_ms: u16,
 ) {
     let t = target.min(100);
     if t == *cur_bl {
         return;
     }
-    if fade_ms > 0
-        && !bl_ch.is_duty_fade_running()
-        && bl_ch.start_duty_fade(*cur_bl, t, fade_ms).is_ok()
-    {
-        *cur_bl = t;
-    } else {
-        let _ = bl_ch.set_duty(t);
-        *cur_bl = t;
-    }
+    bl_ch.set_duty_hw(bl_gamma_10bit(t));
+    *cur_bl = t;
 }
 
 fn compute_night_frac(
@@ -576,6 +581,14 @@ fn publish_telemetry(
             t.ota_state = ota_state;
             t.ota_error.clone_from(&ota_error);
             t.sha256_required = cfg.ota_require_sha256;
+            t.eco_mode = cfg.eco_mode;
+            t.psu_sag = PSU_SAG_ACTIVE.load(Ordering::Relaxed);
+            t.active_tab = match snap.tab {
+                ScreenTab::Dash => "Dash",
+                ScreenTab::Bench => "Bench",
+                ScreenTab::Info => "Info",
+                ScreenTab::Env => "Env",
+            };
         }
     });
 }
@@ -679,7 +692,7 @@ fn ensure_screen_awake<'a, DI, CH>(
     now: Instant,
 ) where
     DI: mipidsi::interface::Interface<Word = u8>,
-    CH: ChannelIFace<'a, LowSpeed>,
+    CH: ChannelIFace<'a, LowSpeed> + ChannelHW,
 {
     *screen_on = true;
     snap.night_clock_active = false;
@@ -707,7 +720,7 @@ fn sleep_screen<'a, DI, CH>(
     screen_on: &mut bool,
 ) where
     DI: mipidsi::interface::Interface<Word = u8>,
-    CH: ChannelIFace<'a, LowSpeed>,
+    CH: ChannelIFace<'a, LowSpeed> + ChannelHW,
 {
     *screen_on = false;
     set_bl_duty(bl_ch, cur_bl, 0, 0);
@@ -786,6 +799,7 @@ async fn main(spawner: Spawner) -> ! {
     SHARES_REJ.set(cfg.shares_rej_total);
     SHARES_STALE.set(cfg.shares_stale_total);
     MINING_ENABLED.store(cfg.mining_enabled, Ordering::Relaxed);
+    ECO_MODE.store(cfg.eco_mode, Ordering::Relaxed);
     BRIGHTNESS_PCT.set(cfg.brightness.clamp(1, 100) as u32);
     let init_shared_cfg = cfg.clone();
     SHARED_CFG.with_mut(|c| *c = Some(init_shared_cfg));
@@ -804,13 +818,13 @@ async fn main(spawner: Spawner) -> ! {
         .with_tx(peripherals.GPIO1)
         .with_rx(peripherals.GPIO3);
 
-    // Backlight GPIO 21 + Active-low RGB LED (R=4, G=17, B=16) sharing a single 5 kHz LEDC Timer0
+    // Backlight GPIO 21 (10-bit gamma) + Active-low RGB LED (R=4, G=17, B=16) sharing 5 kHz LEDC Timer0
     let mut ledc = Ledc::new(peripherals.LEDC);
     ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
     let mut pwm_timer = ledc.timer::<LowSpeed>(timer::Number::Timer0);
     pwm_timer
         .configure(timer::config::Config {
-            duty: timer::config::Duty::Duty8Bit,
+            duty: timer::config::Duty::Duty10Bit,
             clock_source: timer::LSClockSource::APBClk,
             frequency: Rate::from_khz(5),
         })
@@ -821,10 +835,11 @@ async fn main(spawner: Spawner) -> ! {
     bl_ch
         .configure(channel::config::Config {
             timer: &pwm_timer,
-            duty_pct: cur_bl,
+            duty_pct: 0,
             drive_mode: DriveMode::PushPull,
         })
         .expect("BL channel");
+    bl_ch.set_duty_hw(bl_gamma_10bit(cur_bl));
 
     let mut ch_r = ledc.channel(channel::Number::Channel1, peripherals.GPIO4);
     let mut ch_g = ledc.channel(channel::Number::Channel2, peripherals.GPIO17);
@@ -839,16 +854,14 @@ async fn main(spawner: Spawner) -> ! {
     }
     let _ = ch_r.set_duty(60); // Boot red pulse
 
-    // Display SPI2: 40 MHz (ESP32 GPIO matrix limit), 64 B CPU-FIFO threshold for tiny 1-4 B DCS
-    // commands (~10x lower overhead), 4-byte aligned `di_buf` + 512 B DMA staging buffer (-1.5 KB .bss).
+    // Display SPI2: 40 MHz (ESP32 GPIO matrix limit), 4-byte aligned 512 B `di_buf` matched to 512 B DMA staging buffer (-1.5 KB .bss).
     let dma_rx_buf = dma_rx_buffer!(32).expect("DMA rx buf");
     let dma_tx_buf = dma_tx_buffer!(512).expect("DMA tx buf");
     let spi = Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
             .with_frequency(Rate::from_mhz(40))
-            .with_mode(Mode::_0)
-            .with_min_async_transfer_size(64),
+            .with_mode(Mode::_0),
     )
     .expect("SPI2 init")
     .with_sck(peripherals.GPIO14)
@@ -861,7 +874,7 @@ async fn main(spawner: Spawner) -> ! {
     let dc = Output::new(peripherals.GPIO2, Level::Low, OutputConfig::default());
     let spi_dev = ExclusiveDevice::new_no_delay(spi, cs).expect("SPI device");
 
-    let mut di_buf = AlignedDiBuf([0u8; 2048]);
+    let mut di_buf = AlignedDiBuf([0u8; 512]);
     let di = SpiInterface::new(spi_dev, dc, &mut di_buf.0);
     let mut delay = Delay::new();
     let panel = if cfg.st7789 {
@@ -1248,6 +1261,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut last_touch = Instant::now();
     let mut touch_down_at: Option<Instant> = None;
     let mut touch_down_pos: (i32, i32) = (0, 0);
+    let mut touch_last_pos: (i32, i32) = (0, 0);
     let mut touch_last_seen = Instant::now();
     let mut touch_long_fired = false;
     let mut last_tap_info: Option<(Instant, bool)> = None;
@@ -1276,6 +1290,8 @@ async fn main(spawner: Spawner) -> ! {
     let mut env_hot_active = false;
     let mut phase_tick: u8 = 0;
     let mut chime_until: Option<Instant> = None;
+    let mut chime_notes: ([u16; 3], u8, u8) = ([0; 3], 0, 0); // (fsteps, next_idx, count)
+    let mut psu_sag_streak: u8 = 0;
     let mut prev_storm_alert = false;
     let mut co2_alert_active = false;
     let mut mold_alert_active = false;
@@ -1311,6 +1327,8 @@ async fn main(spawner: Spawner) -> ! {
         let cur_sw = if safe_mode
             || !MINING_ENABLED.load(Ordering::Relaxed)
             || THERMAL_THROTTLE.load(Ordering::Relaxed)
+            || cfg.eco_mode
+            || PSU_SAG_ACTIVE.load(Ordering::Relaxed)
         {
             Timer::after(Duration::from_millis(8)).await;
             SW_HASHES.load(Ordering::Relaxed)
@@ -1506,6 +1524,7 @@ async fn main(spawner: Spawner) -> ! {
             // Persist config to flash if updated via CLI, Web, or stats flush
             if !ota_busy && take_evt(EVT_CONFIG_DIRTY) {
                 record_phase(PHASE_FLASH_SAVE, snap.uptime_secs);
+                ECO_MODE.store(cfg.eco_mode, Ordering::Relaxed);
                 let cfg_clone = cfg.clone();
                 SHARED_CFG.with_mut(|c| *c = Some(cfg_clone));
                 CFG_GEN.inc();
@@ -1673,8 +1692,10 @@ async fn main(spawner: Spawner) -> ! {
             if take_evt(EVT_BLOCK_FLASH) {
                 block_alert_until = Some(now + Duration::from_secs(30));
                 if cfg.dac_chime && !(cfg.night_dim && last_night_frac > 0.05) {
-                    dac2_chime_start(9);
-                    chime_until = Some(now + Duration::from_millis(250));
+                    // 3-note ascending melodic arpeggio for BLOCK FOUND!
+                    dac2_chime_start(6);
+                    chime_notes = ([6, 8, 10], 1, 3);
+                    chime_until = Some(now + Duration::from_millis(120));
                 }
                 if !screen_on
                     || display.is_sleeping()
@@ -1788,6 +1809,28 @@ async fn main(spawner: Spawner) -> ! {
                         snap.mining_enabled = eff_m;
                         if MINING_ENABLED.swap(eff_m, Ordering::AcqRel) && !eff_m {
                             abort_hw_mining();
+                        }
+                    }
+                    MqttCmd::EcoMode(b) => {
+                        if cfg.eco_mode != b {
+                            cfg.eco_mode = b;
+                            ECO_MODE.store(b, Ordering::Relaxed);
+                            set_evt(EVT_CONFIG_DIRTY);
+                        }
+                    }
+                    MqttCmd::Tab(t) => {
+                        let next_tab = match t {
+                            1 => ScreenTab::Bench,
+                            2 => ScreenTab::Info,
+                            3 if snap.env.connected => ScreenTab::Env,
+                            _ => ScreenTab::Dash,
+                        };
+                        if snap.tab != next_tab {
+                            snap.tab = next_tab;
+                            persist_ui_view(&snap);
+                            last_cycle = now;
+                            manual_nav = true;
+                            redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
                         }
                     }
                     MqttCmd::PoolPrimary => {
@@ -1977,7 +2020,10 @@ async fn main(spawner: Spawner) -> ! {
                                 if x0.abs_diff(x1) >= 100 && y0.abs_diff(y1) >= 100 {
                                     cfg.touch_cal = [x0, x1, y0, y1];
                                     set_evt(EVT_CONFIG_DIRTY);
-                                    info!("Touch calibrated: {:?}", cfg.touch_cal);
+                                    info!(
+                                        "Touch calibrated: x={}..{} y={}..{}",
+                                        x0, x1, y0, y1
+                                    );
                                 } else {
                                     warn!("Touch calibration rejected (collapsed span)");
                                 }
@@ -1997,6 +2043,7 @@ async fn main(spawner: Spawner) -> ! {
                 touch_long_fired = false;
             } else if let Some((tx, ty)) = touch.poll(cfg.touch_cal, cfg.flip_display) {
                 touch_last_seen = now;
+                touch_last_pos = (tx, ty);
                 if touch_long_fired && touch_down_at.is_some() {
                     // Wait for finger lift after completed long-press (prevents immediate wake after long-press sleep)
                 } else if !screen_on
@@ -2052,15 +2099,55 @@ async fn main(spawner: Spawner) -> ! {
                 && now.saturating_duration_since(touch_last_seen) >= Duration::from_millis(60)
             {
                 let (tx, ty) = touch_down_pos;
+                let (ex, ey) = touch_last_pos;
+                let dx = ex - tx;
+                let dy = ey - ty;
                 touch_down_at = None;
                 let was_long = touch_long_fired;
                 touch_long_fired = false;
                 if !was_long && screen_on {
+                    let is_hswipe = dx.abs() >= 55 && dx.abs() > dy.abs() * 2;
+                    let is_vswipe_br = tx >= 250 && dy.abs() >= 45 && dy.abs() > dx.abs() * 2;
                     if snap.show_qr || snap.show_hw_diag {
                         last_tap_info = None;
                         snap.show_qr = false;
                         snap.show_hw_diag = false;
                         redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
+                    } else if is_hswipe && !snap.ap_mode {
+                        last_tap_info = None;
+                        last_cycle = now;
+                        manual_nav = true;
+                        if snap.tab == ScreenTab::Env && snap.env.connected {
+                            snap.env_page = if dx < 0 {
+                                snap.env_page.next()
+                            } else {
+                                snap.env_page.prev()
+                            };
+                        } else {
+                            snap.tab = match (snap.tab, dx < 0, snap.env.connected) {
+                                (ScreenTab::Dash, true, true) => ScreenTab::Env,
+                                (ScreenTab::Dash, true, false) => ScreenTab::Bench,
+                                (ScreenTab::Env, true, _) => ScreenTab::Bench,
+                                (ScreenTab::Bench, true, _) => ScreenTab::Info,
+                                (ScreenTab::Info, true, _) => ScreenTab::Dash,
+                                (ScreenTab::Dash, false, _) => ScreenTab::Info,
+                                (ScreenTab::Info, false, _) => ScreenTab::Bench,
+                                (ScreenTab::Bench, false, true) => ScreenTab::Env,
+                                (ScreenTab::Bench, false, false) => ScreenTab::Dash,
+                                (ScreenTab::Env, false, _) => ScreenTab::Dash,
+                            };
+                        }
+                        persist_ui_view(&snap);
+                        redraw_active_ui(&mut display, &snap, &mut prev_snap, screen_on, cal_step, ota_prev_pct);
+                    } else if is_vswipe_br {
+                        last_tap_info = None;
+                        cfg.auto_brightness = false;
+                        let cur = BRIGHTNESS_PCT.get().clamp(1, 100) as i32;
+                        let next = (if dy < 0 { cur + 15 } else { cur - 15 }).clamp(5, 100) as u8;
+                        cfg.brightness = next;
+                        BRIGHTNESS_PCT.set(next as u32);
+                        brightness_dirty = true;
+                        touch_save_at = Some(now + Duration::from_secs(2));
                     } else if ty >= 204 {
                         last_tap_info = None;
                         let new_tab = if snap.env.connected {
@@ -2247,8 +2334,16 @@ async fn main(spawner: Spawner) -> ! {
             share_flash_until = None;
         }
         if chime_until.is_some_and(|u| now >= u) {
-            chime_until = None;
-            dac2_chime_stop();
+            if chime_notes.1 < chime_notes.2 {
+                let fstep = chime_notes.0[chime_notes.1 as usize];
+                chime_notes.1 += 1;
+                dac2_chime_start(fstep);
+                chime_until = Some(now + Duration::from_millis(120));
+            } else {
+                chime_until = None;
+                chime_notes = ([0; 3], 0, 0);
+                dac2_chime_stop();
+            }
         }
         if now.saturating_duration_since(last_rgb_tick) >= Duration::from_millis(40) {
             last_rgb_tick = now;
@@ -2505,8 +2600,40 @@ async fn main(spawner: Spawner) -> ! {
                 queue_mqtt_event("co2_alert", &cmsg);
                 record_incident(snap.uptime_secs, "co2_alert");
                 if cfg.dac_chime && !(cfg.night_dim && last_night_frac > 0.05) {
-                    dac2_chime_start(7);
-                    chime_until = Some(now + Duration::from_millis(160));
+                    dac2_chime_start(8);
+                    chime_notes = ([8, 6, 0], 1, 2);
+                    chime_until = Some(now + Duration::from_millis(110));
+                }
+            }
+            // USB 5V brownout / weak-PSU guard (INA219/INA226): 3 consecutive reads < 4.65V engages
+            // auto-eco (pauses Core 0 SW mining + caps backlight <= 30%) until bus_v recovers >= 4.80V.
+            if snap.env.connected && snap.env.has_power && snap.env.bus_v > 0.5 {
+                let was_sag = PSU_SAG_ACTIVE.load(Ordering::Relaxed);
+                if snap.env.bus_v < 4.65 {
+                    psu_sag_streak = psu_sag_streak.saturating_add(1);
+                    if !was_sag && psu_sag_streak >= 3 {
+                        PSU_SAG_ACTIVE.store(true, Ordering::Relaxed);
+                        let mut pmsg: String<96> = String::new();
+                        let _ = write!(
+                            pmsg,
+                            "{} weak USB 5V PSU ({:.2}V < 4.65V): auto-eco active",
+                            snap.hostname, snap.env.bus_v
+                        );
+                        warn!("{}", pmsg);
+                        record_incident(snap.uptime_secs, "psu_sag");
+                        queue_alert("Weak PSU Voltage", &pmsg);
+                        queue_mqtt_event("psu_sag", &pmsg);
+                        if BRIGHTNESS_PCT.get() > 30 {
+                            BRIGHTNESS_PCT.set(30);
+                            brightness_dirty = true;
+                        }
+                    }
+                } else {
+                    psu_sag_streak = 0;
+                    if was_sag && snap.env.bus_v >= 4.80 {
+                        PSU_SAG_ACTIVE.store(false, Ordering::Relaxed);
+                        info!("USB PSU voltage recovered ({:.2}V)", snap.env.bus_v);
+                    }
                 }
             }
             let prev_mold_alert = mold_alert_active;
@@ -2572,8 +2699,9 @@ async fn main(spawner: Spawner) -> ! {
                 queue_alert("Storm Drop Alert", &smsg);
                 queue_mqtt_event("storm_alert", &smsg);
                 if cfg.dac_chime && !(cfg.night_dim && last_night_frac > 0.05) {
-                    dac2_chime_start(6);
-                    chime_until = Some(now + Duration::from_millis(180));
+                    dac2_chime_start(8);
+                    chime_notes = ([8, 6, 0], 1, 2);
+                    chime_until = Some(now + Duration::from_millis(110));
                 }
             }
             prev_storm_alert = now_storm;
