@@ -133,11 +133,13 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           OUT="dist/cyd-miner-rs-${TAG}.bin"
           SHA="$(awk '{print $1}' "${OUT}.sha256")"
           gh release create "${TAG}" \
+            --repo "${GH_REPO}" \
             "${OUT}" "${OUT}.sha256" \
             --title "cyd-miner-rs ${TAG}" \
             --notes "ESP32-2432S028R OTA firmware image (\`espflash save-image --chip esp32 --flash-size 4mb\`).
